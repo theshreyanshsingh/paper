@@ -1,0 +1,6 @@
+# Paper
+
+The meeting control plane for your copilot. Open source (Apache-2.0), self-hosted.
+
+- Docs: /docs
+- Source: https://github.com/paper-ship/paper

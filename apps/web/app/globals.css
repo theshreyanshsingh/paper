@@ -1,0 +1,40 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --paper-bg: #ffffff;
+  --paper-surface: #fafafa;
+  --paper-border: #e5e5e5;
+  /* neutral only — no brand green */
+  --paper-accent: #404040;
+  color-scheme: only light;
+}
+
+html {
+  background: #ffffff;
+  color: #171717;
+}
+
+body {
+  background: #ffffff;
+}
+
+/* Landing: hide viewport scrollbar, keep scroll (see components/marketing/landing-scroll.tsx) */
+html.landing-scrollbar-hidden {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+html.landing-scrollbar-hidden::-webkit-scrollbar {
+  display: none;
+}
+
+::selection {
+  background: color-mix(in srgb, #171717 14%, transparent);
+}
+
+@layer components {
+  details.paper-faq[open] .paper-faq-chevron {
+    @apply rotate-180;
+  }
+}

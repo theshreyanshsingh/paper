@@ -1,0 +1,15 @@
+node_modules
+node_modules 2
+.turbo
+.next
+dist
+build
+.swc
+out
+.wrangler
+.env
+.env.local
+*.log
+.DS_Store
+coverage
+*.tsbuildinfo

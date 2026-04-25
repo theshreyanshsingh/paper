@@ -1,0 +1,430 @@
+/* Matches apps/web marketing: light, Instrument, neutral borders (lib/marketing.ts + globals.css). */
+/* Action popup: fill the entire extension bubble edge-to-edge (no “frame” of browser default/dark). */
+html {
+  color-scheme: only light;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  background: #ffffff;
+}
+
+:root {
+  --paper-bg: #ffffff;
+  --paper-surface: #fafafa;
+  --paper-border: #e5e5e5;
+  --paper-border-strong: #d4d4d4;
+  --paper-text: #171717;
+  --paper-text-secondary: #262626;
+  --paper-muted: #525252;
+  --paper-subtle: #737373;
+  --paper-ok: #15803d;
+  --paper-err: #b91c1c;
+  --paper-font-sans: 'Instrument Sans', system-ui, sans-serif;
+  --paper-font-serif: 'Instrument Serif', Georgia, 'Times New Roman', serif;
+  --paper-radius-card: 16px;
+  --paper-radius: 6px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-width: 300px;
+  color: var(--paper-text);
+  background: #ffffff;
+  font:
+    13px/1.45 var(--paper-font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.paper {
+  width: 100%;
+  min-width: 300px;
+  max-width: 400px;
+  margin: 0;
+  padding: 12px 12px 14px;
+  background: #ffffff;
+}
+
+/** Injected side sheet (`inpage.js`): use full panel width, not the narrow popup max-width. */
+.paper.paper--inpage {
+  max-width: none;
+  min-width: 0;
+  min-height: 100%;
+}
+
+.paper-shell {
+  border-radius: var(--paper-radius-card);
+  border: 1px solid var(--paper-border);
+  background: var(--paper-bg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  padding: 14px 14px 16px;
+}
+
+.paper-kicker {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9999px;
+  background: #f5f5f5;
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--paper-muted);
+  letter-spacing: 0.02em;
+  margin: 0 0 8px;
+}
+
+.paper-title {
+  font-family: var(--paper-font-serif);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--paper-text);
+  margin: 0 0 8px;
+}
+
+.paper-lead {
+  margin: 0 0 10px;
+  color: var(--paper-text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.paper-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--paper-subtle);
+}
+
+.paper-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  align-items: stretch;
+}
+
+.paper-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--paper-border-strong);
+  border-radius: var(--paper-radius);
+  background: var(--paper-bg);
+  color: var(--paper-text);
+  font: inherit;
+  outline: none;
+}
+
+.paper-input:focus {
+  border-color: var(--paper-muted);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06);
+}
+
+.paper-btn {
+  display: block;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 8px 12px;
+  font:
+    500 13px/1.3 var(--paper-font-sans);
+  text-align: center;
+  cursor: pointer;
+  border-radius: var(--paper-radius);
+  border: 1px solid var(--paper-border-strong);
+  background: var(--paper-bg);
+  color: var(--paper-text);
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.paper-btn:hover {
+  border-color: #a3a3a3;
+  background: #fafafa;
+}
+
+.paper-btn--primary {
+  font-weight: 500;
+  border-color: var(--paper-border-strong);
+  background: var(--paper-bg);
+  color: var(--paper-text);
+}
+
+.paper-btn--primary:hover {
+  border-color: #a3a3a3;
+  background: #f5f5f5;
+}
+
+.paper-btn--inline {
+  display: inline-flex;
+  width: auto;
+  flex: 0 0 auto;
+  min-width: 4.5rem;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 0;
+}
+
+.paper-ok,
+.paper-err {
+  font-size: 12px;
+  margin-top: 8px;
+  line-height: 1.4;
+}
+
+.paper-ok {
+  color: var(--paper-ok);
+}
+
+.paper-err {
+  color: var(--paper-err);
+}
+
+.paper-link {
+  color: var(--paper-text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.paper-link:hover {
+  color: var(--paper-text);
+}
+
+.paper-mode-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.paper-mode-grid .paper-btn {
+  margin-bottom: 0;
+}
+
+/* Post-login: same white system as marketing + sign-in; no dark card frame. */
+.paper-popup-layout {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  width: 100%;
+  min-width: 300px;
+  max-width: 380px;
+  background: var(--paper-bg);
+}
+
+.paper-popup-rail {
+  flex: 0 0 4.25rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 10px 6px 12px;
+  border-right: 1px solid var(--paper-border);
+  background: var(--paper-surface);
+}
+
+.paper-rail-kicker {
+  margin: 0;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--paper-muted);
+  text-align: center;
+  line-height: 1.2;
+  max-width: 100%;
+}
+
+.paper-rail-test {
+  font: 500 10px/1.2 var(--paper-font-sans);
+  color: var(--paper-text-secondary);
+  background: var(--paper-bg);
+  border: 1px solid var(--paper-border-strong);
+  border-radius: 6px;
+  padding: 4px 6px;
+  cursor: pointer;
+  max-width: 100%;
+  text-align: center;
+  transition: background 0.12s ease;
+}
+
+.paper-rail-test:hover {
+  background: #f5f5f5;
+}
+
+.paper-popup-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 0 2px 10px;
+}
+
+.paper-cap-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 0 0 8px 0;
+}
+
+.paper-cap-iconbtn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--paper-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.paper-cap-iconbtn:hover {
+  background: #f5f5f5;
+  border-color: var(--paper-border);
+  color: var(--paper-text);
+}
+
+.paper-cap-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px;
+  background: #f5f5f5;
+  border-radius: 10px;
+  border: 1px solid var(--paper-border);
+}
+
+.paper-cap-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--paper-muted);
+  cursor: pointer;
+}
+
+.paper-cap-tab:hover {
+  color: var(--paper-text);
+  background: var(--paper-bg);
+}
+
+.paper-cap-tab.is-on {
+  color: var(--paper-text);
+  border-color: var(--paper-border-strong);
+  background: var(--paper-bg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.paper-cap-svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.paper-cap-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 0 4px;
+}
+
+.paper-cap-hint {
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--paper-subtle);
+  text-align: left;
+}
+
+.paper-cap-pill {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--paper-border);
+  background: var(--paper-bg);
+  color: var(--paper-text);
+  font: 500 14px/1.25 var(--paper-font-sans);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.paper-cap-pill:hover {
+  border-color: var(--paper-border-strong);
+  background: #fafafa;
+}
+
+.paper-cap-pill-ico {
+  display: flex;
+  color: var(--paper-text-secondary);
+}
+
+.paper-cap-pill--state {
+  cursor: default;
+}
+
+.paper-cap-pill--state:hover {
+  border-color: var(--paper-border);
+  background: var(--paper-bg);
+}
+
+.paper-cap-pill-ico--warn {
+  color: #b91c1c;
+  opacity: 0.85;
+}
+
+.paper-cap-pill--primary {
+  margin-top: 2px;
+  min-height: 48px;
+  padding: 10px 12px;
+  background: #fafafa;
+  font-weight: 600;
+  border-color: var(--paper-border-strong);
+}
+
+.paper-cap-pill--primary:hover {
+  background: #f5f5f5;
+  border-color: #a3a3a3;
+}
+
+.paper-cap-status {
+  font-size: 12px;
+  line-height: 1.4;
+  margin: 0;
+  min-height: 0;
+}
+
+.paper-cap-status--ok {
+  color: var(--paper-ok);
+}
+
+.paper-cap-status--err {
+  color: var(--paper-err);
+}

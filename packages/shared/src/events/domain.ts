@@ -1,0 +1,64 @@
+import { z } from 'zod';
+import { workspaceContextSchema } from '../workspace/context';
+
+export const eventEnvelopeBaseSchema = z.object({
+  workspaceId: z.string().min(1),
+  type: z.string().min(1),
+  idempotencyKey: z.string().min(1).optional(),
+  occurredAt: z.string().datetime().optional(),
+});
+
+export const transcribeEventSchema = eventEnvelopeBaseSchema.extend({
+  type: z.literal('transcription.queued'),
+  meetingId: z.string().min(1),
+  r2ObjectKey: z.string().min(1),
+});
+
+export const embedEventSchema = eventEnvelopeBaseSchema.extend({
+  type: z.literal('embedding.queued'),
+  meetingId: z.string().min(1),
+  segmentId: z.string().min(1),
+  /** Segment body for embedding (avoids D1 reads from the jobs process). */
+  segmentText: z.string().min(1).optional(),
+  startMs: z.number().int().optional(),
+  endMs: z.number().int().optional(),
+});
+
+export const emailDeliveryEventSchema = eventEnvelopeBaseSchema.extend({
+  type: z.literal('email.delivery.requested'),
+  meetingId: z.string().min(1),
+  userId: z.string().min(1),
+  kind: z.enum(['transcript_ready']),
+  idempotencyKey: z.string().min(1),
+});
+
+export const agentUserMessageEventSchema = eventEnvelopeBaseSchema.extend({
+  type: z.literal('agent.user.message'),
+  meetingId: z.string().min(1),
+  userId: z.string().min(1),
+  text: z.string().min(1),
+});
+
+export const domainEventSchema = z.discriminatedUnion('type', [
+  transcribeEventSchema,
+  embedEventSchema,
+  emailDeliveryEventSchema,
+  agentUserMessageEventSchema,
+]);
+
+export const parseDomainEvent = (value: unknown) => {
+  return domainEventSchema.safeParse(value);
+};
+
+export const chatRequestBodySchema = z.object({
+  text: z.string().min(1).max(16000),
+  context: workspaceContextSchema,
+  meetingId: z.string().min(1),
+});
+
+export type TranscribeEvent = z.infer<typeof transcribeEventSchema>;
+export type EmbedEvent = z.infer<typeof embedEventSchema>;
+export type EmailDeliveryEvent = z.infer<typeof emailDeliveryEventSchema>;
+export type AgentUserMessageEvent = z.infer<typeof agentUserMessageEventSchema>;
+export type DomainEvent = z.infer<typeof domainEventSchema>;
+export type ChatRequestBody = z.infer<typeof chatRequestBodySchema>;

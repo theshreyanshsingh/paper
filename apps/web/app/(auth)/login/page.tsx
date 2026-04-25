@@ -1,0 +1,24 @@
+import { LoginForm } from '@/components/login-form';
+import { safeCallbackUrl } from '@/lib/safe-callback-url';
+
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ callbackUrl?: string }>;
+}) {
+  const sp = await searchParams;
+  const callbackUrl = safeCallbackUrl(sp.callbackUrl);
+  const googleAuthAvailable = Boolean(
+    process.env.AUTH_GOOGLE_ID && process.env.AUTH_GOOGLE_SECRET,
+  );
+  const githubAuthAvailable = Boolean(
+    process.env.AUTH_GITHUB_ID && process.env.AUTH_GITHUB_SECRET,
+  );
+  return (
+    <LoginForm
+      callbackUrl={callbackUrl}
+      googleAuthAvailable={googleAuthAvailable}
+      githubAuthAvailable={githubAuthAvailable}
+    />
+  );
+}

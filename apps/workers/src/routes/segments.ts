@@ -1,0 +1,119 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { embedEventSchema } from '@paper/shared';
+import { lpushDomainEvent } from '../lib/upstash-enqueue';
+import { requireInternal } from '../middleware/internal-auth';
+import type { PaperBindings } from '../types';
+
+const bodySchema = z.object({
+  text: z.string().min(1).max(64_000),
+  startMs: z.number().int(),
+  endMs: z.number().int(),
+  speakerLabel: z.string().max(256).optional(),
+});
+
+const patchBodySchema = z.object({
+  text: z.string().min(1).max(64_000),
+});
+
+const segments = new Hono<{ Bindings: PaperBindings }>();
+
+segments.post('/workspaces/:ws/meetings/:m/segments', requireInternal, async (c) => {
+  const workspaceId = c.req.param('ws');
+  const meetingId = c.req.param('m');
+  const raw: unknown = await c.req.json();
+  const parsed = bodySchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+  const { text, startMs, endMs, speakerLabel } = parsed.data;
+
+  const m = await c.env.DB.prepare(
+    'SELECT id FROM meetings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(meetingId, workspaceId)
+    .first<{ id: string }>();
+  if (!m) {
+    return c.json({ error: 'Meeting not found for workspace' }, 404);
+  }
+
+  const row = await c.env.DB.prepare(
+    'SELECT COALESCE(MAX(sequence), -1) as n FROM transcript_segments WHERE meeting_id = ?1'
+  )
+    .bind(meetingId)
+    .first<{ n: number }>();
+  const nextSeq = (row?.n ?? -1) + 1;
+  const id = crypto.randomUUID();
+  const now = Math.floor(Date.now() / 1000);
+
+  await c.env.DB.prepare(
+    `INSERT INTO transcript_segments
+      (id, meeting_id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pipe', ?8)`
+  )
+    .bind(id, meetingId, nextSeq, startMs, endMs, text, speakerLabel ?? null, now)
+    .run();
+
+  return c.json({ id, sequence: nextSeq, text, startMs, endMs });
+});
+
+/** Transcript correction: update text and re-queue embedding (delete+rechunk happens in jobs). */
+segments.patch(
+  '/workspaces/:ws/meetings/:m/segments/:segmentId',
+  requireInternal,
+  async (c) => {
+    const workspaceId = c.req.param('ws');
+    const meetingId = c.req.param('m');
+    const segmentId = c.req.param('segmentId');
+    const raw: unknown = await c.req.json();
+    const parsed = patchBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    const m = await c.env.DB.prepare(
+      'SELECT id FROM meetings WHERE id = ?1 AND workspace_id = ?2'
+    )
+      .bind(meetingId, workspaceId)
+      .first<{ id: string }>();
+    if (!m) {
+      return c.json({ error: 'Meeting not found for workspace' }, 404);
+    }
+    const row = await c.env.DB.prepare(
+      'SELECT id, start_ms, end_ms, meeting_id FROM transcript_segments WHERE id = ?1 AND meeting_id = ?2'
+    )
+      .bind(segmentId, meetingId)
+      .first<{ id: string; start_ms: number; end_ms: number; meeting_id: string }>();
+    if (!row) {
+      return c.json({ error: 'Segment not found' }, 404);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    await c.env.DB.prepare('UPDATE transcript_segments SET text = ?1, created_at = ?2 WHERE id = ?3')
+      .bind(parsed.data.text, now, segmentId)
+      .run();
+    const evRaw = {
+      type: 'embedding.queued' as const,
+      workspaceId,
+      meetingId,
+      segmentId: row.id,
+      segmentText: parsed.data.text,
+      startMs: row.start_ms,
+      endMs: row.end_ms,
+      idempotencyKey: `reembed-${row.id}-${now}`,
+      occurredAt: new Date().toISOString(),
+    };
+    const evp = embedEventSchema.safeParse(evRaw);
+    if (!evp.success) {
+      return c.json({ error: evp.error.flatten() }, 500);
+    }
+    const enq = await lpushDomainEvent(c.env, evp.data);
+    return c.json({
+      id: row.id,
+      text: parsed.data.text,
+      startMs: row.start_ms,
+      endMs: row.end_ms,
+      embedQueue: enq.configured ? { ok: enq.ok, error: enq.error } : { configured: false },
+    });
+  }
+);
+
+export { segments as segmentsRoutes };

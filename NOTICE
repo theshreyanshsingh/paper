@@ -1,0 +1,12 @@
+Paper
+Copyright 2026 Paper contributors
+
+This product includes software developed as part of the Paper open source project.
+
+Third-party services (configure with your own API keys when self-hosting) may include:
+- Resend (email API) - https://resend.com
+- LLM and embedding providers (e.g. OpenAI, Anthropic) - see vendor terms
+- Speech-to-text providers - see vendor terms
+- Cloudflare (D1, R2, Workers, Queues) - see https://www.cloudflare.com
+
+See package licenses in node_modules and dependency SBOM in CI where published.
