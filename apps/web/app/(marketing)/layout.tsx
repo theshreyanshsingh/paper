@@ -1,3 +1,4 @@
+import { auth } from '@/auth';
 import Link from 'next/link';
 import { LandingScroll } from '@/components/marketing/landing-scroll';
 import { mktContainer } from '@/lib/marketing';
@@ -11,6 +12,14 @@ const itemBrand =
   'inline-flex max-w-full items-center justify-center rounded-md px-2 py-1 font-serif text-sm font-semibold tracking-tight text-neutral-900 transition hover:bg-neutral-100 sm:text-lg md:text-xl';
 
 export default function MarketingLayout({ children }: { children: React.ReactNode }) {
+  return <MarketingLayoutInner>{children}</MarketingLayoutInner>;
+}
+
+async function MarketingLayoutInner({ children }: { children: React.ReactNode }) {
+  const session = await auth();
+  const email = session?.user?.email?.trim() ?? '';
+  const initial = email ? email[0]!.toUpperCase() : '?';
+
   return (
     <LandingScroll>
       <div className="min-h-dvh bg-white text-sm">
@@ -34,9 +43,20 @@ export default function MarketingLayout({ children }: { children: React.ReactNod
                 </div>
 
                 <div className="order-3 flex min-w-0 flex-wrap items-center justify-center gap-2 font-sans md:justify-end">
-                  <Link className={item} href="/login">
-                    Login
-                  </Link>
+                  {session?.user?.id ? (
+                    <Link
+                      className={`${item} min-w-8 justify-center font-semibold text-neutral-900`}
+                      href="/dashboard"
+                      aria-label={`Open dashboard for ${email}`}
+                      title={email}
+                    >
+                      {initial}
+                    </Link>
+                  ) : (
+                    <Link className={item} href="/login">
+                      Login
+                    </Link>
+                  )}
                 </div>
               </div>
             </div>

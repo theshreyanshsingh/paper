@@ -43,7 +43,7 @@ export async function createOtpChallenge(emailRaw: string, code: string): Promis
 export async function verifyOtpAndResolveUser(
   emailRaw: string,
   code: string,
-): Promise<{ id: string; email: string; name: string | null } | null> {
+): Promise<{ id: string; email: string; name: string | null; created: boolean } | null> {
   const email = emailRaw.trim().toLowerCase();
   const pool = getPool();
   const c = await pool.connect();
@@ -90,7 +90,7 @@ export async function verifyOtpAndResolveUser(
     await c.query('DELETE FROM web_otp_challenges WHERE email = $1', [email]);
     const user = await ensureOtpUser(email, c);
     await c.query('COMMIT');
-    return { id: user.id, email: user.email, name: user.name };
+    return { id: user.id, email: user.email, name: user.name, created: user.created };
   } catch (e) {
     try {
       await c.query('ROLLBACK');

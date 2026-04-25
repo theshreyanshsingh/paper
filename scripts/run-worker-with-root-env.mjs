@@ -1,9 +1,60 @@
 import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadRootEnv } from './root-env.mjs';
+
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
+const workerDir = join(scriptsDir, '..', 'apps', 'workers');
+const devVarsPath = join(workerDir, '.dev.vars');
+const workerDevVarKeys = [
+  'PAPER_INTERNAL_SECRET',
+  'PAPER_EXTENSION_JWT_SECRET',
+  'PAPER_APP_URL',
+  'RESEND_API_KEY',
+  'EMAIL_FROM',
+  'UPSTASH_REDIS_REST_URL',
+  'UPSTASH_REDIS_REST_TOKEN',
+];
 
 function usage() {
   console.error('Usage: node scripts/run-worker-with-root-env.mjs <command> [...args]');
   process.exit(1);
+}
+
+function syncWorkerDevVars() {
+  const lines = ['# Generated from the repo-root .env by scripts/run-worker-with-root-env.mjs'];
+  for (const key of workerDevVarKeys) {
+    const value = process.env[key];
+    if (!value) continue;
+    lines.push(`${key}=${JSON.stringify(value)}`);
+  }
+  writeFileSync(devVarsPath, `${lines.join('\n')}\n`);
+}
+
+async function applyLocalD1Migrations() {
+  await new Promise((resolve, reject) => {
+    const child = spawn('wrangler', ['d1', 'migrations', 'apply', 'DB', '--local'], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        CLOUDFLARE_INCLUDE_PROCESS_ENV: 'true',
+      },
+      shell: process.platform === 'win32',
+    });
+    child.on('error', reject);
+    child.on('exit', (code, signal) => {
+      if (signal) {
+        reject(new Error(`wrangler d1 migrations apply exited with signal ${signal}`));
+        return;
+      }
+      if ((code ?? 1) !== 0) {
+        reject(new Error(`wrangler d1 migrations apply exited with code ${code ?? 1}`));
+        return;
+      }
+      resolve(undefined);
+    });
+  });
 }
 
 function forwardTermination(child) {
@@ -25,26 +76,40 @@ if (!command) {
 
 loadRootEnv();
 
-const child = spawn(command, args, {
-  stdio: 'inherit',
-  env: {
-    ...process.env,
-    CLOUDFLARE_INCLUDE_PROCESS_ENV: 'true',
-  },
-  shell: process.platform === 'win32',
-});
+async function main() {
+  if (command === 'wrangler' && args[0] === 'dev') {
+    syncWorkerDevVars();
+    if (!args.includes('--remote')) {
+      await applyLocalD1Migrations();
+    }
+  }
 
-forwardTermination(child);
+  const child = spawn(command, args, {
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      CLOUDFLARE_INCLUDE_PROCESS_ENV: 'true',
+    },
+    shell: process.platform === 'win32',
+  });
 
-child.on('error', (error) => {
+  forwardTermination(child);
+
+  child.on('error', (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+
+  child.on('exit', (code, signal) => {
+    if (signal) {
+      process.kill(process.pid, signal);
+      return;
+    }
+    process.exit(code ?? 1);
+  });
+}
+
+main().catch((error) => {
   console.error(error);
   process.exit(1);
-});
-
-child.on('exit', (code, signal) => {
-  if (signal) {
-    process.kill(process.pid, signal);
-    return;
-  }
-  process.exit(code ?? 1);
 });

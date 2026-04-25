@@ -84,10 +84,11 @@ async function abortRecording(apiBase: string, accessToken: string, workspaceId:
   }).catch(() => undefined);
 }
 
-/**
- * Picks a source, starts a D1 + R2 recording, then streams time-sliced parts from an offscreen document.
- */
-export async function startCaptureWithMode(mode: RecordingMode, source?: CaptureSource): Promise<void> {
+export async function startCaptureWithMode(
+  mode: RecordingMode,
+  source?: CaptureSource,
+  targetTabId?: number
+): Promise<void> {
   if (state === 'capturing') {
     await stopCapture();
   }
@@ -108,7 +109,10 @@ export async function startCaptureWithMode(mode: RecordingMode, source?: Capture
   const streamId =
     picked.kind === 'tab'
       ? await getTabStreamId(picked.tabId)
-      : await chooseDesktopStreamId(['tab', 'screen', 'window', 'audio']);
+      : await chooseDesktopStreamId(
+          ['tab', 'screen', 'window', 'audio'],
+          typeof targetTabId === 'number' ? await chrome.tabs.get(targetTabId).catch(() => undefined) : undefined
+        );
   const startRes = await fetch(
     `${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/start`,
     {

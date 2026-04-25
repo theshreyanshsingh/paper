@@ -130,7 +130,6 @@ function renderChooseMode(): void {
       <div class="paper-popup-main">
         <header class="paper-cap-header">
           ${modeTabsHtml(active, 'choose')}
-          <button type="button" class="paper-cap-iconbtn" id="capClose" title="Close">${IC.x}</button>
         </header>
         <div class="paper-cap-stack">
           <p class="paper-kicker">Step 2 · Capture</p>
@@ -146,6 +145,9 @@ function renderChooseMode(): void {
           </button>
           <p class="paper-cap-status paper-cap-status--ok" id="st"></p>
           <p class="paper-cap-status paper-cap-status--err" id="er"></p>
+          <button type="button" class="paper-cap-subtlebtn" id="capClose" title="Close">
+            <span>Close</span>
+          </button>
         </div>
       </div>
     </div>
@@ -164,25 +166,32 @@ function renderChooseMode(): void {
 }
 
 function renderReady(mode: RecordingMode): void {
+  const hint =
+    mode === 'video'
+      ? 'Record video and audio for a meeting. Pick a meeting tab or window. In this mode, the screen will be recorded.'
+      : 'Record audio for a meeting. Pick a meeting tab or window. In this mode, only the audio will be recorded.';
+  const ctaLabel =
+    mode === 'video' ? 'Pick a meeting tab or window' : 'Pick a meeting with audio';
   const wrap = el(`
     <div class="paper-popup-layout">
       <div class="paper-popup-main">
-        <header class="paper-cap-header">
+        <header class="paper-cap-header paper-cap-header--ready">
+          <div class="paper-cap-brand" aria-label="Paper" style="font-family:'Instrument Serif', Georgia, 'Times New Roman', serif; font-style:normal; font-weight:600; font-size:24px;">Paper</div>
           ${modeTabsHtml(mode, 'ready')}
-          <button type="button" class="paper-cap-iconbtn" id="capClose" title="Close">${IC.x}</button>
         </header>
         <div class="paper-cap-stack">
-          <p class="paper-kicker">Ready</p>
-          <h1 class="paper-title">Capture this meeting</h1>
-          <p class="paper-cap-hint">${mode === 'video' ? 'Pick a detected meeting tab, or choose another tab/window/screen. Video and audio upload in chunks.' : 'Pick a detected meeting tab, or choose another tab/window/screen. Audio uploads in chunks.'}</p>
+          <h1 class="paper-title" style="font-family:'Instrument Sans', system-ui, sans-serif; font-weight:700;">Capture a meeting</h1>
+          <p class="paper-cap-hint">${hint}</p>
           <div class="paper-source-list" id="sources"></div>
+          <div class="paper-cap-status" id="status" aria-live="polite"></div>
           <button type="button" class="paper-cap-pill paper-cap-pill--primary" id="go">
             <span class="paper-cap-pill-ico">${mode === 'video' ? IC.videoCam : IC.audio}</span>
-            <span>Pick another tab/window/screen</span>
+            <span>${ctaLabel}</span>
+          </button>
+          <button type="button" class="paper-cap-subtlebtn" id="capClose" title="Close">
+            <span>Close</span>
           </button>
           <button type="button" class="paper-cap-pill" id="stop" style="display:none;margin-top:8px" title="Stop and upload">Stop &amp; finish</button>
-          <p class="paper-cap-status paper-cap-status--ok" id="st"></p>
-          <p class="paper-cap-status paper-cap-status--err" id="er"></p>
         </div>
       </div>
     </div>
@@ -191,8 +200,7 @@ function renderReady(mode: RecordingMode): void {
   wireClose(wrap);
   bindModeTabs(wrap, 'ready');
 
-  const st = wrap.querySelector('#st') as HTMLElement;
-  const er = wrap.querySelector('#er') as HTMLElement;
+  const status = wrap.querySelector('#status') as HTMLElement;
   const stopBtn = wrap.querySelector('#stop') as HTMLButtonElement;
   const sources = wrap.querySelector('#sources') as HTMLElement;
   const root = getRoot();
@@ -203,22 +211,46 @@ function renderReady(mode: RecordingMode): void {
       poll = undefined;
     }
   };
+  const setStatus = (kind: 'info' | 'error', message: string) => {
+    status.textContent = '';
+    delete status.dataset.kind;
+    if (!message.trim()) {
+      return;
+    }
+    status.dataset.kind = kind;
+    status.textContent = message;
+  };
+  const normalizeCaptureError = (value: unknown): { kind: 'info' | 'error'; message: string } => {
+    const raw = String(value ?? '').replace(/^Error:\s*/, '').trim();
+    if (!raw) {
+      return { kind: 'error', message: 'Could not start recording. Try again.' };
+    }
+    if (raw === 'Share cancelled.' || raw === 'Share canceled.') {
+      return { kind: 'info', message: 'Selection cancelled. Pick a meeting when you are ready.' };
+    }
+    if (raw.includes('No audio in the shared source')) {
+      return {
+        kind: 'error',
+        message: 'That source does not include audio. Pick a tab or source with audio enabled.',
+      };
+    }
+    return { kind: 'error', message: raw };
+  };
   stopBtn.addEventListener('click', async () => {
-    st.textContent = 'Stopping…';
-    er.textContent = '';
+    setStatus('info', 'Stopping…');
     try {
       await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE });
       stopBtn.style.display = 'none';
       root.classList.remove('paper--recording-chip');
       setInPageChipMode(false);
-      st.textContent = 'Finishing upload in the background. The recording page is opening now.';
+      setStatus('info', 'Finishing upload in the background. The recording page is opening now.');
     } catch (e) {
-      er.textContent = String(e);
+      const out = normalizeCaptureError(e);
+      setStatus(out.kind, out.message);
     }
   });
   const start = async (tabId?: number) => {
-    st.textContent = '';
-    er.textContent = '';
+    setStatus('info', '');
     clearPoll();
     try {
       const r = await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.START_CAPTURE, tabId });
@@ -226,21 +258,23 @@ function renderReady(mode: RecordingMode): void {
         root.classList.add('paper--recording-chip');
         setInPageChipMode(true);
         stopBtn.style.display = 'block';
-        st.textContent = 'Recording…';
+        setStatus('info', 'Recording…');
         poll = setInterval(async () => {
           const s = await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_STATE });
           if (!s?.ok) {
             return;
           }
           if (s.capturing && s.activeRecording?.recordingId) {
-            st.textContent = 'Recording…';
+            setStatus('info', 'Recording…');
           }
         }, 1_500);
       } else {
-        er.textContent = r?.error ?? 'Failed to start capture';
+        const out = normalizeCaptureError(r?.error ?? 'Failed to start capture');
+        setStatus(out.kind, out.message);
       }
     } catch (e) {
-      er.textContent = String(e);
+      const out = normalizeCaptureError(e);
+      setStatus(out.kind, out.message);
     }
   };
   wrap.querySelector('#go')?.addEventListener('click', () => {

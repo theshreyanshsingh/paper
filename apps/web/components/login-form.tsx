@@ -270,7 +270,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
               />
               {process.env.NODE_ENV === 'development' ? (
                 <p className="mt-2 text-xs text-neutral-500">
-                  If Resend is not set, the code is printed in the server terminal.
+                  If email delivery is not set up locally, the sign-in code is printed in the backend terminal.
                 </p>
               ) : null}
             </div>

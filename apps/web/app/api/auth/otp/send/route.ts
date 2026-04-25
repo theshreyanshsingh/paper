@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createOtpChallenge, generateOtpCode } from '@/lib/auth-otp';
 import { allowOtpSend } from '@/lib/otp-send-rate-limit';
-import { sendOtpEmail } from '@/lib/send-otp-email';
+import { sendOtpEmail } from '@/lib/send-auth-email';
 
 const bodySchema = z.object({
   email: z.string().email(),

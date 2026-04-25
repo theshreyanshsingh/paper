@@ -4,6 +4,7 @@ export async function sendResendEmail(input: {
   to: string;
   subject: string;
   html: string;
+  text?: string;
   idempotencyKey: string;
 }): Promise<{ id: string } | { skipped: true }> {
   const key = process.env.RESEND_API_KEY;
@@ -20,7 +21,13 @@ export async function sendResendEmail(input: {
       'Content-Type': 'application/json',
       'Idempotency-Key': input.idempotencyKey,
     },
-    body: JSON.stringify({ from, to: [input.to], subject: input.subject, html: input.html }),
+    body: JSON.stringify({
+      from,
+      to: [input.to],
+      subject: input.subject,
+      html: input.html,
+      ...(input.text ? { text: input.text } : {}),
+    }),
   });
   if (!r.ok) {
     const t = await r.text();

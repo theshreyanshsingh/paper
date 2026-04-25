@@ -194,7 +194,7 @@ References: [Google OAuth clients](https://support.google.com/cloud/answer/61588
 
 ## 9) Email With Resend
 
-For production OTP and transcript email, create a Resend API key with sending access:
+For production backend mail, create a Resend API key with sending access. Paper uses this for auth mail from the Worker backend (OTP codes, welcome mail, sign-in activity) and transcript-ready mail from jobs:
 
 ```dotenv
 RESEND_API_KEY=re_...

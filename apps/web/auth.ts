@@ -36,6 +36,17 @@ const providers: NextAuthConfig['providers'] = [
       const { verifyOtpAndResolveUser } = await import('@/lib/auth-otp');
       const user = await verifyOtpAndResolveUser(email, code);
       if (!user) return null;
+      try {
+        const { sendPostSignInEmail } = await import('@/lib/send-auth-email');
+        await sendPostSignInEmail({
+          to: user.email,
+          name: user.name ?? null,
+          provider: 'email',
+          created: user.created,
+        });
+      } catch (error) {
+        console.error('[auth] post-sign-in email failed', error);
+      }
       return { id: user.id, email: user.email, name: user.name ?? undefined };
     },
   }),
@@ -59,6 +70,17 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           name: user.name,
           image: user.image,
         });
+        try {
+          const { sendPostSignInEmail } = await import('@/lib/send-auth-email');
+          await sendPostSignInEmail({
+            to: u.email,
+            name: u.name ?? null,
+            provider: account.provider,
+            created: u.created,
+          });
+        } catch (error) {
+          console.error('[auth] post-sign-in email failed', error);
+        }
         token.sub = u.id;
         token.email = u.email;
         token.name = u.name ?? undefined;

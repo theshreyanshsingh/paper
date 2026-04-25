@@ -14,7 +14,7 @@ Set at least:
 
 - **`DATABASE_URL`** — shared by `apps/jobs` (pgvector, checkpoints) and **`apps/web`** (NextAuth email/OTP and `web_users`). Run `bun run migrate:pg` so all SQL in `migrations/postgres/` (including `0002_web_auth.sql`) is applied.
 - **`AUTH_SECRET`**, **`AUTH_URL`** (public base URL of the web app, e.g. `http://localhost:3000`) — required for sign-in and OAuth callbacks.
-- **`RESEND_API_KEY`**, **`EMAIL_FROM`** — optional in dev; needed to deliver OTP codes in production (or use Mailpit in Docker; without Resend, dev OTP is logged on the **server** console).
+- **`RESEND_API_KEY`**, **`EMAIL_FROM`** — optional in dev; used by backend-owned auth mail (OTP, welcome, sign-in activity) and transcript mail. Without Resend in local dev, OTP codes are logged in the Worker console instead.
 - Optional OAuth: **`AUTH_GOOGLE_ID`** / **`AUTH_GOOGLE_SECRET`**, **`AUTH_GITHUB_ID`** / **`AUTH_GITHUB_SECRET`** — register redirect URLs: `{AUTH_URL}/api/auth/callback/google` and `{AUTH_URL}/api/auth/callback/github`.
 - **`REDIS_URL`** for job queues, **`OPENROUTER_API_KEY`** for embeddings/chat in jobs, and Worker values such as **`PAPER_INTERNAL_SECRET`** / **`PAPER_EXTENSION_JWT_SECRET`** for capture and the edge API.
 
@@ -67,4 +67,4 @@ Build with `bun run build --filter=@paper/extension` and load **`apps/extension/
 ## Notes
 
 - **R2** is the object store for meeting media. Worker runtime uses the `AUDIO_BUCKET` binding in `apps/workers/wrangler.toml`; R2 S3 API credentials are only needed for external tools/scripts that bypass the Worker binding.
-- For email, set `RESEND_API_KEY` and `EMAIL_FROM` or use the `dev-tools` profile with Mailpit in `docker compose`.
+- For email, set `RESEND_API_KEY` and `EMAIL_FROM` for backend-owned auth mail plus transcript delivery, or use the `dev-tools` profile with Mailpit in `docker compose`.

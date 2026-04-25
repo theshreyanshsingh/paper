@@ -3,7 +3,8 @@
  * `getUserMedia({ audio: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId }}})`.
  */
 export function chooseDesktopStreamId(
-  sources: Array<'tab' | 'screen' | 'window' | 'audio'> = ['tab', 'screen', 'window', 'audio']
+  sources: Array<'tab' | 'screen' | 'window' | 'audio'> = ['tab', 'screen', 'window', 'audio'],
+  targetTab?: chrome.tabs.Tab
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!chrome.desktopCapture?.chooseDesktopMedia) {
@@ -11,7 +12,7 @@ export function chooseDesktopStreamId(
       return;
     }
     try {
-      chrome.desktopCapture.chooseDesktopMedia(sources, (streamId) => {
+      const callback = (streamId: string) => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
@@ -21,7 +22,12 @@ export function chooseDesktopStreamId(
           return;
         }
         resolve(streamId);
-      });
+      };
+      if (targetTab) {
+        chrome.desktopCapture.chooseDesktopMedia(sources, targetTab, callback);
+        return;
+      }
+      chrome.desktopCapture.chooseDesktopMedia(sources, callback);
     } catch (e) {
       reject(e instanceof Error ? e : new Error(String(e)));
     }

@@ -1,4 +1,5 @@
 import { auth } from '@/auth';
+import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { mintExtensionToken } from '@/lib/extension-token';
 import { paperExtensionTokenResponseSchema } from '@paper/shared';
 import { NextResponse } from 'next/server';
@@ -10,28 +11,19 @@ export async function POST(): Promise<NextResponse> {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const base = (process.env.PAPER_API_BASE ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
-  const internal = process.env.PAPER_INTERNAL_SECRET;
-  if (!internal) {
-    return NextResponse.json({ error: 'PAPER_INTERNAL_SECRET is not set' }, { status: 500 });
-  }
-
-  const res = await fetch(`${base}/v1/internal/extension/ensure-user`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': internal },
-    body: JSON.stringify({
+  let ensured: Awaited<ReturnType<typeof ensureWebWorkspace>>;
+  try {
+    ensured = await ensureWebWorkspace({
       webUserId: session.user.id,
-      email: email.trim().toLowerCase(),
+      email,
       name: session.user.name ?? null,
-    }),
-  });
-  if (!res.ok) {
-    const t = await res.text();
-    console.error('[api/extension/token] ensure-user failed', res.status, t);
+    });
+  } catch (error) {
+    console.error('[api/extension/token] ensure-user failed', error);
     return NextResponse.json({ error: 'Could not link account' }, { status: 502 });
   }
-  const raw = (await res.json()) as { d1UserId: string; workspaceId: string };
-  const { d1UserId, workspaceId } = raw;
+
+  const { d1UserId, workspaceId } = ensured;
   if (!d1UserId || !workspaceId) {
     return NextResponse.json({ error: 'Invalid ensure-user response' }, { status: 502 });
   }

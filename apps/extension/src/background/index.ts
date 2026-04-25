@@ -102,7 +102,7 @@ chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResp
   return true;
 });
 
-chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (typeof message !== 'object' || message === null) {
     return false;
   }
@@ -167,7 +167,12 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
           sendResponse({ ok: false, error: 'Select audio or video in the popup first.' });
           return;
         }
-        await startCaptureWithMode(mode, typeof m.tabId === 'number' ? { kind: 'tab', tabId: m.tabId } : undefined);
+        const senderTabId = typeof sender.tab?.id === 'number' ? sender.tab.id : undefined;
+        await startCaptureWithMode(
+          mode,
+          typeof m.tabId === 'number' ? { kind: 'tab', tabId: m.tabId } : undefined,
+          senderTabId
+        );
         sendResponse({ ok: true });
       } catch (e) {
         sendResponse({ ok: false, error: String(e) });

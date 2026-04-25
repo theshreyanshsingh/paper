@@ -34,8 +34,6 @@ Used by `apps/web`.
 | `PAPER_API_BASE` | Yes for extension/recording flows | Worker API URL, usually `http://127.0.0.1:8787` locally. |
 | `PAPER_INTERNAL_SECRET` | Yes for extension/recording flows | Shared secret used by web routes when calling Worker internal routes. Must match the Worker runtime value. |
 | `PAPER_EXTENSION_JWT_SECRET` | Yes for extension login | Secret used to mint extension JWTs. Must match the Worker runtime value. |
-| `RESEND_API_KEY` | Production | Sends OTP email. If absent in development, OTP codes are logged on the web server. |
-| `EMAIL_FROM` | Production email | Sender address for OTP/email delivery. |
 | `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET` | Optional | Enables Google OAuth. |
 | `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET` | Optional | Enables GitHub OAuth. |
 | `NEXT_PUBLIC_CHROME_EXTENSION_URL` | Optional | Public Chrome extension listing URL for marketing links. |
@@ -79,6 +77,7 @@ Runtime variables/secrets:
 | `PAPER_EXTENSION_JWT_SECRET` | Yes | Verifies extension JWTs minted by web. Must match web. |
 | `PAPER_APP_URL` | Yes | Public web app URL used for recording detail links. |
 | `PAPER_VERSION` | Optional | Returned by `/healthz`. |
+| `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Backend-owned auth mail from the Worker: OTP codes, welcome mail, and sign-in activity mail. If `RESEND_API_KEY` is absent in local dev, OTP codes are logged in the Worker terminal instead of being emailed. |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional unless Worker routes enqueue jobs | Allows Worker routes to enqueue directly to Redis via Upstash REST. This is separate from `REDIS_URL`; the current Worker code cannot use a normal Redis TCP URL. |
 
 Local Worker dev gets these values from the repo-root `.env` because `apps/workers/package.json` runs through `scripts/run-worker-with-root-env.mjs`.

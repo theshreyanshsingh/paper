@@ -2,6 +2,7 @@ import { auth } from '@/auth';
 import { redirect } from 'next/navigation';
 
 import { ExtensionConnectClient } from './extension-connect-client';
+import { ExtensionConnectShell } from './extension-connect-shell';
 
 type Props = { searchParams: Promise<{ state?: string; extId?: string }> };
 
@@ -10,7 +11,10 @@ export default async function ExtensionConnectPage({ searchParams }: Props) {
   const { state, extId } = sp;
   if (!state || !extId) {
     return (
-      <div className="p-6 font-sans text-sm text-zinc-600">Invalid link. Open Paper from the extension.</div>
+      <ExtensionConnectShell
+        title="Welcome back!"
+        message="Invalid link. Open Paper from the extension and try again."
+      />
     );
   }
   const session = await auth();

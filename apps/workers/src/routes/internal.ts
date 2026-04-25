@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { parseDomainEvent } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
+import { sendAuthEmail } from '../lib/auth-email';
 import { lpushDomainEvent } from '../lib/upstash-enqueue';
 import type { PaperBindings } from '../types';
 
@@ -13,6 +14,26 @@ const ensureUserBodySchema = z.object({
   email: z.string().email(),
   name: z.string().max(256).nullable().optional(),
 });
+
+const authMailBodySchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('otp_code'),
+    to: z.string().email(),
+    code: z.string().length(6),
+  }),
+  z.object({
+    kind: z.literal('welcome'),
+    to: z.string().email(),
+    name: z.string().max(256).nullable().optional(),
+  }),
+  z.object({
+    kind: z.literal('sign_in_activity'),
+    to: z.string().email(),
+    name: z.string().max(256).nullable().optional(),
+    provider: z.enum(['email', 'google', 'github']),
+    occurredAt: z.string().datetime().optional(),
+  }),
+]);
 
 /** Next.js: map logged-in `web_users` to D1 and return workspace for extension token minting. */
 app.post('/extension/ensure-user', requireInternal, async (c) => {
@@ -37,6 +58,29 @@ app.post('/extension/ensure-user', requireInternal, async (c) => {
     name: b.name ?? null,
   });
   return c.json(out);
+});
+
+/** Web auth mail delivery owned by the Worker backend (OTP, welcome, sign-in activity). */
+app.post('/mail/auth', requireInternal, async (c) => {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const parsed = authMailBodySchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+  try {
+    const sent = await sendAuthEmail(c.env, parsed.data);
+    return c.json({ ok: true, skipped: 'skipped' in sent });
+  } catch (error) {
+    return c.json(
+      { error: 'Could not send auth mail', details: error instanceof Error ? error.message : String(error) },
+      502
+    );
+  }
 });
 
 /** Jobs: resolve `userId` → email for Resend (D1 is source of truth for users). */

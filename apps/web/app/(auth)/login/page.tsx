@@ -1,3 +1,5 @@
+import { auth } from '@/auth';
+import { LoginRedirect } from '@/components/login-redirect';
 import { LoginForm } from '@/components/login-form';
 import { safeCallbackUrl } from '@/lib/safe-callback-url';
 
@@ -7,7 +9,11 @@ export default async function LoginPage({
   searchParams: Promise<{ callbackUrl?: string }>;
 }) {
   const sp = await searchParams;
-  const callbackUrl = safeCallbackUrl(sp.callbackUrl);
+  const callbackUrl = safeCallbackUrl(sp.callbackUrl, '/dashboard');
+  const session = await auth();
+  if (session?.user?.id) {
+    return <LoginRedirect callbackUrl={callbackUrl} />;
+  }
   const googleAuthAvailable = Boolean(
     process.env.AUTH_GOOGLE_ID && process.env.AUTH_GOOGLE_SECRET,
   );
