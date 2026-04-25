@@ -8,31 +8,45 @@
 cp .env.example .env
 ```
 
+For local development, Paper’s package scripts load the **repo-root** `.env` for `apps/web`, `apps/jobs`, and local Worker runs. `apps/workers/wrangler.toml` should be treated as the Cloudflare binding/default config, not as the canonical place for secrets. See [`configuration.md`](configuration.md) for the complete per-service variable matrix and [`credentials.md`](credentials.md) for step-by-step credential setup.
+
 Set at least:
 
 - **`DATABASE_URL`** — shared by `apps/jobs` (pgvector, checkpoints) and **`apps/web`** (NextAuth email/OTP and `web_users`). Run `bun run migrate:pg` so all SQL in `migrations/postgres/` (including `0002_web_auth.sql`) is applied.
 - **`AUTH_SECRET`**, **`AUTH_URL`** (public base URL of the web app, e.g. `http://localhost:3000`) — required for sign-in and OAuth callbacks.
 - **`RESEND_API_KEY`**, **`EMAIL_FROM`** — optional in dev; needed to deliver OTP codes in production (or use Mailpit in Docker; without Resend, dev OTP is logged on the **server** console).
 - Optional OAuth: **`AUTH_GOOGLE_ID`** / **`AUTH_GOOGLE_SECRET`**, **`AUTH_GITHUB_ID`** / **`AUTH_GITHUB_SECRET`** — register redirect URLs: `{AUTH_URL}/api/auth/callback/google` and `{AUTH_URL}/api/auth/callback/github`.
-- **`REDIS_URL`** for job queues, **`OPENROUTER_API_KEY`** for embeddings/chat in jobs, and R2 / Worker variables as needed for capture and the edge API.
+- **`REDIS_URL`** for job queues, **`OPENROUTER_API_KEY`** for embeddings/chat in jobs, and Worker values such as **`PAPER_INTERNAL_SECRET`** / **`PAPER_EXTENSION_JWT_SECRET`** for capture and the edge API.
 
 ## 2) Start local data services
 
 ```bash
-docker compose up -d postgres redis
+docker compose up -d --wait postgres redis
 bun run migrate:pg
 ```
 
-`migrate:pg` runs SQL in `migrations/postgres/` in order against `DATABASE_URL` (default in compose: `postgresql://paper:paper@127.0.0.1:5432/paper`), including app embeddings **and** web authentication tables.
+`migrate:pg` runs SQL in `migrations/postgres/` in order against `DATABASE_URL` (default in compose: `postgresql://paper:paper@127.0.0.1:5432/paper`), including app embeddings **and** web authentication tables. Applied files are tracked in `paper_schema_migrations`, so rerunning the command skips migrations that already ran.
+
+If your Docker Compose version does not support `--wait`, run `docker compose up -d postgres redis`, wait until `docker compose ps` reports Postgres as healthy, and then run `bun run migrate:pg`. On a brand-new volume Postgres starts a temporary initialization server and then restarts; connecting during that restart can produce `Connection terminated unexpectedly`, so the migration script retries automatically.
 
 ## 3) D1 schema (Cloudflare)
 
-The repo includes a placeholder `database_id` in `apps/workers/wrangler.toml` so builds succeed; for a real Cloudflare account, run `npx wrangler d1 create paper` and replace it with the returned UUID. Then from `apps/workers` run:
+`apps/workers/wrangler.toml` declares the Worker D1 binding. For your own Cloudflare account, run `npx wrangler d1 create Paper` and set the returned UUID as `database_id` in that file. Then from `apps/workers` run migrations against the `DB` binding:
 
 ```bash
 cd apps/workers
-bunx wrangler d1 migrations apply paper --local   # or --remote for production
+bunx wrangler d1 migrations apply DB --local
+bunx wrangler d1 migrations apply DB --remote
 ```
+
+For local Worker development:
+
+- `bun run dev` in `apps/workers` forwards the repo-root `.env` into Wrangler and runs fast local Miniflare simulations of D1/R2.
+- `bun run dev:remote` in `apps/workers` uploads a temporary preview Worker to Cloudflare and connects bindings to the real remote D1/R2 resources.
+- Keep secrets in the repo-root `.env` locally.
+- For deployed Workers, set secrets with `wrangler secret put PAPER_INTERNAL_SECRET` and `wrangler secret put PAPER_EXTENSION_JWT_SECRET`.
+- `bunx wrangler login` is enough for local interactive Wrangler commands. `bunx wrangler whoami` shows the logged-in account and scopes, not an API key.
+- Cloudflare account credentials such as `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and R2 S3 keys are for Wrangler/tooling. They are not Worker runtime variables.
 
 ## 4) Web app and sign-in
 
@@ -44,6 +58,7 @@ bunx wrangler d1 migrations apply paper --local   # or --remote for production
 - **Web:** `bun run dev --filter=@paper/web` (or `bun dev` at repo root for turbo)
 - **Jobs:** `bun run dev --filter=@paper/jobs` (requires `DATABASE_URL`, `REDIS_URL`, `OPENROUTER_API_KEY`)
 - **Workers (edge API):** `cd apps/workers && bun run dev` — binds D1 and R2 per `wrangler.toml`
+- **Workers against real Cloudflare resources:** `cd apps/workers && bun run dev:remote` — slower, but D1/R2 are remote instead of simulated
 
 ## 6) Extension
 
@@ -51,5 +66,5 @@ Build with `bun run build --filter=@paper/extension` and load **`apps/extension/
 
 ## Notes
 
-- **R2** is the S3-compatible object store for meeting media; configure credentials and bucket in your environment/Wrangler. For local S3-compatible storage, use the Minio profile in `docker compose` (see `docs/docker.md`).
+- **R2** is the object store for meeting media. Worker runtime uses the `AUDIO_BUCKET` binding in `apps/workers/wrangler.toml`; R2 S3 API credentials are only needed for external tools/scripts that bypass the Worker binding.
 - For email, set `RESEND_API_KEY` and `EMAIL_FROM` or use the `dev-tools` profile with Mailpit in `docker compose`.

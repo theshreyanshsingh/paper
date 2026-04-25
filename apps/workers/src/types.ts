@@ -2,8 +2,12 @@ export type PaperBindings = {
   DB: D1Database;
   AUDIO_BUCKET: R2Bucket;
   PAPER_VERSION?: string;
-  /** Shared secret for jobs → Worker segment append. Set in [vars] and match jobs `PAPER_INTERNAL_SECRET`. */
+  /** Shared secret for web/jobs -> Worker internal routes. Set as a Worker secret in production. */
   PAPER_INTERNAL_SECRET?: string;
+  /** HMAC key for extension JWTs; must match `PAPER_EXTENSION_JWT_SECRET` in the web app. */
+  PAPER_EXTENSION_JWT_SECRET?: string;
+  /** Public web app base URL for recording detail links. */
+  PAPER_APP_URL?: string;
   /** Upstash REST for `POST /v1/internal/queue` (optional). */
   UPSTASH_REDIS_REST_URL?: string;
   UPSTASH_REDIS_REST_TOKEN?: string;

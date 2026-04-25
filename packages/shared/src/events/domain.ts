@@ -39,11 +39,20 @@ export const agentUserMessageEventSchema = eventEnvelopeBaseSchema.extend({
   text: z.string().min(1),
 });
 
+export const recordingTranscriptionRequestedSchema = eventEnvelopeBaseSchema.extend({
+  type: z.literal('recording.transcription.requested'),
+  recordingId: z.string().min(1),
+  r2Prefix: z.string().min(1),
+  idempotencyKey: z.string().min(1),
+  occurredAt: z.string().datetime().optional(),
+});
+
 export const domainEventSchema = z.discriminatedUnion('type', [
   transcribeEventSchema,
   embedEventSchema,
   emailDeliveryEventSchema,
   agentUserMessageEventSchema,
+  recordingTranscriptionRequestedSchema,
 ]);
 
 export const parseDomainEvent = (value: unknown) => {
@@ -60,5 +69,6 @@ export type TranscribeEvent = z.infer<typeof transcribeEventSchema>;
 export type EmbedEvent = z.infer<typeof embedEventSchema>;
 export type EmailDeliveryEvent = z.infer<typeof emailDeliveryEventSchema>;
 export type AgentUserMessageEvent = z.infer<typeof agentUserMessageEventSchema>;
+export type RecordingTranscriptionRequestedEvent = z.infer<typeof recordingTranscriptionRequestedSchema>;
 export type DomainEvent = z.infer<typeof domainEventSchema>;
 export type ChatRequestBody = z.infer<typeof chatRequestBodySchema>;

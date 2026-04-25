@@ -4,6 +4,9 @@
   "workspaces": {
     "": {
       "name": "paper",
+      "dependencies": {
+        "jose": "^5.9.0",
+      },
       "devDependencies": {
         "@eslint/js": "^9.20.0",
         "eslint": "^9.20.0",

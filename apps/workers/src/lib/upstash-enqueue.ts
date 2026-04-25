@@ -3,7 +3,7 @@ import { Redis } from '@upstash/redis';
 import type { PaperBindings } from '../types';
 
 function queueKeyForEvent(t: string): `paper:queue:transcription` | `paper:queue:embedding` | `paper:queue:email` {
-  if (t === 'transcription.queued') {
+  if (t === 'transcription.queued' || t === 'recording.transcription.requested') {
     return 'paper:queue:transcription';
   }
   if (t === 'embedding.queued') {

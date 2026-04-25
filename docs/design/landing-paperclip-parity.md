@@ -5,7 +5,7 @@ Reference: [https://paperclip.ing](https://paperclip.ing) for **layout rhythm**,
 ## Checklist (Paper marketing)
 
 - [x] Hero (large type, CTA, GitHub, docs)
-- [x] Onboarding: D1 + R2 (see `docs/self-hosting.md`; no root compose Postgres/Minio)
+- [x] Onboarding: D1 + R2 via Worker bindings, with local Postgres/Redis and optional Minio documented in `docs/self-hosting.md` / `docs/docker.md`
 - [x] Testimonial grid
 - [x] 3-step “Manage X not Y” section
 - [x] Bento feature grid

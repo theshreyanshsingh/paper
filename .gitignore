@@ -9,6 +9,11 @@ out
 .wrangler
 .env
 .env.local
+**/.env
+**/.env.local
+**/.env.*.local
+**/.dev.vars
+**/.dev.vars.*
 *.log
 .DS_Store
 coverage

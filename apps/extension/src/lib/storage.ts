@@ -2,6 +2,7 @@ import {
   PAPER_API_BASE_KEY,
   PAPER_DEFAULT_API_BASE,
   PAPER_DEFAULT_WORKSPACE_ID,
+  PAPER_OAUTH_STATE_KEY,
   PAPER_RECORDING_MODE_KEY,
   PAPER_SESSION_KEY,
   PAPER_WORKSPACE_ID_KEY,
@@ -42,17 +43,35 @@ export async function setWorkspaceId(id: string): Promise<void> {
   await chrome.storage.local.set({ [PAPER_WORKSPACE_ID_KEY]: id });
 }
 
-export async function getSession(): Promise<SessionState> {
+export async function getOauthState(): Promise<string | undefined> {
+  const raw = await chrome.storage.local.get([PAPER_OAUTH_STATE_KEY]);
+  const v = raw[PAPER_OAUTH_STATE_KEY] as unknown;
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
+}
+
+export async function setOauthState(state: string | undefined): Promise<void> {
+  if (!state) {
+    await chrome.storage.local.remove([PAPER_OAUTH_STATE_KEY]);
+    return;
+  }
+  await chrome.storage.local.set({ [PAPER_OAUTH_STATE_KEY]: state });
+}
+
+export async function getSession(): Promise<SessionState | null> {
   const raw = await chrome.storage.local.get([PAPER_SESSION_KEY]);
   const v = raw[PAPER_SESSION_KEY] as unknown;
   const parsed = sessionStateSchema.safeParse(v);
   if (parsed.success) return parsed.data;
-  return { signedIn: false };
+  return null;
 }
 
 export async function setSession(s: SessionState): Promise<void> {
   const parsed = sessionStateSchema.parse(s);
   await chrome.storage.local.set({ [PAPER_SESSION_KEY]: parsed });
+}
+
+export async function clearSession(): Promise<void> {
+  await chrome.storage.local.remove([PAPER_SESSION_KEY]);
 }
 
 export async function getRecordingMode(): Promise<RecordingMode | undefined> {

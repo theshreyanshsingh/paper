@@ -1,5 +1,5 @@
 import {
-  PAPER_DEMO_MEETING_ID,
+  PAPER_SESSION_KEY,
   paperUiCopy,
   recordingModeSchema,
   type RecordingMode,
@@ -11,11 +11,9 @@ import {
   getAppBaseUrl,
   getRecordingMode,
   getSession,
-  getWorkspaceId,
   setApiBaseUrl,
   setAppBaseUrl,
   setRecordingMode,
-  setSession,
   setWorkspaceId,
 } from '../../src/lib/storage';
 
@@ -40,14 +38,6 @@ const IC = {
     '<path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>'
   ),
   x: svg('<path d="M18 6L6 18M6 6l12 12"/>'),
-  monitor: svg('<rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>'),
-  camOff: svg(
-    '<line x1="1" y1="1" x2="23" y2="23"/><path d="M16 16a2 2 0 0 1-1.1.5H4a2 2 0 0 1-2-2V6a2 2 0 0 1 1.1-1.8"/><path d="M21 3l-4 4"/><path d="M21 3v6a2 2 0 0 1-2 2h-1"/><path d="M10.3 3H5a2 2 0 0 0-2 2v5"/>'
-  ),
-  micOff: svg(
-    '<line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.5"/><path d="M17 11.1A5 5 0 0 1 19 16v1a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-1a5 5 0 0 1 2-4"/><line x1="12" y1="19" x2="12" y2="23"/>'
-  ),
-  lock: svg('<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>'),
   audio: svg(
     '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/>'
   ),
@@ -64,19 +54,14 @@ function wireClose(wrap: HTMLElement): void {
   });
 }
 
-/** Left rail: transcript (matches landing “Live transcript” focus) + dev stream test. */
-function transcriptRailHtml(): string {
-  return `
-    <aside class="paper-popup-rail" aria-label="Transcript">
-      <p class="paper-rail-kicker">Transcript</p>
-      <button type="button" class="paper-rail-test" id="transcriptTest">Test stream</button>
-    </aside>`;
-}
-
-function wireTranscriptTest(wrap: HTMLElement, st: HTMLElement, er: HTMLElement): void {
-  wrap.querySelector('#transcriptTest')?.addEventListener('click', () => {
-    void runTestSse(st, er);
-  });
+function setInPageChipMode(enabled: boolean): void {
+  const host = document.getElementById(PAPER_INPAGE_HOST_ID);
+  if (!host) {
+    return;
+  }
+  host.style.top = enabled ? 'auto' : '16px';
+  host.style.bottom = enabled ? '16px' : 'auto';
+  host.style.width = enabled ? 'min(260px,calc(100vw - 32px))' : 'min(360px,calc(100vw - 32px))';
 }
 
 function modeTabsHtml(active: RecordingMode, context: 'choose' | 'ready'): string {
@@ -94,44 +79,34 @@ function renderSignIn(): void {
   const wrap = el(`
     <div class="paper-shell">
       <p class="paper-kicker">Step 1 · ${paperUiCopy.name}</p>
-      <h1 class="paper-title">Connect your account</h1>
-      <p class="paper-lead">Sign in to Paper in a tab, then set the API and workspace so capture can talk to your stack.</p>
-      <div class="paper-row">
-        <input class="paper-input" type="url" id="base" placeholder="http://localhost:3000" />
-        <button type="button" class="paper-btn paper-btn--inline" id="saveBase">Save</button>
-      </div>
-      <p class="paper-hint">App URL (opens login)</p>
-      <div class="paper-row" style="margin-top:0.5rem;flex-direction:column">
-        <input class="paper-input" type="url" id="apiBase" placeholder="http://127.0.0.1:8787" />
-        <input class="paper-input" type="text" id="wsId" placeholder="Workspace UUID" style="margin-top:0.35rem" />
-      </div>
-      <p class="paper-hint">Paper API (Wrangler) + workspace (seed: Personal)</p>
-      <button type="button" class="paper-btn paper-btn--primary" id="openLogin">Open sign in</button>
-      <button type="button" class="paper-btn" id="signedIn">I’m signed in — continue</button>
+      <h1 class="paper-title">Sign in</h1>
+      <p class="paper-lead">Use the same login as the website (email code, Google, or GitHub). A new tab will open — complete sign-in there, then return here.</p>
+      <button type="button" class="paper-btn paper-btn--primary" id="openLogin">Sign in in browser</button>
+      <details class="paper-dev-details" style="margin-top:12px">
+        <summary class="paper-hint" style="cursor:pointer">Advanced (local dev URLs)</summary>
+        <div class="paper-field-stack" style="margin-top:8px">
+          <label class="paper-label" for="base">App URL</label>
+          <input class="paper-input" type="url" id="base" placeholder="http://localhost:3000" />
+          <label class="paper-label" for="apiBase">API URL</label>
+          <input class="paper-input" type="url" id="apiBase" placeholder="http://127.0.0.1:8787" />
+        </div>
+        <button type="button" class="paper-btn" id="saveBase" style="margin-top:8px">Save URLs</button>
+      </details>
     </div>
   `);
   getRoot().replaceChildren(wrap);
   void (async () => {
     (wrap.querySelector('#base') as HTMLInputElement).value = await getAppBaseUrl();
     (wrap.querySelector('#apiBase') as HTMLInputElement).value = await getApiBaseUrl();
-    (wrap.querySelector('#wsId') as HTMLInputElement).value = await getWorkspaceId();
   })();
+  wrap.querySelector('#openLogin')?.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.OPEN_EXTENSION_LOGIN });
+  });
   wrap.querySelector('#saveBase')?.addEventListener('click', async () => {
     const u = (wrap.querySelector('#base') as HTMLInputElement).value.trim() || 'http://localhost:3000';
     const api = (wrap.querySelector('#apiBase') as HTMLInputElement).value.trim() || (await getApiBaseUrl());
-    const ws = (wrap.querySelector('#wsId') as HTMLInputElement).value.trim() || (await getWorkspaceId());
     await setAppBaseUrl(u);
     await setApiBaseUrl(api);
-    await setWorkspaceId(ws);
-  });
-  wrap.querySelector('#openLogin')?.addEventListener('click', async () => {
-    const base = await getAppBaseUrl();
-    const login = new URL('/login', base.endsWith('/') ? base : base + '/').href;
-    await chrome.tabs.create({ url: login });
-  });
-  wrap.querySelector('#signedIn')?.addEventListener('click', async () => {
-    await setSession({ signedIn: true });
-    await render();
   });
 }
 
@@ -152,13 +127,14 @@ function renderChooseMode(): void {
   const active: RecordingMode = 'video';
   const wrap = el(`
     <div class="paper-popup-layout">
-      ${transcriptRailHtml()}
       <div class="paper-popup-main">
         <header class="paper-cap-header">
           ${modeTabsHtml(active, 'choose')}
           <button type="button" class="paper-cap-iconbtn" id="capClose" title="Close">${IC.x}</button>
         </header>
         <div class="paper-cap-stack">
+          <p class="paper-kicker">Step 2 · Capture</p>
+          <h1 class="paper-title">Choose capture mode</h1>
           <p class="paper-cap-hint">Choose how ${paperUiCopy.name} captures the meeting.</p>
           <button type="button" class="paper-cap-pill" data-pick="video">
             <span class="paper-cap-pill-ico" aria-hidden="true">${IC.videoCam}</span>
@@ -176,9 +152,6 @@ function renderChooseMode(): void {
   `);
   getRoot().replaceChildren(wrap);
   wireClose(wrap);
-  const st = wrap.querySelector('#st') as HTMLElement;
-  const er = wrap.querySelector('#er') as HTMLElement;
-  wireTranscriptTest(wrap, st, er);
   wrap.querySelectorAll('[data-pick]').forEach((b) => {
     b.addEventListener('click', async () => {
       const p = (b as HTMLElement).getAttribute('data-pick');
@@ -190,70 +163,24 @@ function renderChooseMode(): void {
   bindModeTabs(wrap, 'choose');
 }
 
-async function runTestSse(stEl: HTMLElement, erEl: HTMLElement): Promise<void> {
-  stEl.textContent = '';
-  erEl.textContent = '';
-  try {
-    const api = (await getApiBaseUrl()).replace(/\/$/, '');
-    const ws = await getWorkspaceId();
-    const url = `${api}/v1/workspaces/${encodeURIComponent(ws)}/meetings/${PAPER_DEMO_MEETING_ID}/transcript/stream`;
-    stEl.textContent = 'Connecting…';
-    /** One-shot SSE from Workers closes the body; `EventSource` would fire `error` and looked like a failure. */
-    const res = await fetch(url, { mode: 'cors', credentials: 'omit' });
-    if (!res.ok) {
-      erEl.textContent = `HTTP ${res.status} — is the API up? (\`bun\` / wrangler dev) and is D1 seeded (\`0002_seed_dev\`)?`;
-      stEl.textContent = '';
-      return;
-    }
-    const text = await res.text();
-    const chunks: string[] = [];
-    for (const line of text.split('\n')) {
-      if (line.startsWith('data: ')) {
-        chunks.push(line.slice(6));
-      }
-    }
-    const last = chunks[chunks.length - 1];
-    stEl.textContent = last
-      ? last.length > 220
-        ? `${last.slice(0, 220)}…`
-        : last
-      : 'No data lines (meeting/segments missing in D1?)';
-    erEl.textContent = '';
-  } catch (e) {
-    stEl.textContent = '';
-    erEl.textContent = String(e);
-  }
-}
-
 function renderReady(mode: RecordingMode): void {
-  const isVideo = mode === 'video';
-  const camLabel = isVideo ? 'No camera' : 'Camera off';
-  const micLabel = 'No microphone';
   const wrap = el(`
     <div class="paper-popup-layout">
-      ${transcriptRailHtml()}
       <div class="paper-popup-main">
         <header class="paper-cap-header">
           ${modeTabsHtml(mode, 'ready')}
           <button type="button" class="paper-cap-iconbtn" id="capClose" title="Close">${IC.x}</button>
         </header>
         <div class="paper-cap-stack">
-          <button type="button" class="paper-cap-pill" id="rowTab">
-            <span class="paper-cap-pill-ico">${IC.monitor}</span>
-            <span>This tab</span>
-          </button>
-          <div class="paper-cap-pill paper-cap-pill--state" id="rowCam" role="status">
-            <span class="paper-cap-pill-ico paper-cap-pill-ico--warn">${IC.camOff}</span>
-            <span>${camLabel}</span>
-          </div>
-          <div class="paper-cap-pill paper-cap-pill--state" id="rowMic" role="status">
-            <span class="paper-cap-pill-ico paper-cap-pill-ico--warn">${IC.micOff}</span>
-            <span>${micLabel}</span>
-          </div>
+          <p class="paper-kicker">Ready</p>
+          <h1 class="paper-title">Capture this meeting</h1>
+          <p class="paper-cap-hint">${mode === 'video' ? 'Pick a detected meeting tab, or choose another tab/window/screen. Video and audio upload in chunks.' : 'Pick a detected meeting tab, or choose another tab/window/screen. Audio uploads in chunks.'}</p>
+          <div class="paper-source-list" id="sources"></div>
           <button type="button" class="paper-cap-pill paper-cap-pill--primary" id="go">
-            <span class="paper-cap-pill-ico">${IC.lock}</span>
-            <span>Start capture</span>
+            <span class="paper-cap-pill-ico">${mode === 'video' ? IC.videoCam : IC.audio}</span>
+            <span>Pick another tab/window/screen</span>
           </button>
+          <button type="button" class="paper-cap-pill" id="stop" style="display:none;margin-top:8px" title="Stop and upload">Stop &amp; finish</button>
           <p class="paper-cap-status paper-cap-status--ok" id="st"></p>
           <p class="paper-cap-status paper-cap-status--err" id="er"></p>
         </div>
@@ -266,32 +193,91 @@ function renderReady(mode: RecordingMode): void {
 
   const st = wrap.querySelector('#st') as HTMLElement;
   const er = wrap.querySelector('#er') as HTMLElement;
-  wrap.querySelector('#rowTab')?.addEventListener('click', () => {
-    st.textContent = 'Capture will use the active meeting tab when you start.';
-    er.textContent = '';
-  });
-  wrap.querySelector('#go')?.addEventListener('click', async () => {
-    st.textContent = '';
+  const stopBtn = wrap.querySelector('#stop') as HTMLButtonElement;
+  const sources = wrap.querySelector('#sources') as HTMLElement;
+  const root = getRoot();
+  let poll: ReturnType<typeof setInterval> | undefined;
+  const clearPoll = () => {
+    if (poll) {
+      clearInterval(poll);
+      poll = undefined;
+    }
+  };
+  stopBtn.addEventListener('click', async () => {
+    st.textContent = 'Stopping…';
     er.textContent = '';
     try {
-      const r = await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.START_CAPTURE });
+      await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE });
+      stopBtn.style.display = 'none';
+      root.classList.remove('paper--recording-chip');
+      setInPageChipMode(false);
+      st.textContent = 'Finishing upload in the background. The recording page is opening now.';
+    } catch (e) {
+      er.textContent = String(e);
+    }
+  });
+  const start = async (tabId?: number) => {
+    st.textContent = '';
+    er.textContent = '';
+    clearPoll();
+    try {
+      const r = await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.START_CAPTURE, tabId });
       if (r?.ok) {
-        st.textContent = 'Capture started. Keep the meeting tab active.';
+        root.classList.add('paper--recording-chip');
+        setInPageChipMode(true);
+        stopBtn.style.display = 'block';
+        st.textContent = 'Recording…';
+        poll = setInterval(async () => {
+          const s = await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_STATE });
+          if (!s?.ok) {
+            return;
+          }
+          if (s.capturing && s.activeRecording?.recordingId) {
+            st.textContent = 'Recording…';
+          }
+        }, 1_500);
       } else {
         er.textContent = r?.error ?? 'Failed to start capture';
       }
     } catch (e) {
       er.textContent = String(e);
     }
+  };
+  wrap.querySelector('#go')?.addEventListener('click', () => {
+    void start();
   });
-  wireTranscriptTest(wrap, st, er);
+  void chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_CAPTURE_SOURCES }).then((r) => {
+    if (!r?.ok || !Array.isArray(r.sources) || r.sources.length < 1) {
+      sources.innerHTML = '<p class="paper-cap-hint">No likely meeting tabs found. Use the native picker below.</p>';
+      return;
+    }
+    sources.replaceChildren(
+      ...r.sources.map((s: { id: number; title: string; url: string }) => {
+        const b = el(`
+          <button type="button" class="paper-source-btn">
+            <span class="paper-source-title"></span>
+            <span class="paper-source-url"></span>
+          </button>
+        `) as HTMLButtonElement;
+        (b.querySelector('.paper-source-title') as HTMLElement).textContent = s.title;
+        (b.querySelector('.paper-source-url') as HTMLElement).textContent = new URL(s.url).host;
+        b.addEventListener('click', () => {
+          void start(s.id);
+        });
+        return b;
+      })
+    );
+  });
 }
 
 async function render(): Promise<void> {
   const session = await getSession();
-  if (!session.signedIn) {
+  if (!session) {
     renderSignIn();
     return;
+  }
+  if (session.workspaceId) {
+    await setWorkspaceId(session.workspaceId);
   }
   const mode = await getRecordingMode();
   if (!mode) {
@@ -301,7 +287,19 @@ async function render(): Promise<void> {
   renderReady(mode);
 }
 
+function watchSessionRerender(): void {
+  if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) {
+    return;
+  }
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[PAPER_SESSION_KEY]) {
+      void render();
+    }
+  });
+}
+
 /** Entry for toolbar popup and for in-page `inpage.js` (same root id). */
 export async function startPaperUi(): Promise<void> {
+  watchSessionRerender();
   await render();
 }

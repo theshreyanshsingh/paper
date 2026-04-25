@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
-import { cpSync, existsSync } from 'node:fs';
+import { cpSync, existsSync, writeFileSync } from 'node:fs';
 
 export default defineConfig({
   base: './',
@@ -12,7 +12,6 @@ export default defineConfig({
       input: {
         background: resolve(__dirname, 'src/background/index.ts'),
         offscreen: resolve(__dirname, 'src/offscreen/index.ts'),
-        content: resolve(__dirname, 'src/content/index.ts'),
         popup: resolve(__dirname, 'app/popup/index.html'),
       },
       output: {
@@ -32,6 +31,10 @@ export default defineConfig({
         if (existsSync(m)) {
           cpSync(m, o);
         }
+        writeFileSync(
+          resolve(__dirname, 'dist/offscreen.html'),
+          '<!doctype html><html><head><meta charset="utf-8"></head><body><script type="module" src="./offscreen.js"></script></body></html>\n'
+        );
       },
     },
   ],

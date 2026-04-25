@@ -12,7 +12,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 }
 
 function queueKey(t: string): string {
-  if (t === 'transcription.queued') {
+  if (t === 'transcription.queued' || t === 'recording.transcription.requested') {
     return 'paper:queue:transcription';
   }
   if (t === 'embedding.queued') {

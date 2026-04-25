@@ -2,19 +2,19 @@ name = "paper-api"
 main = "src/index.ts"
 compatibility_date = "2024-12-30"
 
-# For production, replace `database_id` with the value from `npx wrangler d1 create paper`.
+# For production, replace `database_id` with the value from `npx wrangler d1 create Paper`.
 [[d1_databases]]
 binding = "DB"
-database_name = "paper"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_name = "Paper"
+database_id = "1fdc4cea-5eb5-4b65-ae70-b2c2c7f27278"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
 binding = "AUDIO_BUCKET"
 bucket_name = "paper"
 
-# Local: override in `.dev.vars` (gitignored) or `wrangler secret put PAPER_INTERNAL_SECRET` in prod.
+# Local `bun run dev` loads the repo-root `.env` and forwards it into Wrangler.
+# Production secrets must be set with `wrangler secret put ...`; do not store them here.
 [vars]
 PAPER_VERSION = "0.0.0"
-# Must match `PAPER_INTERNAL_SECRET` in `apps/jobs` (.env) when testing STT → Worker → embed.
-PAPER_INTERNAL_SECRET = "paper-dev-internal"
+PAPER_APP_URL = "http://localhost:3000"

@@ -1,13 +1,15 @@
 import { Hono } from 'hono';
 import { upgradeWebSocket } from 'hono/cloudflare-workers';
 import { agentClientMessageSchema, agentServerMessageSchema } from '@paper/shared';
+import { requireExtensionAuth, type ExtAuthVariables } from '../middleware/extension-auth';
 import type { PaperBindings } from '../types';
 
-const app = new Hono<{ Bindings: PaperBindings }>();
+const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
 
 /** `GET` upgrades to WebSocket: bidirectional agent chat (JSON frames per `packages/shared` WS types). */
 app.get(
   '/workspaces/:ws/meetings/:m/agent/ws',
+  requireExtensionAuth,
   async (c, next) => {
     if (!c.env.DB) {
       return c.json({ error: 'D1 not bound' }, 503);

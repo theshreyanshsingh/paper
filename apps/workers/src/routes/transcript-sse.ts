@@ -1,16 +1,17 @@
 import { Hono } from 'hono';
 import { transcriptSseDataSchema, type TranscriptSseData } from '@paper/shared';
 import { parseTranscriptStreamCursor } from '../lib/transcript-cursor';
+import { requireExtensionAuth, type ExtAuthVariables } from '../middleware/extension-auth';
 import type { PaperBindings } from '../types';
 
-const app = new Hono<{ Bindings: PaperBindings }>();
+const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
 
 /** Polling + heartbeats: keeps the connection open until the client aborts (or `maxDurationMs`). */
 const POLL_MS = 2_000;
 const HEARTBEAT_MS = 20_000;
 const DEFAULT_MAX_MS = 1000 * 60 * 30; // 30 minutes
 
-app.get('/workspaces/:ws/meetings/:m/transcript/stream', async (c) => {
+app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }

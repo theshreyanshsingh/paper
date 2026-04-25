@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsup src/main.ts --format esm --dts",
-    "dev": "tsx watch src/main.ts",
+    "dev": "node ../../scripts/run-with-root-env.mjs tsx watch src/main.ts",
     "lint": "eslint src",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"

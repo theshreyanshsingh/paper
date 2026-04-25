@@ -18,18 +18,17 @@ function buildHost(): HTMLElement {
   host.id = PAPER_INPAGE_HOST_ID;
   host.setAttribute('data-paper-inpage', '1');
   host.className = 'paper-inpage-host';
-  /** Full-height right sheet — not a small floating “popup square” in the page corner. */
+  /** Compact floating panel: rounded Paper card, not a full-height raw side sheet. */
   host.style.cssText = [
     'position:fixed',
-    'inset:0 0 0 auto',
+    'top:16px',
+    'right:16px',
     'z-index:2147483640',
-    'width:min(420px,100vw)',
-    'height:100vh',
-    'max-height:none',
-    'border-radius:0',
+    'width:min(360px,calc(100vw - 32px))',
+    'max-height:calc(100vh - 32px)',
+    'border-radius:20px',
     'overflow:auto',
-    'box-shadow:-12px 0 40px rgba(0,0,0,0.12)',
-    'border-left:1px solid rgba(0,0,0,0.08)',
+    'box-shadow:0 24px 70px rgba(0,0,0,0.16)',
     'background:#fff',
   ].join(';');
 

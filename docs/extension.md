@@ -10,7 +10,7 @@ bun run build --filter=@paper/extension
 # or from repo root after `bun run build` (turbo builds all)
 ```
 
-The loadable output is `apps/extension/dist/` (Vite places `app/popup/index.html` and the service worker, content script, `inpage.js`, and chunks there; `manifest.json` is copied into `dist` on build).
+The loadable output is `apps/extension/dist/` (Vite places `app/popup/index.html`, the service worker, offscreen recorder, `inpage.js`, and chunks there; `manifest.json` is copied into `dist` on build).
 
 ## No Chrome toolbar “popup square”
 
@@ -33,23 +33,24 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 
 ## First-run flow
 
-1. **App URL** — Save the Paper web origin (e.g. `http://localhost:3000`).
-2. **Sign in** — Open Paper in a tab, sign in, then in the extension click **I’m signed in — continue** (the extension only stores a local “signed in” flag; real auth is the web app session cookie on that origin).
-3. **Recording mode** — **Audio only** (tab audio) or **Video and audio** (tab capture with video + audio for Meet/Teams/Zoom web tabs).
-4. **Start capture** — A meeting tab must be open. Capture uses the Chrome `tabCapture` API; uploads to R2 are done by the server pipeline, not the extension yet.
+1. **App URL** — Save the Paper web origin (e.g. `http://localhost:3000`) only if you are not using the default.
+2. **Sign in** — Click **Sign in in browser**. The extension opens the normal web `/login` flow and receives a short-lived extension token through `/extension/connect`.
+3. **Recording mode** — Choose **audio only** or **video + audio**.
+4. **Start capture** — Pick a detected meeting tab (uses `tabCapture`) or choose another tab/window/screen through Chrome’s native picker (uses `desktopCapture`). Chunks upload directly to the Worker, which stores media in R2 and progress in D1.
+5. **Stop & finish** — The recording page opens immediately while final chunks upload and transcription starts.
 
 ## Permissions
 
-`manifest.json` includes `http://localhost:3000/*` and `http://127.0.0.1:3000/*` for opening login. For a deployed app, add your production `https://` origin to `host_permissions` and adjust the default app URL in the popup.
+`manifest.json` includes `http://localhost:3000/*` and `http://127.0.0.1:3000/*` in `externally_connectable` for the token bridge. For a deployed app, add your production `https://` origin before release and adjust the default app URL in the popup or settings.
 
 ## Architecture (how it fits the backend)
 
-- **Extension** — UI + `tabCapture` in the service worker; optional later: offscreen `MediaRecorder`, presigned **PUT** to R2, and **SSE/WebSocket** to Workers for transcript + agent.
-- **Web app (Next.js)** — Sign-in, org/workspace, meeting metadata; same browser profile shares cookies with the extension’s “Open sign in” flow.
-- **Cloudflare Workers** — HTTP API, **SSE** transcript stream, future **R2** presign + finalize; D1 for rows; CORS for your extension and web origins.
+- **Extension** — In-page UI, web-login token bridge, meeting-tab ranking, `tabCapture` for chosen tabs, `desktopCapture` fallback, offscreen `MediaRecorder`, chunk retry/backpressure, and authenticated Worker uploads.
+- **Web app (Next.js)** — Sign-in, extension token minting, web-to-D1 user mapping, and recording status pages.
+- **Cloudflare Workers** — Authenticated API, **SSE** transcript stream, R2 chunk uploads/finalize, D1 rows, and queue dispatch.
 - **Postgres (pgvector)** — Embeddings and checkpoints; **jobs** (Node/Bun) consume Redis, call **OpenRouter**, write vectors.
-- **R2** — Raw meeting audio/video objects once upload is wired from extension or jobs.
+- **R2** — Raw recording audio/video chunks.
 
-Data flows: **meeting tab → capture stream → (future) encoded chunks → R2**; **STT/segments → D1**; **text → embed job → OpenRouter → Postgres**; **agent** reads D1 + pgvector through Workers and jobs as those pieces land.
+Data flows: **meeting tab/window/screen → offscreen recorder → Worker auth upload → R2 + D1**; **recording finalized → jobs STT provider → D1 recording transcript segments**; **text → embed job → OpenRouter → Postgres**.
 
 See also: [`docs/api/streaming.md`](api/streaming.md), [`docs/database.md`](database.md), [`docs/openrouter.md`](openrouter.md).

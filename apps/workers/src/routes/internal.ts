@@ -2,10 +2,42 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { parseDomainEvent } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
+import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
 import { lpushDomainEvent } from '../lib/upstash-enqueue';
 import type { PaperBindings } from '../types';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
+
+const ensureUserBodySchema = z.object({
+  webUserId: z.string().min(1).max(128),
+  email: z.string().email(),
+  name: z.string().max(256).nullable().optional(),
+});
+
+/** Next.js: map logged-in `web_users` to D1 and return workspace for extension token minting. */
+app.post('/extension/ensure-user', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = ensureUserBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const out = await ensureD1UserForWeb({
+    db: c.env.DB,
+    webUserId: b.webUserId,
+    email: b.email,
+    name: b.name ?? null,
+  });
+  return c.json(out);
+});
 
 /** Jobs: resolve `userId` → email for Resend (D1 is source of truth for users). */
 app.get('/users/:userId', requireInternal, async (c) => {
@@ -108,6 +140,116 @@ app.put('/r2/:key{.+}', requireInternal, async (c) => {
     httpMetadata: c.req.header('content-type') ? { contentType: c.req.header('content-type')! } : undefined,
   });
   return c.json({ ok: true, key });
+});
+
+const completeSttBody = z.object({
+  recordingId: z.string().min(1),
+  at: z.number().int().optional(),
+});
+
+/** Jobs: mark recording as ready after STT has written segments. */
+app.post('/recording/complete-stt', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const raw: unknown = await c.req.json();
+  const p = completeSttBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const at = p.data.at ?? Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare('UPDATE recordings SET status = ?1, updated_at = ?2 WHERE id = ?3')
+    .bind('ready', at, p.data.recordingId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const recordingLookupBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+});
+
+/** Next.js: fetch status for a logged-in user without an extension token. */
+app.post('/recording/lookup', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingLookupBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const r = await c.env.DB.prepare(
+    'SELECT id, user_id, status, r2_prefix, expected_parts, uploaded_parts, started_at, ended_at, capture_mode, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{
+      id: string;
+      user_id: string;
+      status: string;
+      r2_prefix: string | null;
+      expected_parts: number | null;
+      uploaded_parts: number;
+      started_at: number | null;
+      ended_at: number | null;
+      capture_mode: string;
+      created_at: number;
+    }>();
+  if (!r || r.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const segments = await c.env.DB.prepare(
+    `SELECT id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at
+     FROM recording_transcript_segments
+     WHERE recording_id = ?1
+     ORDER BY sequence ASC
+     LIMIT 500`
+  )
+    .bind(r.id)
+    .all<{
+      id: string;
+      sequence: number;
+      start_ms: number;
+      end_ms: number;
+      text: string;
+      speaker_label: string | null;
+      stt_model: string | null;
+      created_at: number;
+    }>();
+  return c.json({
+    id: r.id,
+    status: r.status,
+    r2Prefix: r.r2_prefix,
+    expectedParts: r.expected_parts,
+    uploadedParts: r.uploaded_parts,
+    startedAt: r.started_at,
+    endedAt: r.ended_at,
+    captureMode: r.capture_mode,
+    createdAt: r.created_at,
+    transcriptSegments: (segments.results ?? []).map((s) => ({
+      id: s.id,
+      sequence: s.sequence,
+      startMs: s.start_ms,
+      endMs: s.end_ms,
+      text: s.text,
+      speakerLabel: s.speaker_label,
+      sttModel: s.stt_model,
+      createdAt: s.created_at,
+    })),
+  });
 });
 
 export { app as internalRoutes };

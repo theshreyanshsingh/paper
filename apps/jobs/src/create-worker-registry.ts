@@ -1,6 +1,7 @@
 import type Redis from 'ioredis';
 import { processEmbedMessage } from './consumers/embed-chunk';
 import { processSttMessage } from './consumers/stt-chunk';
+import { processRecordingTranscription } from './consumers/recording-stt';
 import { processEmailDelivery } from './consumers/email-delivery';
 import { parseDomainEvent } from '@paper/shared';
 
@@ -30,6 +31,9 @@ export function createWorkerRegistry(deps: { redis: Redis }) {
       switch (ev.type) {
         case 'transcription.queued':
           await processSttMessage(ev, { redis: deps.redis });
+          break;
+        case 'recording.transcription.requested':
+          await processRecordingTranscription(ev, { redis: deps.redis });
           break;
         case 'embedding.queued':
           await processEmbedMessage(ev);

@@ -1,26 +1,29 @@
 import type { TranscribeEvent } from '@paper/shared';
 import type Redis from 'ioredis';
+import { transcribeSource } from './stt-provider';
 
 export async function processSttMessage(ev: TranscribeEvent, ctx: { redis: Redis }): Promise<void> {
   const base = process.env.PAPER_API_BASE?.replace(/\/$/, '');
   const secret = process.env.PAPER_INTERNAL_SECRET;
   if (!base || !secret) {
-    // eslint-disable-next-line no-console
     console.log('[stt] skip (set PAPER_API_BASE + PAPER_INTERNAL_SECRET to append D1 + queue embed)', ev.meetingId);
     return;
   }
 
-  const text = `[STT placeholder] Object ${ev.r2ObjectKey} — wire Deepgram or your STT here.`;
+  const [segment] = await transcribeSource({ kind: 'object', r2ObjectKey: ev.r2ObjectKey });
+  if (!segment) {
+    console.log('[stt] no transcript segments emitted', ev.meetingId);
+    return;
+  }
   const r = await fetch(
     `${base}/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/meetings/${encodeURIComponent(ev.meetingId)}/segments`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
-      body: JSON.stringify({ text, startMs: 0, endMs: 1500, speakerLabel: 'stt' }),
+      body: JSON.stringify(segment),
     }
   );
   if (!r.ok) {
-    // eslint-disable-next-line no-console
     console.error('[stt] Worker segment append failed', r.status, await r.text());
     return;
   }
@@ -37,6 +40,5 @@ export async function processSttMessage(ev: TranscribeEvent, ctx: { redis: Redis
     occurredAt: new Date().toISOString(),
   };
   await ctx.redis.lpush('paper:queue:embedding', JSON.stringify(embedPayload));
-  // eslint-disable-next-line no-console
   console.log('[stt] segment written + embed queued', ev.meetingId, row.id);
 }

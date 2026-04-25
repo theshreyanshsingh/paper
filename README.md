@@ -20,16 +20,26 @@
 ```bash
 cp .env.example .env
 bun install
-docker compose up -d postgres redis
+docker compose up -d --wait postgres redis
 bun run migrate:pg
 bun dev
 ```
 
-Run `bun run dev` in `apps/workers` for the edge API (D1 + R2 bindings), and the web app on port 3000 from the root `bun dev` (turbo) or `bun run dev --filter=@paper/web`. Apply D1 migrations from `apps/workers` as described in `docs/self-hosting.md`.
+If your Docker Compose version does not support `--wait`, run `docker compose up -d postgres redis`, wait until `docker compose ps` shows Postgres as healthy, then run `bun run migrate:pg`. The migration script also retries while Postgres is still finishing first-time initialization.
+
+Local config is split intentionally:
+
+- Repo-root `.env` is the local source of truth for `apps/web`, `apps/jobs`, and local Worker dev scripts.
+- `apps/workers/wrangler.toml` defines Cloudflare bindings and non-secret defaults, not local secrets.
+- Deployed Worker secrets such as `PAPER_INTERNAL_SECRET` and `PAPER_EXTENSION_JWT_SECRET` must be set with `wrangler secret put ...`.
+
+`bun dev` runs the monorepo dev tasks through Turbo. You can also run apps individually: `bun run dev --filter=@paper/web` for the web app, `bun run dev --filter=@paper/jobs` for queue consumers, and `cd apps/workers && bun run dev` for the Worker API with D1/R2 bindings. Apply D1 migrations from `apps/workers` as described in `docs/self-hosting.md`.
 
 ## Documentation
 
 - `docs/self-hosting.md` — end-to-end self-host (Postgres, Redis, **NextAuth** / OAuth, Workers, D1)
+- `docs/configuration.md` — `.env`, `wrangler.toml`, Cloudflare credentials, and per-service variable ownership
+- `docs/credentials.md` — step-by-step guide to obtain every required key/secret
 - `docs/docker.md` — compose services
 - `docs/extension.md` — build and **load the Chrome extension**
 - `docs/openrouter.md` — OpenRouter API key + `HTTP-Referer` / `X-Title` headers

@@ -57,6 +57,49 @@ segments.post('/workspaces/:ws/meetings/:m/segments', requireInternal, async (c)
   return c.json({ id, sequence: nextSeq, text, startMs, endMs });
 });
 
+/** STT / jobs: append a transcript segment for a finished recording. */
+segments.post('/workspaces/:ws/recordings/:rid/segments', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const workspaceId = c.req.param('ws');
+  const recordingId = c.req.param('rid');
+  const raw: unknown = await c.req.json();
+  const parsed = bodySchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+  const { text, startMs, endMs, speakerLabel } = parsed.data;
+
+  const r = await c.env.DB.prepare(
+    'SELECT id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(recordingId, workspaceId)
+    .first<{ id: string }>();
+  if (!r) {
+    return c.json({ error: 'Recording not found for workspace' }, 404);
+  }
+
+  const row = await c.env.DB.prepare(
+    'SELECT COALESCE(MAX(sequence), -1) as n FROM recording_transcript_segments WHERE recording_id = ?1'
+  )
+    .bind(recordingId)
+    .first<{ n: number }>();
+  const nextSeq = (row?.n ?? -1) + 1;
+  const id = crypto.randomUUID();
+  const now = Math.floor(Date.now() / 1000);
+
+  await c.env.DB.prepare(
+    `INSERT INTO recording_transcript_segments
+      (id, recording_id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pipe', ?8)`
+  )
+    .bind(id, recordingId, nextSeq, startMs, endMs, text, speakerLabel ?? null, now)
+    .run();
+
+  return c.json({ id, sequence: nextSeq, text, startMs, endMs });
+});
+
 /** Transcript correction: update text and re-queue embedding (delete+rechunk happens in jobs). */
 segments.patch(
   '/workspaces/:ws/meetings/:m/segments/:segmentId',

@@ -1,69 +1,178 @@
 import type { RecordingMode } from '@paper/shared';
+import { chooseDesktopStreamId } from '../lib/desktop-pick';
+import { getApiBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
 
-type CaptureState = 'idle' | 'capturing';
+type ActiveRecording = { recordingId: string; recordingPageUrl: string };
+type OffscreenResponse = { ok: true } | { ok: false; error: string };
+export type MeetingCandidate = { id: number; title: string; url: string; score: number };
+type CaptureSource =
+  | { kind: 'tab'; tabId: number; title?: string; url?: string }
+  | { kind: 'desktop' };
 
-let state: CaptureState = 'idle';
-let currentStream: MediaStream | null = null;
+let state: 'idle' | 'capturing' = 'idle';
+let active: ActiveRecording | null = null;
 
-export function getCaptureState(): CaptureState {
+export function getCaptureState(): 'idle' | 'capturing' {
   return state;
 }
 
-function isMeetUrl(url: string | undefined): boolean {
-  if (!url) return false;
-  return /meet\.google\.com|\/zoom\.us|teams\.(microsoft|live)\.com/.test(url);
+export function getActiveRecording(): ActiveRecording | null {
+  return active;
 }
 
-function revokeStream(): void {
-  currentStream?.getTracks().forEach((t) => t.stop());
-  currentStream = null;
-}
-
-/**
- * Start tab capture for the active or focused meeting tab. Strips prior stream.
- * R2 upload is handled by the worker pipeline; this only acquires a MediaStream.
- */
-export async function startCaptureWithMode(mode: RecordingMode): Promise<void> {
-  if (state === 'capturing') {
-    revokeStream();
-    state = 'idle';
+async function ensureOffscreenDocument(): Promise<void> {
+  if (await chrome.offscreen.hasDocument()) {
+    return;
   }
-  const tabs = await chrome.tabs.query({ lastFocusedWindow: true });
-  let meet = tabs.find((t) => isMeetUrl(t.url));
-  if (!meet) {
-    const all = await chrome.tabs.query({});
-    meet = all.find((t) => isMeetUrl(t.url));
-  }
-  if (!meet?.id) {
-    throw new Error('No Google Meet, Zoom web, or Teams web tab in this profile.');
-  }
-
-  const tabId = meet.id;
-  const captureOpts = { audio: true, video: mode === 'video', targetTabId: tabId };
-  await new Promise<void>((resolve, reject) => {
-    chrome.tabCapture.capture(
-      captureOpts as Parameters<typeof chrome.tabCapture.capture>[0],
-      (stream) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        if (!stream) {
-          reject(new Error('tabCapture: empty stream'));
-          return;
-        }
-        revokeStream();
-        currentStream = stream;
-        state = 'capturing';
-        // eslint-disable-next-line no-console
-        console.log('paper: tab capture started', { mode, tabId: meet.id });
-        resolve();
-      }
-    );
+  await chrome.offscreen.createDocument({
+    url: 'offscreen.html',
+    reasons: [chrome.offscreen.Reason.USER_MEDIA],
+    justification: 'Record desktop, tab, or window audio/video and upload to Paper.',
   });
 }
 
-export function stopCapture(): void {
-  revokeStream();
-  state = 'idle';
+function meetingScore(tab: chrome.tabs.Tab): number {
+  const haystack = `${tab.url ?? ''} ${tab.title ?? ''}`.toLowerCase();
+  let score = 0;
+  if (/meet\.google\.com|teams\.(microsoft|live)\.com|zoom\.us|whereby\.com|around\.co|webex\.com/.test(haystack)) {
+    score += 100;
+  }
+  if (/\b(meet|meeting|zoom|teams|webex|call|standup|sync)\b/.test(haystack)) {
+    score += 20;
+  }
+  if (tab.active) {
+    score += 5;
+  }
+  return score;
+}
+
+export async function listMeetingCandidates(): Promise<MeetingCandidate[]> {
+  const tabs = await chrome.tabs.query({ windowType: 'normal' });
+  return tabs
+    .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === 'number' && !!t.url?.startsWith('http'))
+    .map((t) => ({
+      id: t.id,
+      title: t.title?.trim() || t.url || `Tab ${t.id}`,
+      url: t.url ?? '',
+      score: meetingScore(t),
+    }))
+    .filter((t) => t.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+}
+
+function getTabStreamId(tabId: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      if (!streamId) {
+        reject(new Error('tabCapture: empty stream id'));
+        return;
+      }
+      resolve(streamId);
+    });
+  });
+}
+
+async function abortRecording(apiBase: string, accessToken: string, workspaceId: string, recordingId: string): Promise<void> {
+  await fetch(`${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/${encodeURIComponent(recordingId)}/abort`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }).catch(() => undefined);
+}
+
+/**
+ * Picks a source, starts a D1 + R2 recording, then streams time-sliced parts from an offscreen document.
+ */
+export async function startCaptureWithMode(mode: RecordingMode, source?: CaptureSource): Promise<void> {
+  if (state === 'capturing') {
+    await stopCapture();
+  }
+  const session = await getSession();
+  if (!session) {
+    throw new Error('Sign in with “Sign in in browser” first.');
+  }
+  const apiBase = (await getApiBaseUrl()).replace(/\/$/, '');
+  const workspaceId = session.workspaceId?.trim() || (await getWorkspaceId());
+  const picked =
+    source?.kind === 'tab'
+      ? {
+          kind: 'tab' as const,
+          tabId: source.tabId,
+          ...(await chrome.tabs.get(source.tabId).catch(() => ({} as chrome.tabs.Tab))),
+        }
+      : { kind: 'desktop' as const };
+  const streamId =
+    picked.kind === 'tab'
+      ? await getTabStreamId(picked.tabId)
+      : await chooseDesktopStreamId(['tab', 'screen', 'window', 'audio']);
+  const startRes = await fetch(
+    `${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/start`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`,
+      },
+      body: JSON.stringify({
+        captureMode: mode === 'video' ? 'video' : 'audio',
+        sourceType: picked.kind === 'tab' ? 'tab' : 'screen',
+        title: picked.kind === 'tab' ? picked.title ?? 'Meeting capture' : 'Extension capture',
+        sourceTabTitle: picked.kind === 'tab' ? picked.title ?? null : null,
+        sourceUrl: picked.kind === 'tab' ? picked.url ?? null : null,
+      }),
+    }
+  );
+  if (!startRes.ok) {
+    const t = await startRes.text();
+    throw new Error(t || `Start recording failed (${startRes.status})`);
+  }
+  const started = (await startRes.json()) as {
+    recordingId: string;
+    recordingPageUrl: string;
+  };
+  if (!started.recordingId) {
+    throw new Error('Invalid start response');
+  }
+  await ensureOffscreenDocument();
+  const response = (await chrome.runtime.sendMessage({
+    target: 'paper-offscreen',
+    type: 'PAPER_OFFSCREEN_START_RECORDING',
+    streamId,
+    sourceKind: picked.kind,
+    mode,
+    apiBase,
+    accessToken: session.accessToken,
+    workspaceId,
+    recordingId: started.recordingId,
+  })) as OffscreenResponse | undefined;
+  if (!response?.ok) {
+    await abortRecording(apiBase, session.accessToken, workspaceId, started.recordingId);
+    throw new Error(response?.error ?? 'Offscreen failed to start recording');
+  }
+  active = { recordingId: started.recordingId, recordingPageUrl: started.recordingPageUrl };
+  state = 'capturing';
+}
+
+export async function stopCapture(): Promise<void> {
+  if (state === 'idle') {
+    return;
+  }
+  const recordingPageUrl = active?.recordingPageUrl;
+  if (recordingPageUrl) {
+    void chrome.tabs.create({ url: recordingPageUrl });
+  }
+  try {
+    await chrome.runtime.sendMessage({ target: 'paper-offscreen', type: 'PAPER_OFFSCREEN_STOP_RECORDING' });
+  } finally {
+    state = 'idle';
+    active = null;
+  }
+}
+
+export function stopCaptureSync(): void {
+  void stopCapture();
 }

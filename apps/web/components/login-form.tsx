@@ -3,19 +3,20 @@
 import { useEffect, useState } from 'react';
 import { signIn } from 'next-auth/react';
 import { useRouter } from 'next/navigation';
+import { mktButton, mktSerifTitle } from '@/lib/marketing';
 
 const STORAGE_KEY = 'paper_last_auth_method';
 
 const controlClass =
-  'rounded-md border border-zinc-200 bg-white px-2 py-1 font-sans text-sm text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-1 focus:ring-zinc-400';
+  'rounded-md border border-neutral-300 bg-white px-2 py-1 font-sans text-sm text-neutral-900 outline-none transition placeholder:text-neutral-400 focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400';
 
 const inputClass = 'w-full ' + controlClass;
 
 const oauthBtnClass =
-  'relative inline-flex w-full items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-2 py-1 text-sm font-medium text-zinc-900 shadow-sm transition hover:bg-zinc-50';
+  `${mktButton} relative w-full shadow-sm disabled:cursor-not-allowed disabled:opacity-60`;
 
 const primaryBtnClass =
-  'inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-zinc-900 px-2 py-1 text-sm font-medium text-white shadow-sm transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-neutral-900 px-2 py-1 font-sans text-sm font-medium text-white shadow-sm transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50';
 
 function GoogleGlyph() {
   return (
@@ -42,7 +43,7 @@ function GoogleGlyph() {
 
 function GitHubGlyph() {
   return (
-    <svg className="h-4 w-4 shrink-0 text-zinc-900" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+    <svg className="h-4 w-4 shrink-0 text-neutral-900" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
       <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z" />
     </svg>
   );
@@ -56,6 +57,23 @@ function ContinueChevron() {
   );
 }
 
+function Spinner({ className = '' }: { className?: string }) {
+  return (
+    <span
+      className={`inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-r-transparent ${className}`.trim()}
+      aria-hidden
+    />
+  );
+}
+
+function LastUsedBadge() {
+  return (
+    <span className="pointer-events-none absolute right-3 top-0 z-10 -translate-y-[42%] rounded-xl border border-neutral-300 bg-white px-2 py-0.5 font-sans text-[11px] font-medium tracking-tight text-neutral-500 shadow-sm">
+      Last used
+    </span>
+  );
+}
+
 type Props = {
   callbackUrl: string;
   googleAuthAvailable: boolean;
@@ -64,13 +82,14 @@ type Props = {
 
 type AccountView = 'create' | 'signin';
 type LastMethod = 'email' | 'google' | 'github';
+type PendingAction = 'email-send' | 'email-verify' | 'google' | 'github' | null;
 
 export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailable }: Props) {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [phase, setPhase] = useState<'email' | 'code'>('email');
-  const [loading, setLoading] = useState(false);
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [error, setError] = useState<string | null>(null);
   const [accountView, setAccountView] = useState<AccountView>('create');
   const [lastUsed, setLastUsed] = useState<LastMethod | null>(null);
@@ -87,6 +106,9 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
   const hasOAuth = googleAuthAvailable || githubAuthAvailable;
   const showOAuthBlock = hasOAuth && phase === 'email';
   const showLastUsedOnEmail = lastUsed === 'email' && phase === 'email';
+  const showLastUsedOnGoogle = lastUsed === 'google' && phase === 'email' && googleAuthAvailable;
+  const showLastUsedOnGitHub = lastUsed === 'github' && phase === 'email' && githubAuthAvailable;
+  const isLoading = pendingAction !== null;
 
   function persistLast(method: LastMethod) {
     try {
@@ -98,20 +120,33 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
   }
 
   function onGoogle() {
+    if (isLoading) return;
+    setError(null);
+    setPendingAction('google');
     persistLast('google');
-    void signIn('google', { callbackUrl });
+    void signIn('google', { callbackUrl }).catch(() => {
+      setPendingAction(null);
+      setError('Could not start Google sign-in');
+    });
   }
 
   function onGitHub() {
+    if (isLoading) return;
+    setError(null);
+    setPendingAction('github');
     persistLast('github');
-    void signIn('github', { callbackUrl });
+    void signIn('github', { callbackUrl }).catch(() => {
+      setPendingAction(null);
+      setError('Could not start GitHub sign-in');
+    });
   }
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (isLoading) return;
     setError(null);
     if (phase === 'email') {
-      setLoading(true);
+      setPendingAction('email-send');
       try {
         const res = await fetch('/api/auth/otp/send', {
           method: 'POST',
@@ -133,11 +168,11 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
       } catch {
         setError('Network error');
       } finally {
-        setLoading(false);
+        setPendingAction(null);
       }
       return;
     }
-    setLoading(true);
+    setPendingAction('email-verify');
     try {
       const r = await signIn('email-otp', {
         email,
@@ -152,12 +187,14 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
       persistLast('email');
       router.push(callbackUrl);
       router.refresh();
+    } catch {
+      setError('Network error');
     } finally {
-      setLoading(false);
+      setPendingAction(null);
     }
   }
 
-  const heading = accountView === 'create' ? 'Create your account' : 'Sign in';
+  const heading = accountView === 'create' ? 'Create your account' : 'Welcome back!';
   const subheading =
     accountView === 'create'
       ? 'Welcome! Please fill in the details to get started.'
@@ -165,11 +202,13 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
 
   return (
     <div className="w-full max-w-[400px] text-center">
-      <div className="overflow-hidden rounded-md border border-zinc-200 bg-white shadow-sm">
+      <div className="overflow-hidden rounded-md border border-neutral-200 bg-white shadow-sm">
         <div className="px-8 pb-1 pt-10 sm:px-9">
-          <p className="mb-4 font-serif text-2xl font-semibold tracking-tight text-zinc-900">Paper</p>
-          <h1 className="font-sans text-xl font-bold tracking-tight text-zinc-900">{heading}</h1>
-          <p className="mt-2 font-sans text-sm leading-relaxed text-zinc-500">{subheading}</p>
+          <p className={`${mktSerifTitle} mb-4 text-2xl`}>Paper</p>
+          <h1 className="[font-family:var(--font-sans)] text-3xl font-bold leading-tight text-neutral-900">
+            {heading}
+          </h1>
+          <p className="mt-2 font-sans text-sm leading-relaxed text-neutral-600">{subheading}</p>
         </div>
 
         <form onSubmit={onSubmit} className="space-y-4 px-8 pb-2 pt-6 text-left sm:px-9">
@@ -177,13 +216,13 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
             <div className="mb-1.5 flex min-h-[1.5rem] items-center justify-between gap-2">
               <label
                 htmlFor="email"
-                className="font-sans text-sm font-semibold text-zinc-900"
+                className="font-sans text-sm font-semibold text-neutral-900"
               >
                 Email address
               </label>
               {showLastUsedOnEmail ? (
                 <span
-                  className="shrink-0 rounded-md border border-zinc-200 bg-zinc-100 px-2 py-1 font-sans text-xs font-medium text-zinc-500"
+                  className="shrink-0 rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1 font-sans text-xs font-medium text-neutral-500"
                   title="You last used email sign-in on this device"
                 >
                   Last used
@@ -196,10 +235,13 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
               type="email"
               autoComplete="email"
               required
+              disabled={isLoading}
               readOnly={phase === 'code'}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className={inputClass + (phase === 'code' ? ' cursor-not-allowed text-zinc-600' : '')}
+              className={
+                inputClass + (phase === 'code' || isLoading ? ' cursor-not-allowed text-neutral-600' : '')
+              }
               placeholder="Enter your email address"
             />
           </div>
@@ -208,7 +250,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
             <div>
               <label
                 htmlFor="code"
-                className="mb-1.5 block font-sans text-sm font-semibold text-zinc-900"
+                className="mb-1.5 block font-sans text-sm font-semibold text-neutral-900"
               >
                 One-time code
               </label>
@@ -220,13 +262,14 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
                 autoComplete="one-time-code"
                 maxLength={8}
                 required
+                disabled={isLoading}
                 value={code}
                 onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
                 className={inputClass}
                 placeholder="Enter the 6-digit code"
               />
               {process.env.NODE_ENV === 'development' ? (
-                <p className="mt-2 text-xs text-zinc-500">
+                <p className="mt-2 text-xs text-neutral-500">
                   If Resend is not set, the code is printed in the server terminal.
                 </p>
               ) : null}
@@ -238,18 +281,23 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
           <div className="pt-1">
             <button
               type="submit"
-              disabled={loading || (phase === 'code' && code.replace(/\s/g, '').length < 6)}
+              disabled={isLoading || (phase === 'code' && code.replace(/\s/g, '').length < 6)}
               className={primaryBtnClass}
+              aria-busy={isLoading}
             >
-              {loading ? (phase === 'code' ? 'Signing in…' : 'Continue…') : 'Continue'}
-              {!loading ? <ContinueChevron /> : null}
+              {pendingAction === 'email-send' || pendingAction === 'email-verify' ? (
+                <Spinner className="text-white" />
+              ) : null}
+              Continue
+              {pendingAction === null ? <ContinueChevron /> : null}
             </button>
           </div>
 
           {phase === 'code' ? (
             <button
               type="button"
-              className="w-full rounded-md px-2 py-1 text-center font-sans text-sm text-zinc-500 underline-offset-2 hover:bg-zinc-50 hover:text-zinc-800 hover:underline"
+              className="w-full rounded-md px-2 py-1 text-center font-sans text-sm text-neutral-500 underline-offset-2 hover:bg-neutral-50 hover:text-neutral-800 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={isLoading}
               onClick={() => {
                 setPhase('email');
                 setCode('');
@@ -265,25 +313,51 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
           <div className="px-8 pb-2 sm:px-9">
             <div className="relative my-6">
               <div className="absolute inset-0 flex items-center" aria-hidden>
-                <span className="w-full border-t border-zinc-200" />
+                <span className="w-full border-t border-neutral-200" />
               </div>
               <div className="relative flex justify-center">
-                <span className="bg-white px-2 font-sans text-sm lowercase text-zinc-400">or</span>
+                <span className="bg-white px-2 font-sans text-sm lowercase text-neutral-400">or</span>
               </div>
             </div>
 
             <div className="space-y-3 pb-8">
               {googleAuthAvailable ? (
-                <button type="button" className={oauthBtnClass} onClick={onGoogle}>
-                  <GoogleGlyph />
-                  Continue with Google
-                </button>
+                <div>
+                  <div className="relative">
+                    {showLastUsedOnGoogle ? (
+                      <LastUsedBadge />
+                    ) : null}
+                    <button
+                      type="button"
+                      className={oauthBtnClass}
+                      onClick={onGoogle}
+                      disabled={isLoading}
+                      aria-busy={pendingAction === 'google'}
+                    >
+                      {pendingAction === 'google' ? <Spinner className="text-neutral-500" /> : <GoogleGlyph />}
+                      Continue with Google
+                    </button>
+                  </div>
+                </div>
               ) : null}
               {githubAuthAvailable ? (
-                <button type="button" className={oauthBtnClass} onClick={onGitHub}>
-                  <GitHubGlyph />
-                  Continue with GitHub
-                </button>
+                <div>
+                  <div className="relative">
+                    {showLastUsedOnGitHub ? (
+                      <LastUsedBadge />
+                    ) : null}
+                    <button
+                      type="button"
+                      className={oauthBtnClass}
+                      onClick={onGitHub}
+                      disabled={isLoading}
+                      aria-busy={pendingAction === 'github'}
+                    >
+                      {pendingAction === 'github' ? <Spinner className="text-neutral-500" /> : <GitHubGlyph />}
+                      Continue with GitHub
+                    </button>
+                  </div>
+                </div>
               ) : null}
             </div>
           </div>
@@ -291,9 +365,9 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
           <div className="h-2 pb-4" />
         )}
 
-        <div className="border-t border-zinc-200 bg-zinc-50 px-6 py-5">
+        <div className="border-t border-neutral-200 bg-neutral-50 px-6 py-5">
           {accountView === 'create' ? (
-            <p className="text-center font-sans text-sm text-zinc-600">
+            <p className="text-center font-sans text-sm text-neutral-600">
               Already have an account?{' '}
               <button
                 type="button"
@@ -301,13 +375,13 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
                   setAccountView('signin');
                   setError(null);
                 }}
-                className="font-medium text-zinc-900 underline decoration-zinc-300 underline-offset-2 hover:decoration-zinc-600"
+                className="font-medium text-neutral-900 underline decoration-neutral-300 underline-offset-2 hover:decoration-neutral-600"
               >
                 Sign in
               </button>
             </p>
           ) : (
-            <p className="text-center font-sans text-sm text-zinc-600">
+            <p className="text-center font-sans text-sm text-neutral-600">
               Don&apos;t have an account?{' '}
               <button
                 type="button"
@@ -315,7 +389,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
                   setAccountView('create');
                   setError(null);
                 }}
-                className="font-medium text-zinc-900 underline decoration-zinc-300 underline-offset-2 hover:decoration-zinc-600"
+                className="font-medium text-neutral-900 underline decoration-neutral-300 underline-offset-2 hover:decoration-neutral-600"
               >
                 Create an account
               </button>

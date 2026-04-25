@@ -20,5 +20,19 @@ if (manifest.action && Object.hasOwn(manifest.action, 'default_popup')) {
   process.exit(1);
 }
 
+const needPerms = ['offscreen', 'tabCapture', 'desktopCapture', 'scripting'];
+for (const p of needPerms) {
+  if (!Array.isArray(manifest.permissions) || !manifest.permissions.includes(p)) {
+    // eslint-disable-next-line no-console
+    console.error(`FATAL: dist/manifest.json must list permission: ${p}`);
+    process.exit(1);
+  }
+}
+if (!manifest.externally_connectable?.matches?.length) {
+  // eslint-disable-next-line no-console
+  console.error('FATAL: dist/manifest.json should set externally_connectable.matches for the web app.');
+  process.exit(1);
+}
+
 // eslint-disable-next-line no-console
-console.log('OK: no action.default_popup in dist/manifest.json');
+console.log('OK: manifest checks (no default_popup, capture + bridge permissions)');

@@ -4,6 +4,7 @@ import { segmentsRoutes } from './segments';
 import { transcriptSseRoutes } from './transcript-sse';
 import { agentWsRoutes } from './agent-ws';
 import { internalRoutes } from './internal';
+import { recordingsRoutes } from './recordings';
 import { withWorkspace } from '../middleware/workspace';
 import type { PaperBindings } from '../types';
 
@@ -30,6 +31,7 @@ export function createV1() {
   v1.route('/', segmentsRoutes);
   v1.route('/', transcriptSseRoutes);
   v1.route('/', agentWsRoutes);
+  v1.route('/', recordingsRoutes);
   v1.route('/internal', internalRoutes);
   return v1;
 }

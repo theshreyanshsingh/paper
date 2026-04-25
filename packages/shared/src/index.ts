@@ -7,3 +7,4 @@ export * from './stream/ws';
 export * from './embeddings/chunk';
 export * from './embeddings/vector-dimensions';
 export * from './extension/recording';
+export * from './extension/bridge';
