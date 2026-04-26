@@ -55,7 +55,6 @@ app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => 
       b.sourceUrl ?? null,
       b.captureMode,
       r2Prefix,
-      now,
       now
     )
     .run();

@@ -2,7 +2,7 @@ import type { RecordingMode } from '@paper/shared';
 import { chooseDesktopStreamId } from '../lib/desktop-pick';
 import { getApiBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
 
-type ActiveRecording = { recordingId: string; recordingPageUrl: string };
+type ActiveRecording = { recordingId: string; recordingPageUrl: string; startedAt: number };
 type OffscreenResponse = { ok: true } | { ok: false; error: string };
 export type MeetingCandidate = { id: number; title: string; url: string; score: number };
 type CaptureSource =
@@ -157,7 +157,11 @@ export async function startCaptureWithMode(
     await abortRecording(apiBase, session.accessToken, workspaceId, started.recordingId);
     throw new Error(response?.error ?? 'Offscreen failed to start recording');
   }
-  active = { recordingId: started.recordingId, recordingPageUrl: started.recordingPageUrl };
+  active = {
+    recordingId: started.recordingId,
+    recordingPageUrl: started.recordingPageUrl,
+    startedAt: Date.now(),
+  };
   state = 'capturing';
 }
 

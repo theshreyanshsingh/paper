@@ -10,12 +10,105 @@ import {
 } from '@paper/shared';
 import { getActiveRecording, getCaptureState, listMeetingCandidates, startCaptureWithMode, stopCapture } from './capture-state';
 
+async function withServiceWorkerHeartbeat<T>(work: Promise<T>): Promise<T> {
+  const heartbeat = setInterval(() => {
+    void chrome.runtime.getPlatformInfo();
+  }, 20_000);
+  try {
+    return await work;
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
+async function startCaptureRequest(
+  mode: RecordingMode,
+  requestedTabId: number | undefined,
+  senderTabId: number | undefined
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (mode !== 'audio' && mode !== 'video') {
+    return { ok: false, error: 'Select audio or video in the popup first.' };
+  }
+  try {
+    await withServiceWorkerHeartbeat(
+      startCaptureWithMode(
+        mode,
+        typeof requestedTabId === 'number' ? { kind: 'tab', tabId: requestedTabId } : undefined,
+        senderTabId
+      )
+    );
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+async function showInPagePanel(tabId: number | undefined): Promise<void> {
+  if (typeof tabId !== 'number') {
+    return;
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab || !isInjectableUrl(tab.url)) {
+    return;
+  }
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['inpage.js'] });
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (hostId: string) => {
+        const h = document.getElementById(hostId);
+        if (h) {
+          h.style.display = 'block';
+        }
+      },
+      args: [PAPER_INPAGE_HOST_ID],
+    });
+  } catch {
+    // Ignore restricted or closed tabs.
+  }
+}
+
 async function onInstalled(): Promise<void> {
   console.log('paper background: installed');
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   void onInstalled();
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'paper-capture') {
+    return;
+  }
+
+  port.onMessage.addListener((message: unknown) => {
+    if (typeof message !== 'object' || message === null) {
+      return;
+    }
+    const m = message as { type?: string; mode?: string; tabId?: number };
+    if (m.type !== PAPER_MESSAGE.START_CAPTURE) {
+      return;
+    }
+    const parsed = recordingModeSchema.safeParse(m.mode);
+    if (!parsed.success) {
+      port.postMessage({ ok: false, error: 'Select audio or video in the popup first.' });
+      return;
+    }
+
+    const senderTabId = typeof port.sender?.tab?.id === 'number' ? port.sender.tab.id : undefined;
+    void startCaptureRequest(parsed.data, typeof m.tabId === 'number' ? m.tabId : undefined, senderTabId).then(
+      async (response) => {
+        try {
+          port.postMessage(response);
+        } catch {
+          // Popup or in-page UI was closed before the start result came back.
+        }
+        if (response.ok) {
+          await showInPagePanel(typeof m.tabId === 'number' ? m.tabId : senderTabId);
+        }
+      }
+    );
+  });
 });
 
 /** In-page panel (not `action.default_popup` — avoids the Chrome toolbar “square” UI). */
@@ -148,36 +241,16 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 
   if (m.type === PAPER_MESSAGE.GET_STATE) {
     void getRecordingMode().then((mode) => {
+      const currentState = getCaptureState();
       const ar = getActiveRecording();
       sendResponse({
         ok: true,
-        capturing: getCaptureState() === 'capturing',
+        state: currentState,
+        capturing: currentState === 'capturing',
         mode: mode ?? null,
         activeRecording: ar,
       });
     });
-    return true;
-  }
-
-  if (m.type === PAPER_MESSAGE.START_CAPTURE) {
-    void (async () => {
-      try {
-        const mode = (await getRecordingMode()) as RecordingMode | undefined;
-        if (mode !== 'audio' && mode !== 'video') {
-          sendResponse({ ok: false, error: 'Select audio or video in the popup first.' });
-          return;
-        }
-        const senderTabId = typeof sender.tab?.id === 'number' ? sender.tab.id : undefined;
-        await startCaptureWithMode(
-          mode,
-          typeof m.tabId === 'number' ? { kind: 'tab', tabId: m.tabId } : undefined,
-          senderTabId
-        );
-        sendResponse({ ok: true });
-      } catch (e) {
-        sendResponse({ ok: false, error: String(e) });
-      }
-    })();
     return true;
   }
 

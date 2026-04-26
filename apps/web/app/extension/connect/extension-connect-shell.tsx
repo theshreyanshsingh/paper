@@ -9,5 +9,9 @@ type Props = {
 };
 
 export function ExtensionConnectShell({ title, message, loading = false, children }: Props) {
-  return <PaperStatusCard title={title} message={message} loading={loading} children={children} />;
+  return (
+    <PaperStatusCard title={title} message={message} loading={loading}>
+      {children}
+    </PaperStatusCard>
+  );
 }

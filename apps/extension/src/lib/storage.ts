@@ -61,8 +61,16 @@ export async function getSession(): Promise<SessionState | null> {
   const raw = await chrome.storage.local.get([PAPER_SESSION_KEY]);
   const v = raw[PAPER_SESSION_KEY] as unknown;
   const parsed = sessionStateSchema.safeParse(v);
-  if (parsed.success) return parsed.data;
-  return null;
+  if (!parsed.success) {
+    await chrome.storage.local.remove([PAPER_SESSION_KEY]);
+    return null;
+  }
+  const expiresAtMs = new Date(parsed.data.expiresAt).getTime();
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+    await chrome.storage.local.remove([PAPER_SESSION_KEY]);
+    return null;
+  }
+  return parsed.data;
 }
 
 export async function setSession(s: SessionState): Promise<void> {

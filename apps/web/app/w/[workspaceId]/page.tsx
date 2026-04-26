@@ -1,15 +1,22 @@
-import { mktContainer, mktSerifTitle } from '@/lib/marketing';
+import { auth } from '@/auth';
+import { WorkspaceDashboard } from '@/components/dashboard/workspace-dashboard';
+import { redirect } from 'next/navigation';
 
 type Props = { params: Promise<{ workspaceId: string }> };
 
 export default async function WorkspaceHome({ params }: Props) {
   const { workspaceId } = await params;
+  const session = await auth();
+  const email = session?.user?.email;
+  if (!session?.user?.id || !email) {
+    redirect(`/login?callbackUrl=${encodeURIComponent(`/w/${workspaceId}`)}`);
+  }
   return (
-    <div className={`${mktContainer} bg-white p-6 text-sm text-neutral-900 sm:p-8`}>
-      <h1 className={`${mktSerifTitle} text-xl sm:text-2xl`}>Workspace {workspaceId}</h1>
-      <p className="mt-2 font-sans text-sm text-neutral-800">
-        Meetings, transcripts, and settings render here. Wire session + data next.
-      </p>
-    </div>
+    <WorkspaceDashboard
+      currentView="workspace"
+      workspaceId={workspaceId}
+      userName={session.user.name || email}
+      email={email}
+    />
   );
 }

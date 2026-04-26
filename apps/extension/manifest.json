@@ -15,6 +15,12 @@
     "desktopCapture"
   ],
   "host_permissions": ["http://*/*", "https://*/*"],
+  "web_accessible_resources": [
+    {
+      "resources": ["font/InstrumentSerif-Regular.ttf", "font/InstrumentSerif-Regular.woff2"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ],
   "externally_connectable": {
     "matches": [
       "http://localhost:3000/*",
