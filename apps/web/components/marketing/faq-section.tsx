@@ -37,7 +37,7 @@ export function FaqSection() {
           {faq.map((f) => (
             <details
               key={f.q}
-              className="paper-faq group rounded-2xl border border-neutral-200 bg-white p-4 open:border-neutral-300 open:shadow-sm md:p-5"
+              className="paper-faq group rounded-2xl border border-neutral-200 bg-white p-4 open:border-neutral-300 md:p-5"
             >
               <summary className="flex cursor-pointer list-none items-start justify-between gap-4 pr-0 text-left [&::-webkit-details-marker]:hidden">
                 <span className="min-w-0 font-sans text-sm font-medium leading-snug text-neutral-900">

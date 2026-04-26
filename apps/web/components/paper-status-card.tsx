@@ -19,7 +19,7 @@ export function PaperStatusCard({ title, message, loading = false, children }: P
         initial={{ opacity: 0, y: 16 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.45, ease: [0.25, 0.1, 0.25, 1] }}
-        className="w-full max-w-[400px] overflow-hidden rounded-md border border-neutral-200 bg-white shadow-sm"
+        className="w-full max-w-[400px] overflow-hidden rounded-md border border-neutral-200 bg-white"
       >
         <div className="px-8 pb-8 pt-10 text-center sm:px-9">
           <p className={`${mktSerifTitle} mb-4 text-2xl`}>Paper</p>

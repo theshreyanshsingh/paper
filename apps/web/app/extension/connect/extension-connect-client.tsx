@@ -6,6 +6,15 @@ import { PAPER_EXTENSION_BRIDGE, type PaperExtensionTokenResponse } from '@paper
 import { ExtensionConnectShell } from './extension-connect-shell';
 
 type Props = { state: string; extId: string };
+type ExtensionBridgeAck = { ok: true } | { ok: false; error?: string };
+
+function isBridgeAck(value: unknown): value is ExtensionBridgeAck {
+  if (typeof value !== 'object' || value == null) {
+    return false;
+  }
+  const ack = value as { ok?: unknown };
+  return ack.ok === true || ack.ok === false;
+}
 
 export function ExtensionConnectClient({ state, extId }: Props) {
   const [message, setMessage] = useState('We are finishing sign-in for the Paper extension.');
@@ -28,12 +37,17 @@ export function ExtensionConnectClient({ state, extId }: Props) {
           setMessage('Open this page in Google Chrome with the Paper extension installed.');
           return;
         }
-        await w.chrome.runtime.sendMessage(extId, {
+        const ack: unknown = await w.chrome.runtime.sendMessage(extId, {
           type: PAPER_EXTENSION_BRIDGE,
           event: 'token' as const,
           state,
           payload: data,
         } as const);
+        if (!isBridgeAck(ack) || !ack.ok) {
+          setStatus('error');
+          setMessage('Could not save the extension session. Return to Paper in Chrome and try sign-in again.');
+          return;
+        }
         setStatus('success');
         setMessage('You can close this tab. Return to the meeting tab to use Paper.');
       } catch (e) {

@@ -41,9 +41,6 @@ const IC = {
   ),
   x: svg('<path d="M18 6L6 18M6 6l12 12"/>'),
   more: svg('<circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>'),
-  panel: svg(
-    '<path d="M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5v7A1.5 1.5 0 0 1 17.5 15h-7l-3.5 3v-3H6.5A1.5 1.5 0 0 1 5 13.5z"/><path d="M14 8h2.5M12 11h4.5"/>'
-  ),
   open: svg(
     '<path d="M14 5h5v5"/><path d="M10 14L19 5"/><path d="M19 13v4a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/>'
   ),
@@ -153,14 +150,128 @@ function hidePaperUi(): void {
   window.close();
 }
 
+function getInPageHost(): HTMLElement | null {
+  return document.getElementById(PAPER_INPAGE_HOST_ID);
+}
+
 function setInPageRecordingMode(enabled: boolean): void {
-  const host = document.getElementById(PAPER_INPAGE_HOST_ID);
+  const host = getInPageHost();
   if (!host) {
     return;
   }
   host.style.top = '16px';
   host.style.bottom = 'auto';
+  host.style.left = '';
+  host.style.right = '16px';
   host.style.width = enabled ? 'min(392px,calc(100vw - 24px))' : 'min(360px,calc(100vw - 32px))';
+  host.style.height = '';
+  host.style.maxHeight = 'calc(100vh - 32px)';
+  host.style.borderRadius = '20px';
+  host.style.boxShadow = '0 24px 70px rgba(0,0,0,0.16)';
+}
+
+function setInPageDockMode(collapsed: boolean): void {
+  const host = getInPageHost();
+  if (!host) {
+    return;
+  }
+  if (collapsed) {
+    const rect = host.getBoundingClientRect();
+    const targetSize = 64;
+    const margin = 16;
+    const left = Math.max(margin, Math.min(window.innerWidth - targetSize - margin, rect.right - targetSize));
+    const top = Math.max(margin, Math.min(window.innerHeight - targetSize - margin, rect.top));
+    host.style.right = '';
+    host.style.bottom = '';
+    host.style.left = `${left}px`;
+    host.style.top = `${top}px`;
+    host.style.width = `${targetSize}px`;
+    host.style.height = `${targetSize}px`;
+    host.style.maxHeight = `${targetSize}px`;
+    host.style.borderRadius = '9999px';
+    host.style.boxShadow = '0 12px 28px rgba(0,0,0,0.22)';
+  } else {
+    setInPageRecordingMode(true);
+  }
+}
+
+/**
+ * Make `handle` drag the inpage host element. A short tap (no movement past `clickThreshold`)
+ * dispatches a synthetic `paper-drag-click` event so the caller can react to taps separately
+ * from drags.
+ */
+function attachHostDragHandle(handle: HTMLElement, opts?: { clickThreshold?: number }): void {
+  const threshold = opts?.clickThreshold ?? 4;
+  let dragging = false;
+  let moved = false;
+  let pointerId = 0;
+  let startX = 0;
+  let startY = 0;
+  let hostLeft = 0;
+  let hostTop = 0;
+  handle.style.touchAction = 'none';
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') {
+      return;
+    }
+    const host = getInPageHost();
+    if (!host) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragging = true;
+    moved = false;
+    pointerId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+    const rect = host.getBoundingClientRect();
+    hostLeft = rect.left;
+    hostTop = rect.top;
+    host.style.right = '';
+    host.style.bottom = '';
+    host.style.left = `${hostLeft}px`;
+    host.style.top = `${hostTop}px`;
+    try {
+      handle.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  });
+
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging || e.pointerId !== pointerId) return;
+    const host = getInPageHost();
+    if (!host) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (!moved && (Math.abs(dx) > threshold || Math.abs(dy) > threshold)) {
+      moved = true;
+    }
+    if (!moved) return;
+    const w = host.offsetWidth;
+    const h = host.offsetHeight;
+    const nextLeft = Math.max(0, Math.min(window.innerWidth - w, hostLeft + dx));
+    const nextTop = Math.max(0, Math.min(window.innerHeight - h, hostTop + dy));
+    host.style.left = `${nextLeft}px`;
+    host.style.top = `${nextTop}px`;
+  });
+
+  const finish = (e: PointerEvent) => {
+    if (!dragging || e.pointerId !== pointerId) return;
+    dragging = false;
+    try {
+      handle.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (!moved) {
+      handle.dispatchEvent(new CustomEvent('paper-drag-click', { bubbles: false }));
+    }
+  };
+  handle.addEventListener('pointerup', finish);
+  handle.addEventListener('pointercancel', () => {
+    dragging = false;
+  });
 }
 
 function modeTabsHtml(active: RecordingMode, context: 'choose' | 'ready'): string {
@@ -270,23 +381,23 @@ function renderReady(mode: RecordingMode): void {
   clearCapturePoll();
   const hint =
     mode === 'video'
-      ? 'Record video and audio for a meeting. Pick a meeting tab or window. In this mode, the screen will be recorded.'
-      : 'Record audio for a meeting. Pick a meeting tab or window. In this mode, only the audio will be recorded.';
-  const ctaLabel =
-    mode === 'video' ? 'Pick a meeting tab or window' : 'Pick a meeting with audio';
+      ? 'Capture this tab right now, or pick a different one below.'
+      : 'Capture audio from this tab right now, or pick a different one below.';
+  const ctaLabel = mode === 'video' ? 'Record this tab' : 'Record this tab (audio)';
   const recorderModeLabel = mode === 'video' ? 'Video + audio' : 'Audio only';
-  const recorderBodyCopy =
-    mode === 'video'
-      ? 'Paper is capturing video and audio from the source you selected. You can keep moving across tabs while this stays live.'
-      : 'Paper is capturing audio from the source you selected. You can keep moving across tabs while this stays live.';
   const wrap = el(`
     <div class="paper-popup-layout">
       <div class="paper-popup-main">
-        <section class="paper-cap-idle" id="idleView">
-          <header class="paper-cap-header paper-cap-header--ready">
-            <div class="paper-cap-brand" aria-label="Paper">Paper</div>
+        <header class="paper-cap-header paper-cap-header--ready" id="topHeader">
+          <div class="paper-cap-brand" aria-label="Paper">Paper</div>
+          <div class="paper-cap-header-actions">
             ${modeTabsHtml(mode, 'ready')}
-          </header>
+            <button type="button" class="paper-cap-iconbtn paper-cap-headclose" id="headClose" hidden title="Collapse to dock" aria-label="Collapse to dock">
+              ${IC.x}
+            </button>
+          </div>
+        </header>
+        <section class="paper-cap-idle" id="idleView">
           <div class="paper-cap-stack">
             <h1 class="paper-title">Capture a meeting</h1>
             <p class="paper-cap-hint">${hint}</p>
@@ -314,46 +425,37 @@ function renderReady(mode: RecordingMode): void {
               <span></span>
               <span></span>
             </div>
-            <button type="button" class="paper-recorder-menu" id="recMenu" title="Switch recording layout" aria-label="Switch recording layout" aria-pressed="false">
+            <button type="button" class="paper-recorder-menu" id="recMenu" title="Drag to move · tap to switch layout" aria-label="Drag to move or tap to switch layout" aria-pressed="false">
               ${IC.more}
             </button>
           </div>
           <div class="paper-recorder-stage">
             <button type="button" class="paper-recorder-stop" id="stop" title="Stop recording" aria-label="Stop recording"></button>
-            <div class="paper-recorder-actions">
-              <button type="button" class="paper-recorder-action" id="hideRecorder" title="Hide recorder">
-                <span class="paper-recorder-action-ico">${IC.panel}</span>
-                <span class="paper-recorder-action-label">Hide</span>
-              </button>
-              <button type="button" class="paper-recorder-action" id="openRecording" title="Open recording page">
-                <span class="paper-recorder-action-ico">${IC.open}</span>
-                <span class="paper-recorder-action-label">Open</span>
-              </button>
-            </div>
+            <button type="button" class="paper-recorder-openbtn" id="openRecording" title="Open recording page">
+              <span class="paper-recorder-openbtn-ico" aria-hidden="true">${IC.open}</span>
+              <span class="paper-recorder-openbtn-label">Open recording</span>
+            </button>
           </div>
-          <div class="paper-recorder-divider" aria-hidden="true"></div>
           <div class="paper-recorder-meta">
-            <p class="paper-recorder-meta-label">Recording</p>
-            <p class="paper-recorder-date" id="recDate"></p>
+            <span class="paper-recorder-meta-label" id="recModeLabel">${recorderModeLabel}</span>
+            <span class="paper-recorder-date" id="recDate"></span>
           </div>
-          <div class="paper-recorder-note">
-            <div class="paper-recorder-note-head">
-              <h2 class="paper-recorder-note-title" id="recModeLabel">${recorderModeLabel}</h2>
-              <p class="paper-recorder-note-copy" id="recBodyCopy">${recorderBodyCopy}</p>
+          <div class="paper-recorder-statusrail">
+            <div class="paper-recorder-pill">
+              <span class="paper-recorder-pill-label">State</span>
+              <span class="paper-recorder-pill-value" id="recState">Recording live</span>
             </div>
-            <div class="paper-recorder-statusrail">
-              <div class="paper-recorder-pill">
-                <span class="paper-recorder-pill-label">State</span>
-                <span class="paper-recorder-pill-value" id="recState">Recording live</span>
-              </div>
-              <div class="paper-recorder-pill">
-                <span class="paper-recorder-pill-label">Capture</span>
-                <span class="paper-recorder-pill-value" id="recProgress">Background capture active</span>
-              </div>
+            <div class="paper-recorder-pill">
+              <span class="paper-recorder-pill-label">Capture</span>
+              <span class="paper-recorder-pill-value" id="recProgress">Background capture active</span>
             </div>
           </div>
         </section>
       </div>
+      <button type="button" class="paper-dock" id="paperDock" hidden title="Drag to move · tap to expand" aria-label="Paper recording dock — drag to move, tap to expand">
+        <span class="paper-dock-letter" aria-hidden="true">P</span>
+        <span class="paper-dock-livedot" aria-hidden="true"></span>
+      </button>
     </div>
   `);
   getRoot().replaceChildren(wrap);
@@ -365,20 +467,24 @@ function renderReady(mode: RecordingMode): void {
   const stopBtn = wrap.querySelector('#stop') as HTMLButtonElement;
   const sources = wrap.querySelector('#sources') as HTMLElement;
   const openRecordingBtn = wrap.querySelector('#openRecording') as HTMLButtonElement;
+  const goBtn = wrap.querySelector('#go') as HTMLButtonElement;
   const recTimer = wrap.querySelector('#recTimer') as HTMLElement;
   const recDate = wrap.querySelector('#recDate') as HTMLElement;
   const recState = wrap.querySelector('#recState') as HTMLElement;
   const recProgress = wrap.querySelector('#recProgress') as HTMLElement;
-  const recBodyCopy = wrap.querySelector('#recBodyCopy') as HTMLElement;
   const recMenuBtn = wrap.querySelector('#recMenu') as HTMLButtonElement;
+  const headCloseBtn = wrap.querySelector('#headClose') as HTMLButtonElement;
+  const dock = wrap.querySelector('#paperDock') as HTMLButtonElement;
   const root = getRoot();
   let activeRecordingUrl: string | undefined;
   let finishTimeout: ReturnType<typeof setTimeout> | undefined;
+  let startInFlight = false;
+  let collapsed = false;
   recDate.textContent = formatRecorderDate();
 
   const setIdleLocked = (locked: boolean) => {
     idleView.classList.toggle('paper-cap-idle--locked', locked);
-    (wrap.querySelector('#go') as HTMLButtonElement).disabled = locked;
+    goBtn.disabled = locked;
     wrap.querySelectorAll<HTMLButtonElement>('.paper-source-btn').forEach((b) => {
       b.disabled = locked;
     });
@@ -390,16 +496,49 @@ function renderReady(mode: RecordingMode): void {
   const syncRecMenuPressed = () => {
     const minimal = recordingView.dataset.panel === 'minimal';
     recMenuBtn.setAttribute('aria-pressed', minimal ? 'true' : 'false');
-    recMenuBtn.title = minimal ? 'Show full recording panel' : 'Compact recording panel';
+  };
+
+  const collapseToDock = () => {
+    if (!root.classList.contains('paper--recording')) {
+      return;
+    }
+    collapsed = true;
+    dock.hidden = false;
+    root.classList.add('paper--collapsed');
+    setInPageDockMode(true);
+  };
+
+  const expandFromDock = () => {
+    collapsed = false;
+    dock.hidden = true;
+    root.classList.remove('paper--collapsed');
+    setInPageDockMode(false);
   };
 
   bindModeTabs(wrap, 'ready');
-  recMenuBtn.addEventListener('click', () => {
+
+  /**
+   * The three-dot is a dual-purpose control: drag to move the popup, tap to toggle the
+   * full/compact recording layout. `attachHostDragHandle` dispatches `paper-drag-click` only
+   * when the pointer didn't move past the threshold, so taps and drags don't conflict.
+   */
+  attachHostDragHandle(recMenuBtn);
+  recMenuBtn.addEventListener('paper-drag-click', () => {
     recordingView.dataset.panel = recordingView.dataset.panel === 'minimal' ? 'full' : 'minimal';
     syncRecMenuPressed();
   });
   syncRecMenuPressed();
-  wrap.querySelector('#hideRecorder')?.addEventListener('click', hidePaperUi);
+
+  /** Dock circle: drag to reposition, tap to expand back to the recording panel. */
+  attachHostDragHandle(dock);
+  dock.addEventListener('paper-drag-click', () => {
+    expandFromDock();
+  });
+
+  headCloseBtn.addEventListener('click', () => {
+    collapseToDock();
+  });
+
   openRecordingBtn.addEventListener('click', () => {
     if (!activeRecordingUrl) {
       return;
@@ -427,7 +566,42 @@ function renderReady(mode: RecordingMode): void {
     if (raw.includes('No audio in the shared source')) {
       return {
         kind: 'error',
-        message: 'That source does not include audio. Pick a tab or source with audio enabled.',
+        message: 'That source has no audio. Pick a tab that is playing the meeting audio, or choose Chrome Tab with Share tab audio enabled.',
+      };
+    }
+    if (
+      raw.toLowerCase().includes('error starting tab capture') ||
+      raw.toLowerCase().includes('tabcapture:')
+    ) {
+      return {
+        kind: 'error',
+        message:
+          'Chrome refused tab capture. Switch to that tab so it is the active one, then click "Record this tab" again.',
+      };
+    }
+    if (raw.toLowerCase().includes('a target tab is required')) {
+      return {
+        kind: 'error',
+        message: 'No active tab detected. Switch to the tab you want to record and try again.',
+      };
+    }
+    if (raw.toLowerCase().includes('extension manifest must request permission')) {
+      return {
+        kind: 'error',
+        message: 'Permission missing. Reload the extension after the latest build, then try again.',
+      };
+    }
+    if (raw.toLowerCase().includes('could not reach the paper api')) {
+      return {
+        kind: 'error',
+        message: 'The Paper API is unreachable. Start the worker (e.g. `bun run dev` in apps/workers) and try again.',
+      };
+    }
+    if (raw === 'Capture start was interrupted.') {
+      return {
+        kind: 'error',
+        message:
+          'Capture didn\'t complete. Open the service worker console at chrome://extensions → Paper → "service worker" to see the exact stage that failed, then try again.',
       };
     }
     return { kind: 'error', message: raw };
@@ -454,6 +628,7 @@ function renderReady(mode: RecordingMode): void {
     recordingView.dataset.panel = 'full';
     syncRecMenuPressed();
     setIdleLocked(true);
+    headCloseBtn.hidden = false;
     recordingView.hidden = false;
     recordingView.classList.toggle('paper-recorder-animate-in', animate);
     recordingView.classList.toggle('paper-recorder-no-motion', !animate);
@@ -463,7 +638,6 @@ function renderReady(mode: RecordingMode): void {
     recTimer.textContent = startedAt ? formatElapsed(startedAt) : '00:00';
     recState.textContent = 'Recording live';
     recProgress.textContent = 'Background capture active';
-    recBodyCopy.textContent = recorderBodyCopy;
     setStatus('info', '');
     if (animate) {
       const onEnd = (ev: AnimationEvent) => {
@@ -483,12 +657,16 @@ function renderReady(mode: RecordingMode): void {
       clearTimeout(finishTimeout);
       finishTimeout = undefined;
     }
+    if (collapsed) {
+      expandFromDock();
+    }
     activeRecordingUrl = undefined;
     openRecordingBtn.disabled = true;
     recordingView.dataset.phase = 'recording';
     recordingView.dataset.panel = 'full';
     syncRecMenuPressed();
     setIdleLocked(false);
+    headCloseBtn.hidden = true;
     recordingView.hidden = true;
     recordingView.classList.remove('paper-recorder-animate-in', 'paper-recorder-no-motion');
     root.classList.remove('paper--recording');
@@ -497,7 +675,6 @@ function renderReady(mode: RecordingMode): void {
     recTimer.textContent = '00:00';
     recState.textContent = 'Recording live';
     recProgress.textContent = 'Background capture active';
-    recBodyCopy.textContent = recorderBodyCopy;
   };
   const syncCaptureState = async (): Promise<boolean> => {
     try {
@@ -524,7 +701,6 @@ function renderReady(mode: RecordingMode): void {
     stopBtn.disabled = true;
     recState.textContent = 'Wrapping up';
     recProgress.textContent = 'Finishing upload';
-    recBodyCopy.textContent = 'Paper is closing the capture and opening the recording page for the final processing state.';
     try {
       await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE });
       setStatus('info', 'Finishing upload in the background. The recording page is opening now.');
@@ -539,7 +715,13 @@ function renderReady(mode: RecordingMode): void {
     }
   });
   const start = async (tabId?: number) => {
+    if (startInFlight || root.classList.contains('paper--recording')) {
+      return;
+    }
+    startInFlight = true;
     setStatus('info', '');
+    setIdleLocked(true);
+    goBtn.querySelector('span:last-child')!.textContent = 'Starting recording...';
     clearCapturePoll();
     try {
       const r = await startCapturePort(mode, tabId);
@@ -558,6 +740,12 @@ function renderReady(mode: RecordingMode): void {
       const out = normalizeCaptureError(e);
       leaveCaptureState();
       setStatus(out.kind, out.message);
+    } finally {
+      startInFlight = false;
+      if (!root.classList.contains('paper--recording')) {
+        setIdleLocked(false);
+        goBtn.querySelector('span:last-child')!.textContent = ctaLabel;
+      }
     }
   };
   wrap.querySelector('#go')?.addEventListener('click', () => {

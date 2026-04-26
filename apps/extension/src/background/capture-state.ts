@@ -61,11 +61,13 @@ export async function listMeetingCandidates(): Promise<MeetingCandidate[]> {
     .slice(0, 5);
 }
 
-function getTabStreamId(tabId: number): Promise<string> {
+export function getTabStreamId(tabId: number): Promise<string> {
   return new Promise((resolve, reject) => {
     chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
       if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
+        const message = chrome.runtime.lastError.message ?? 'tabCapture failed';
+        console.error('paper: tabCapture.getMediaStreamId failed', { tabId, message });
+        reject(new Error(`tabCapture: ${message}`));
         return;
       }
       if (!streamId) {
@@ -86,52 +88,52 @@ async function abortRecording(apiBase: string, accessToken: string, workspaceId:
 
 export async function startCaptureWithMode(
   mode: RecordingMode,
-  source?: CaptureSource,
-  targetTabId?: number
+  preObtained: { streamId: string; pickedKind: 'tab' | 'desktop'; pickedTabInfo?: chrome.tabs.Tab }
 ): Promise<void> {
   if (state === 'capturing') {
     await stopCapture();
   }
+  const { streamId, pickedKind, pickedTabInfo } = preObtained;
+  console.log('paper bg: startCaptureWithMode begin', {
+    mode,
+    pickedKind,
+    targetTitle: pickedTabInfo?.title,
+  });
+
   const session = await getSession();
   if (!session) {
     throw new Error('Sign in with “Sign in in browser” first.');
   }
   const apiBase = (await getApiBaseUrl()).replace(/\/$/, '');
   const workspaceId = session.workspaceId?.trim() || (await getWorkspaceId());
-  const picked =
-    source?.kind === 'tab'
-      ? {
-          kind: 'tab' as const,
-          tabId: source.tabId,
-          ...(await chrome.tabs.get(source.tabId).catch(() => ({} as chrome.tabs.Tab))),
-        }
-      : { kind: 'desktop' as const };
-  const streamId =
-    picked.kind === 'tab'
-      ? await getTabStreamId(picked.tabId)
-      : await chooseDesktopStreamId(
-          ['tab', 'screen', 'window', 'audio'],
-          typeof targetTabId === 'number' ? await chrome.tabs.get(targetTabId).catch(() => undefined) : undefined
-        );
-  const startRes = await fetch(
-    `${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/start`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${session.accessToken}`,
-      },
-      body: JSON.stringify({
-        captureMode: mode === 'video' ? 'video' : 'audio',
-        sourceType: picked.kind === 'tab' ? 'tab' : 'screen',
-        title: picked.kind === 'tab' ? picked.title ?? 'Meeting capture' : 'Extension capture',
-        sourceTabTitle: picked.kind === 'tab' ? picked.title ?? null : null,
-        sourceUrl: picked.kind === 'tab' ? picked.url ?? null : null,
-      }),
-    }
-  );
+  console.log('paper bg: session+config ready', { apiBase, workspaceId, hasToken: Boolean(session.accessToken) });
+  let startRes: Response;
+  try {
+    startRes = await fetch(
+      `${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/start`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.accessToken}`,
+        },
+        body: JSON.stringify({
+          captureMode: mode === 'video' ? 'video' : 'audio',
+          sourceType: pickedKind === 'tab' ? 'tab' : 'screen',
+          title: pickedTabInfo?.title?.trim() || (pickedKind === 'tab' ? 'Meeting capture' : 'Extension capture'),
+          sourceTabTitle: pickedTabInfo?.title ?? null,
+          sourceUrl: pickedTabInfo?.url ?? null,
+        }),
+      }
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('paper bg: recordings/start fetch failed', message);
+    throw new Error(`Could not reach the Paper API at ${apiBase}. Is the worker running? (${message})`);
+  }
   if (!startRes.ok) {
     const t = await startRes.text();
+    console.error('paper bg: recordings/start non-2xx', startRes.status, t);
     throw new Error(t || `Start recording failed (${startRes.status})`);
   }
   const started = (await startRes.json()) as {
@@ -141,18 +143,21 @@ export async function startCaptureWithMode(
   if (!started.recordingId) {
     throw new Error('Invalid start response');
   }
+  console.log('paper bg: recording row created', { recordingId: started.recordingId });
   await ensureOffscreenDocument();
+  console.log('paper bg: offscreen document ready');
   const response = (await chrome.runtime.sendMessage({
     target: 'paper-offscreen',
     type: 'PAPER_OFFSCREEN_START_RECORDING',
     streamId,
-    sourceKind: picked.kind,
+    sourceKind: pickedKind,
     mode,
     apiBase,
     accessToken: session.accessToken,
     workspaceId,
     recordingId: started.recordingId,
   })) as OffscreenResponse | undefined;
+  console.log('paper bg: offscreen start response', response);
   if (!response?.ok) {
     await abortRecording(apiBase, session.accessToken, workspaceId, started.recordingId);
     throw new Error(response?.error ?? 'Offscreen failed to start recording');

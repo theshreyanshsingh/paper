@@ -214,6 +214,79 @@ const recordingLookupBody = z.object({
   recordingId: z.string().min(1),
 });
 
+const recordingListBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+
+/** Next.js: list recordings for the logged-in web user. */
+app.post('/recording/list', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingListBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rows = await c.env.DB.prepare(
+    `SELECT
+       r.id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
+       r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.created_at,
+       COUNT(s.id) as transcript_segment_count
+     FROM recordings r
+     LEFT JOIN recording_transcript_segments s ON s.recording_id = r.id
+     WHERE r.workspace_id = ?1 AND r.user_id = ?2
+     GROUP BY r.id
+     ORDER BY COALESCE(r.started_at, r.created_at) DESC
+     LIMIT ?3`
+  )
+    .bind(b.workspaceId, map.d1_user_id, b.limit ?? 50)
+    .all<{
+      id: string;
+      title: string | null;
+      source_tab_title: string | null;
+      source_url: string | null;
+      status: string;
+      capture_mode: string;
+      expected_parts: number | null;
+      uploaded_parts: number;
+      started_at: number | null;
+      ended_at: number | null;
+      created_at: number;
+      transcript_segment_count: number;
+    }>();
+  return c.json({
+    recordings: (rows.results ?? []).map((r) => ({
+      id: r.id,
+      title: r.title,
+      sourceTabTitle: r.source_tab_title,
+      sourceUrl: r.source_url,
+      status: r.status,
+      captureMode: r.capture_mode,
+      expectedParts: r.expected_parts,
+      uploadedParts: r.uploaded_parts,
+      startedAt: r.started_at,
+      endedAt: r.ended_at,
+      createdAt: r.created_at,
+      transcriptSegmentCount: r.transcript_segment_count,
+    })),
+  });
+});
+
 /** Next.js: fetch status for a logged-in user without an extension token. */
 app.post('/recording/lookup', requireInternal, async (c) => {
   if (!c.env.DB) {
@@ -237,12 +310,15 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const r = await c.env.DB.prepare(
-    'SELECT id, user_id, status, r2_prefix, expected_parts, uploaded_parts, started_at, ended_at, capture_mode, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, title, source_tab_title, source_url, status, r2_prefix, expected_parts, uploaded_parts, started_at, ended_at, capture_mode, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{
       id: string;
       user_id: string;
+      title: string | null;
+      source_tab_title: string | null;
+      source_url: string | null;
       status: string;
       r2_prefix: string | null;
       expected_parts: number | null;
@@ -275,6 +351,9 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     }>();
   return c.json({
     id: r.id,
+    title: r.title,
+    sourceTabTitle: r.source_tab_title,
+    sourceUrl: r.source_url,
     status: r.status,
     r2Prefix: r.r2_prefix,
     expectedParts: r.expected_parts,

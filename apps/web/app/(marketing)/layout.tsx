@@ -25,7 +25,7 @@ async function MarketingLayoutInner({ children }: { children: React.ReactNode })
       <div className="min-h-dvh bg-white text-sm">
         <header className="sticky top-0 z-50 w-full pt-4">
           <div className={mktContainer}>
-            <div className="w-full rounded-2xl border border-neutral-200 bg-white px-3 py-2 shadow-sm sm:px-3 md:rounded-full md:px-2 md:py-2">
+            <div className="w-full rounded-2xl border border-neutral-200 bg-white px-3 py-2 sm:px-3 md:rounded-full md:px-2 md:py-2">
               <div className="grid w-full grid-cols-1 gap-3 md:grid-cols-3 md:items-center md:gap-2">
                 <nav className="order-2 flex min-w-0 flex-wrap items-center justify-center gap-1.5 font-sans md:order-1 md:justify-start">
                   <a className={item} href="/llms.txt" rel="noreferrer">

@@ -8,7 +8,15 @@ import {
   type SessionState,
   type RecordingMode,
 } from '@paper/shared';
-import { getActiveRecording, getCaptureState, listMeetingCandidates, startCaptureWithMode, stopCapture } from './capture-state';
+import { chooseDesktopStreamId } from '../lib/desktop-pick';
+import {
+  getActiveRecording,
+  getCaptureState,
+  getTabStreamId,
+  listMeetingCandidates,
+  startCaptureWithMode,
+  stopCapture,
+} from './capture-state';
 
 async function withServiceWorkerHeartbeat<T>(work: Promise<T>): Promise<T> {
   const heartbeat = setInterval(() => {
@@ -21,26 +29,51 @@ async function withServiceWorkerHeartbeat<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-async function startCaptureRequest(
+/**
+ * Acquire a media streamId BEFORE any other awaits. This is the only call that depends on the
+ * popup's user activation; if we wait on storage / fetch first, Chrome rejects with
+ * "Error starting tab capture".
+ *
+ * Resolution order:
+ *   1. If the user picked a candidate, use that tab (`requestedTabId`).
+ *   2. Otherwise, default to the inpage panel's host tab (`senderTabId`) — the tab the user
+ *      is already viewing. No picker is shown; recording starts immediately.
+ *   3. Last-resort fallback: query the current window's active tab.
+ *
+ * If `tabCapture` is rejected (cross-origin frame, tab not capturable, activation drift, etc.),
+ * we fall back to `chrome.desktopCapture.chooseDesktopMedia` with `targetTab` set — required by
+ * MV3 service workers, otherwise Chrome rejects with
+ * "A target tab is required when called from a service worker context."
+ */
+async function acquireStreamId(
   mode: RecordingMode,
   requestedTabId: number | undefined,
   senderTabId: number | undefined
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (mode !== 'audio' && mode !== 'video') {
-    return { ok: false, error: 'Select audio or video in the popup first.' };
+): Promise<{ streamId: string; pickedKind: 'tab' | 'desktop'; pickedTabInfo?: chrome.tabs.Tab }> {
+  const pickerSources: Array<'tab' | 'screen' | 'window' | 'audio'> =
+    mode === 'audio' ? ['tab', 'audio'] : ['tab', 'screen', 'window', 'audio'];
+
+  const tabIdToUse = requestedTabId ?? senderTabId;
+  if (typeof tabIdToUse === 'number') {
+    try {
+      const streamId = await getTabStreamId(tabIdToUse);
+      const tab = await chrome.tabs.get(tabIdToUse).catch(() => undefined);
+      console.log('paper bg: tabCapture ok', { tabId: tabIdToUse });
+      return { streamId, pickedKind: 'tab', pickedTabInfo: tab };
+    } catch (err) {
+      console.warn('paper bg: tabCapture failed, opening desktop picker', err);
+      const focusTab = await chrome.tabs.get(tabIdToUse).catch(() => undefined);
+      const streamId = await chooseDesktopStreamId(pickerSources, focusTab);
+      return { streamId, pickedKind: 'desktop', pickedTabInfo: focusTab };
+    }
   }
-  try {
-    await withServiceWorkerHeartbeat(
-      startCaptureWithMode(
-        mode,
-        typeof requestedTabId === 'number' ? { kind: 'tab', tabId: requestedTabId } : undefined,
-        senderTabId
-      )
-    );
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+
+  const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!activeTab) {
+    throw new Error('Could not find an active tab to record. Switch to the tab you want to record and try again.');
   }
+  const streamId = await chooseDesktopStreamId(pickerSources, activeTab);
+  return { streamId, pickedKind: 'desktop', pickedTabInfo: activeTab };
 }
 
 async function showInPagePanel(tabId: number | undefined): Promise<void> {
@@ -81,6 +114,24 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
 
+  let portOpen = true;
+  port.onDisconnect.addListener(() => {
+    portOpen = false;
+    const lastError = chrome.runtime.lastError?.message;
+    console.warn('paper bg: paper-capture port disconnected', { lastError });
+  });
+
+  const safePost = (payload: unknown): void => {
+    if (!portOpen) {
+      return;
+    }
+    try {
+      port.postMessage(payload);
+    } catch (err) {
+      console.warn('paper bg: port.postMessage failed', err);
+    }
+  };
+
   port.onMessage.addListener((message: unknown) => {
     if (typeof message !== 'object' || message === null) {
       return;
@@ -91,23 +142,34 @@ chrome.runtime.onConnect.addListener((port) => {
     }
     const parsed = recordingModeSchema.safeParse(m.mode);
     if (!parsed.success) {
-      port.postMessage({ ok: false, error: 'Select audio or video in the popup first.' });
+      safePost({ ok: false, error: 'Select audio or video in the popup first.' });
       return;
     }
 
     const senderTabId = typeof port.sender?.tab?.id === 'number' ? port.sender.tab.id : undefined;
-    void startCaptureRequest(parsed.data, typeof m.tabId === 'number' ? m.tabId : undefined, senderTabId).then(
-      async (response) => {
-        try {
-          port.postMessage(response);
-        } catch {
-          // Popup or in-page UI was closed before the start result came back.
+    const requestedTabId = typeof m.tabId === 'number' ? m.tabId : undefined;
+    const mode = parsed.data;
+
+    /**
+     * IMPORTANT: do NOT await anything before `acquireStreamId`. Storage / fetch / offscreen
+     * awaits between the message arrival and `chrome.tabCapture.getMediaStreamId` consume the
+     * popup's user activation budget and Chrome rejects with "Error starting tab capture".
+     */
+    void (async () => {
+      try {
+        const acquired = await acquireStreamId(mode, requestedTabId, senderTabId);
+        await withServiceWorkerHeartbeat(startCaptureWithMode(mode, acquired));
+        console.log('paper bg: startCaptureRequest ok');
+        safePost({ ok: true });
+        if (typeof requestedTabId === 'number' && requestedTabId !== senderTabId) {
+          await showInPagePanel(requestedTabId);
         }
-        if (response.ok) {
-          await showInPagePanel(typeof m.tabId === 'number' ? m.tabId : senderTabId);
-        }
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        console.error('paper bg: startCaptureRequest threw', errMsg);
+        safePost({ ok: false, error: errMsg });
       }
-    );
+    })();
   });
 });
 
@@ -147,31 +209,39 @@ chrome.action.onClicked.addListener((tab) => {
 
 const DEFAULT_TRUSTED_APP_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000'] as const;
 
-function isTrustedAppOrigin(u: string | undefined): boolean {
+async function isTrustedAppOrigin(u: string | undefined): Promise<boolean> {
   if (!u) {
     return false;
   }
   try {
     const o = new URL(u);
-    return (DEFAULT_TRUSTED_APP_ORIGINS as readonly string[]).includes(o.origin);
+    if ((DEFAULT_TRUSTED_APP_ORIGINS as readonly string[]).includes(o.origin)) {
+      return true;
+    }
+    const configured = new URL(await getAppBaseUrl());
+    return o.origin === configured.origin;
   } catch {
     return false;
   }
 }
 
 chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResponse) => {
-  if (!isTrustedAppOrigin(sender.url)) {
-    return false;
-  }
-  const parsed = paperExtensionExternalMessageSchema.safeParse(message);
-  if (!parsed.success) {
-    return false;
-  }
-  const m = parsed.data;
-  if (m.event === 'error') {
-    return false;
-  }
   void (async () => {
+    const senderOrigin = (sender as chrome.runtime.MessageSender & { origin?: string }).origin;
+    if (!(await isTrustedAppOrigin(senderOrigin ?? sender.url))) {
+      sendResponse({ ok: false, error: 'untrusted_origin' });
+      return;
+    }
+    const parsed = paperExtensionExternalMessageSchema.safeParse(message);
+    if (!parsed.success) {
+      sendResponse({ ok: false, error: 'invalid_message' });
+      return;
+    }
+    const m = parsed.data;
+    if (m.event === 'error') {
+      sendResponse({ ok: false, error: m.error });
+      return;
+    }
     const want = await getOauthState();
     if (want !== m.state) {
       sendResponse({ ok: false, error: 'state_mismatch' });
@@ -191,7 +261,9 @@ chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResp
     await setWorkspaceId(workspaceId);
     await setOauthState(undefined);
     sendResponse({ ok: true });
-  })();
+  })().catch((error) => {
+    sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
+  });
   return true;
 });
 

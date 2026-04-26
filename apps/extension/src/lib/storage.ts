@@ -1,5 +1,6 @@
 import {
   PAPER_API_BASE_KEY,
+  PAPER_APP_BASE_KEY,
   PAPER_DEFAULT_API_BASE,
   PAPER_DEFAULT_WORKSPACE_ID,
   PAPER_OAUTH_STATE_KEY,
@@ -13,14 +14,21 @@ import {
 } from '@paper/shared';
 
 const DEFAULT_BASE = 'http://localhost:3000';
+const LEGACY_APP_BASE_KEY = 'paperAppBaseUrl';
 
 export async function getAppBaseUrl(): Promise<string> {
-  const { paperAppBaseUrl } = await chrome.storage.local.get('paperAppBaseUrl');
-  return typeof paperAppBaseUrl === 'string' ? paperAppBaseUrl : DEFAULT_BASE;
+  const raw = await chrome.storage.local.get([PAPER_APP_BASE_KEY, LEGACY_APP_BASE_KEY]);
+  const current = raw[PAPER_APP_BASE_KEY] as unknown;
+  if (typeof current === 'string' && current.length > 0) {
+    return current;
+  }
+  const legacy = raw[LEGACY_APP_BASE_KEY] as unknown;
+  return typeof legacy === 'string' && legacy.length > 0 ? legacy : DEFAULT_BASE;
 }
 
 export async function setAppBaseUrl(url: string): Promise<void> {
-  await chrome.storage.local.set({ paperAppBaseUrl: url });
+  await chrome.storage.local.set({ [PAPER_APP_BASE_KEY]: url });
+  await chrome.storage.local.remove([LEGACY_APP_BASE_KEY]);
 }
 
 export async function getApiBaseUrl(): Promise<string> {

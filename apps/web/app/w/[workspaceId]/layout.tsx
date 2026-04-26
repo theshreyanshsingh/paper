@@ -1,4 +1,5 @@
 import { auth } from '@/auth';
+import { DashboardShell } from '@/components/dashboard/workspace-dashboard';
 import { safeCallbackUrl } from '@/lib/safe-callback-url';
 import { redirect } from 'next/navigation';
 
@@ -10,10 +11,15 @@ export default async function WorkspaceLayout({
   params: Promise<{ workspaceId: string }>;
 }) {
   const session = await auth();
-  if (!session?.user?.id) {
-    const { workspaceId } = await params;
+  const { workspaceId } = await params;
+  const email = session?.user?.email;
+  if (!session?.user?.id || !email) {
     const path = `/w/${workspaceId}`;
     redirect(`/login?callbackUrl=${encodeURIComponent(safeCallbackUrl(path, '/'))}`);
   }
-  return <div className="min-h-dvh bg-white text-neutral-900">{children}</div>;
+  return (
+    <DashboardShell workspaceId={workspaceId} email={email}>
+      {children}
+    </DashboardShell>
+  );
 }

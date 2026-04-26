@@ -29,6 +29,14 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
   display: none;
 }
 
+.paper-scrollbar-hidden {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.paper-scrollbar-hidden::-webkit-scrollbar {
+  display: none;
+}
+
 ::selection {
   background: color-mix(in srgb, #171717 14%, transparent);
 }

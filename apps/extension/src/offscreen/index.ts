@@ -150,7 +150,13 @@ async function postFinalize(
 async function startRecording(m: StartRecordingMessage): Promise<void> {
   stopActiveMedia();
   const raw = await navigator.mediaDevices.getUserMedia(captureConstraints(m.streamId, m.mode, m.sourceKind));
-  const media = streamForRecorder(raw, m.mode);
+  let media: MediaStream;
+  try {
+    media = streamForRecorder(raw, m.mode);
+  } catch (error) {
+    raw.getTracks().forEach((track) => track.stop());
+    throw error;
+  }
   const mimeType = pickMime(m.mode);
   const rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
   raw.getTracks().forEach((track) => {

@@ -13,10 +13,10 @@ const controlClass =
 const inputClass = 'w-full ' + controlClass;
 
 const oauthBtnClass =
-  `${mktButton} relative w-full shadow-sm disabled:cursor-not-allowed disabled:opacity-60`;
+  `${mktButton} relative w-full disabled:cursor-not-allowed disabled:opacity-60`;
 
 const primaryBtnClass =
-  'inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-neutral-900 px-2 py-1 font-sans text-sm font-medium text-white shadow-sm transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-neutral-900 px-2 py-1 font-sans text-sm font-medium text-white transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50';
 
 function GoogleGlyph() {
   return (
@@ -68,7 +68,7 @@ function Spinner({ className = '' }: { className?: string }) {
 
 function LastUsedBadge() {
   return (
-    <span className="pointer-events-none absolute right-3 top-0 z-10 -translate-y-[42%] rounded-xl border border-neutral-300 bg-white px-2 py-0.5 font-sans text-[11px] font-medium tracking-tight text-neutral-500 shadow-sm">
+    <span className="pointer-events-none absolute right-3 top-0 z-10 -translate-y-[42%] rounded-xl border border-neutral-300 bg-white px-2 py-0.5 font-sans text-[11px] font-medium tracking-tight text-neutral-500">
       Last used
     </span>
   );
@@ -202,7 +202,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
 
   return (
     <div className="w-full max-w-[400px] text-center">
-      <div className="overflow-hidden rounded-md border border-neutral-200 bg-white shadow-sm">
+      <div className="overflow-hidden rounded-md border border-neutral-200 bg-white">
         <div className="px-8 pb-1 pt-10 sm:px-9">
           <p className={`${mktSerifTitle} mb-4 text-2xl`}>Paper</p>
           <h1 className="[font-family:var(--font-sans)] text-3xl font-bold leading-tight text-neutral-900">

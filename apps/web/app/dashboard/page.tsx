@@ -1,5 +1,5 @@
 import { auth } from '@/auth';
-import { WorkspaceDashboard } from '@/components/dashboard/workspace-dashboard';
+import { DashboardHome, DashboardShell } from '@/components/dashboard/workspace-dashboard';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { PaperStatusCard } from '@/components/paper-status-card';
 import { redirect } from 'next/navigation';
@@ -19,12 +19,9 @@ export default async function DashboardPage() {
     });
 
     return (
-      <WorkspaceDashboard
-        currentView="dashboard"
-        workspaceId={ensured.workspaceId}
-        userName={session.user.name || email}
-        email={email}
-      />
+      <DashboardShell currentView="dashboard" workspaceId={ensured.workspaceId} email={email}>
+        <DashboardHome />
+      </DashboardShell>
     );
   } catch (error) {
     console.error('[dashboard] ensure-user failed', error);

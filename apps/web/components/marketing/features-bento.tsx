@@ -25,7 +25,7 @@ export function FeaturesBento() {
           {features.map((f) => (
             <div
               key={f.t}
-              className="rounded-xl border border-neutral-200 bg-neutral-50/50 p-5 transition hover:border-neutral-300 hover:shadow-sm"
+              className="rounded-xl border border-neutral-200 bg-neutral-50/50 p-5 transition hover:border-neutral-300"
             >
               <h3 className="font-sans text-sm font-semibold text-neutral-900">{f.t}</h3>
               <p className="mt-2 font-sans text-sm leading-relaxed text-neutral-800">{f.d}</p>

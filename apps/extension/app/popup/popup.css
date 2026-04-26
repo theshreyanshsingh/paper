@@ -1,46 +1,35 @@
-/* Matches apps/web marketing: light, Instrument, neutral borders (lib/marketing.ts + globals.css). */
-/* Action popup: fill the entire extension bubble edge-to-edge (no “frame” of browser default/dark). */
-html {
+/**
+ * Paper inpage popup — Shadow-DOM-only stylesheet.
+ *
+ * This file is bundled as a string and injected into the inpage shadow root by
+ * `apps/extension/src/inpage/entry.ts`. Because it lives inside a Shadow DOM:
+ *   - host-page styles cannot reach inside (modulo CSS variables on the host)
+ *   - rules below cannot leak out to the host page
+ *   - selectors `html`, `body`, `:root` are inert — use `:host` and `.paper` instead
+ *
+ * If you ever load this file in a regular HTML document, wrap rules with `:host` so
+ * nothing accidentally targets the host page.
+ *
+ * The bundled font is registered as the namespaced family `Paper Instrument Serif` to
+ * avoid colliding with any "Instrument Serif" the host page itself might have loaded.
+ * `--paper-font-serif` is reset to that family on the inpage root at runtime.
+ */
+
+:host {
+  all: initial;
+  display: block;
   color-scheme: only light;
-  width: 100%;
-  min-height: 0;
-  margin: 0;
-  padding: 0;
-  background: #ffffff;
-}
-
-:root {
-  --paper-bg: #ffffff;
-  --paper-surface: #fafafa;
-  --paper-border: #e5e5e5;
-  --paper-border-strong: #d4d4d4;
-  --paper-text: #171717;
-  --paper-text-secondary: #262626;
-  --paper-muted: #525252;
-  --paper-subtle: #737373;
-  --paper-ok: #525252;
-  --paper-err: #b91c1c;
-  --paper-font-sans: 'Instrument Sans', system-ui, sans-serif;
-  --paper-font-serif: 'Instrument Serif', Georgia, 'Times New Roman', serif;
-  --paper-radius-card: 18px;
-  --paper-radius: 6px;
-}
-
-* {
-  box-sizing: border-box;
-}
-
-html,
-body {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  min-width: 320px;
-  color: var(--paper-text);
-  background: #ffffff;
-  font:
-    13px/1.45 var(--paper-font-sans);
   -webkit-font-smoothing: antialiased;
+  font:
+    13px/1.45 'Instrument Sans', system-ui, sans-serif;
+  color: #171717;
+  background: #ffffff;
+}
+
+:host *,
+:host *::before,
+:host *::after {
+  box-sizing: border-box;
 }
 
 .paper {
@@ -64,7 +53,7 @@ body {
   max-width: 360px;
   margin: 0;
   padding: 10px;
-  background: #ffffff;
+  background: var(--paper-bg);
   color: var(--paper-text);
   font:
     13px/1.45 var(--paper-font-sans);
@@ -81,6 +70,12 @@ body {
 
 .paper.paper--recording {
   max-width: 392px;
+}
+
+.paper.paper--collapsed {
+  max-width: none;
+  min-width: 0;
+  padding: 0;
 }
 
 .paper-shell {
@@ -284,9 +279,9 @@ body {
   align-items: center;
   min-height: 34px;
   font-family: var(--paper-font-serif);
-  font-size: 24px;
+  font-size: 26px;
   font-style: normal;
-  font-weight: 600;
+  font-weight: 400;
   line-height: 1;
   letter-spacing: -0.02em;
   color: var(--paper-text);
@@ -547,8 +542,7 @@ body {
 }
 
 .paper-recorder-view.paper-recorder-animate-in .paper-recorder-meta,
-.paper-recorder-view.paper-recorder-animate-in .paper-recorder-divider,
-.paper-recorder-view.paper-recorder-animate-in .paper-recorder-note {
+.paper-recorder-view.paper-recorder-animate-in .paper-recorder-statusrail {
   animation: paper-recorder-fade-up 400ms ease-out 120ms both;
 }
 
@@ -556,14 +550,12 @@ body {
 .paper-recorder-no-motion.paper-recorder-view .paper-recorder-top,
 .paper-recorder-no-motion.paper-recorder-view .paper-recorder-stage,
 .paper-recorder-no-motion.paper-recorder-view .paper-recorder-meta,
-.paper-recorder-no-motion.paper-recorder-view .paper-recorder-divider,
-.paper-recorder-no-motion.paper-recorder-view .paper-recorder-note {
+.paper-recorder-no-motion.paper-recorder-view .paper-recorder-statusrail {
   animation: none !important;
 }
 
-.paper-recorder-view[data-panel='minimal'] .paper-recorder-divider,
 .paper-recorder-view[data-panel='minimal'] .paper-recorder-meta,
-.paper-recorder-view[data-panel='minimal'] .paper-recorder-note {
+.paper-recorder-view[data-panel='minimal'] .paper-recorder-statusrail {
   display: none;
 }
 
@@ -572,7 +564,7 @@ body {
   padding-bottom: 2px;
 }
 
-.paper-recorder-view[data-panel='minimal'] .paper-recorder-actions {
+.paper-recorder-view[data-panel='minimal'] .paper-recorder-openbtn {
   display: none;
 }
 
@@ -720,133 +712,81 @@ body {
   box-shadow: 0 8px 18px rgba(23, 23, 23, 0.1);
 }
 
-.paper-recorder-actions {
-  display: flex;
-  align-items: stretch;
+.paper-recorder-openbtn {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
   margin-left: auto;
-}
-
-.paper-recorder-action {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 72px;
-  padding: 8px 10px;
+  padding: 10px 14px;
   border: 1px solid var(--paper-border);
-  border-radius: var(--paper-radius);
+  border-radius: 9999px;
   background: var(--paper-bg);
-  color: var(--paper-text-secondary);
+  color: var(--paper-text);
+  font: 600 12px/1 var(--paper-font-sans);
+  letter-spacing: 0.01em;
   cursor: pointer;
-  font: 500 12px/1.2 var(--paper-font-sans);
   transition:
     background 0.15s ease,
     border-color 0.15s ease,
-    color 0.15s ease;
+    color 0.15s ease,
+    transform 0.15s ease;
 }
 
-.paper-recorder-action:hover {
+.paper-recorder-openbtn:hover {
   background: #fafafa;
   border-color: var(--paper-border-strong);
-  color: var(--paper-text);
+  transform: translateY(-1px);
 }
 
-.paper-recorder-action:disabled {
+.paper-recorder-openbtn:disabled {
   cursor: default;
-  opacity: 0.55;
+  opacity: 0.5;
+  transform: none;
 }
 
-.paper-recorder-action-ico {
+.paper-recorder-openbtn-ico {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 9999px;
-  background: #f5f5f5;
-  color: inherit;
-}
-
-.paper-recorder-action-label {
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1;
   color: var(--paper-muted);
 }
 
-.paper-recorder-action:hover .paper-recorder-action-label {
-  color: var(--paper-text-secondary);
+.paper-recorder-openbtn-ico .paper-cap-svg {
+  width: 16px;
+  height: 16px;
 }
 
-.paper-recorder-divider {
-  width: 100%;
-  border: 0;
-  border-top: 1px solid var(--paper-border);
-  margin: 0;
+.paper-recorder-openbtn-label {
+  white-space: nowrap;
 }
 
 .paper-recorder-meta {
   display: flex;
-  align-items: end;
+  align-items: baseline;
   justify-content: space-between;
   gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--paper-border);
 }
 
 .paper-recorder-meta-label {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.02em;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
   color: var(--paper-text);
 }
 
 .paper-recorder-date {
-  margin: 0;
   font-size: 12px;
   font-weight: 500;
   line-height: 1.15;
   color: var(--paper-subtle);
 }
 
-.paper-recorder-note {
-  display: flex;
-  flex: 0 1 auto;
-  flex-direction: column;
-  gap: 12px;
-  min-height: 0;
-  border-radius: var(--paper-radius-card);
-  border: 1px solid var(--paper-border);
-  background: var(--paper-surface);
-  padding: 14px;
-  box-shadow: none;
-}
-
-.paper-recorder-note-head {
-  display: grid;
-  gap: 10px;
-}
-
-.paper-recorder-note-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.25;
-  color: var(--paper-text);
-}
-
-.paper-recorder-note-copy {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--paper-subtle);
-}
-
 .paper-recorder-statusrail {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   margin-top: auto;
 }
 
@@ -930,8 +870,7 @@ body {
   .paper-recorder-view.paper-recorder-animate-in .paper-recorder-top,
   .paper-recorder-view.paper-recorder-animate-in .paper-recorder-stage,
   .paper-recorder-view.paper-recorder-animate-in .paper-recorder-meta,
-  .paper-recorder-view.paper-recorder-animate-in .paper-recorder-divider,
-  .paper-recorder-view.paper-recorder-animate-in .paper-recorder-note {
+  .paper-recorder-view.paper-recorder-animate-in .paper-recorder-statusrail {
     animation-duration: 0.01ms !important;
     animation-delay: 0s !important;
   }
@@ -1000,4 +939,144 @@ body {
   border-color: #fecaca;
   background: #fef2f2;
   color: var(--paper-err);
+}
+
+/* ===== Brand bar / right-side actions ===================================== */
+
+.paper-cap-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.paper-cap-headclose {
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  border: 1px solid var(--paper-border);
+  background: var(--paper-bg);
+  color: var(--paper-text-secondary);
+}
+
+.paper-cap-headclose:hover {
+  background: #fafafa;
+  border-color: var(--paper-border-strong);
+  color: var(--paper-text);
+}
+
+.paper-cap-headclose[hidden] {
+  display: none !important;
+}
+
+/* While recording, hide the entire idle body. The brand bar + close icon is the only
+   thing left above the recording panel. */
+.paper--recording #idleView {
+  display: none !important;
+}
+
+.paper--recording .paper-cap-tabs {
+  display: none;
+}
+
+.paper--recording .paper-recorder-view {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+
+.paper--recording .paper-popup-main {
+  padding-bottom: 16px;
+}
+
+/* ===== Drag affordance on the three-dot ================================== */
+
+.paper-recorder-menu {
+  cursor: grab;
+  touch-action: none;
+}
+
+.paper-recorder-menu:active {
+  cursor: grabbing;
+}
+
+/* ===== Floating dock (collapsed recording state) ========================= */
+
+.paper-dock {
+  position: relative;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--paper-text);
+  border-radius: 9999px;
+  background: var(--paper-text);
+  color: var(--paper-bg);
+  box-shadow: 0 12px 28px rgba(23, 23, 23, 0.28);
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  transition:
+    transform 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.paper-dock:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 14px 32px rgba(23, 23, 23, 0.34);
+}
+
+.paper-dock:active {
+  cursor: grabbing;
+  transform: none;
+}
+
+.paper-dock[hidden] {
+  display: none !important;
+}
+
+.paper-dock-letter {
+  font-family: var(--paper-font-serif);
+  font-size: 32px;
+  font-weight: 400;
+  font-style: normal;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--paper-bg);
+  transform: translateY(1px);
+}
+
+.paper-dock-livedot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: var(--paper-err);
+  box-shadow: 0 0 0 2px var(--paper-text);
+  animation: paper-recorder-pulse 1.35s ease-out infinite;
+}
+
+/* When collapsed, the host element itself is sized to a 64x64 circle inline. We strip the
+   layout's own chrome (rectangle border, shadow, background) and hide the popup-main
+   contents so only the circular dock shows. */
+.paper--collapsed .paper-popup-layout {
+  width: 64px;
+  height: 64px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.paper--collapsed .paper-popup-main {
+  display: none !important;
+}
+
+.paper--collapsed .paper-dock {
+  display: inline-flex;
 }

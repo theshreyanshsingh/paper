@@ -42,36 +42,50 @@ async function ensureInpageSerifFont(root: HTMLElement): Promise<void> {
   await inpageSerifFontPromise;
 }
 
+/**
+ * Critical isolation styles for the host element.
+ *
+ * `all:initial` resets every property to its initial value, severing inheritance
+ * from the host page. We additionally mark a few load-bearing properties as
+ * `!important` so a hostile page rule like `div { transform: scale(0) !important; }`
+ * cannot warp or hide the panel.
+ *
+ * Things INSIDE the shadow root are isolated by Shadow DOM itself — host page
+ * stylesheets cannot reach them; rules in `popup.css` cannot leak out.
+ */
+const HOST_BASE_STYLE = [
+  'all:initial',
+  'display:block',
+  'position:fixed',
+  'top:16px',
+  'right:16px',
+  'z-index:2147483640 !important',
+  'width:min(360px,calc(100vw - 32px))',
+  'max-height:calc(100vh - 32px)',
+  'border-radius:20px',
+  'overflow:auto',
+  'box-shadow:0 24px 70px rgba(0,0,0,0.16)',
+  'background:#fff',
+  'color:#171717',
+  'font:13px/1.45 "Instrument Sans",system-ui,sans-serif !important',
+  'text-align:left !important',
+  'direction:ltr !important',
+  'opacity:1 !important',
+  'filter:none !important',
+  'mix-blend-mode:normal !important',
+  'transform:none !important',
+  'isolation:isolate !important',
+  'contain:layout style paint',
+  'color-scheme:light !important',
+  'pointer-events:auto !important',
+  'box-sizing:border-box !important',
+  'visibility:visible !important',
+].join(';');
+
 function buildHost(): HTMLElement {
   let host = document.getElementById(PAPER_INPAGE_HOST_ID) as HTMLElement | null;
   if (host) {
-    host.style.cssText = [
-      'all:initial',
-      'display:block',
-      'position:fixed',
-      'top:16px',
-      'right:16px',
-      'z-index:2147483640',
-      'width:min(360px,calc(100vw - 32px))',
-      'max-height:calc(100vh - 32px)',
-      'border-radius:20px',
-      'overflow:auto',
-      'box-shadow:0 24px 70px rgba(0,0,0,0.16)',
-      'background:#fff',
-      'color:#171717',
-      'font:13px/1.45 "Instrument Sans",system-ui,sans-serif',
-      'text-align:left',
-      'direction:ltr',
-      'opacity:1',
-      'filter:none',
-      'mix-blend-mode:normal',
-      'transform:none',
-      'isolation:isolate',
-      'contain:layout style paint',
-      'color-scheme:light',
-      'pointer-events:auto',
-      'box-sizing:border-box',
-    ].join(';');
+    host.style.cssText = HOST_BASE_STYLE;
 
     const shadow = host.shadowRoot;
     const existingRoot = shadow?.getElementById(PAPER_EXT_ROOT_ID);
@@ -95,34 +109,7 @@ function buildHost(): HTMLElement {
   host.id = PAPER_INPAGE_HOST_ID;
   host.setAttribute('data-paper-inpage', '1');
   host.className = 'paper-inpage-host';
-  /** Compact floating panel: rounded Paper card, not a full-height raw side sheet. */
-  host.style.cssText = [
-    'all:initial',
-    'display:block',
-    'position:fixed',
-    'top:16px',
-    'right:16px',
-    'z-index:2147483640',
-    'width:min(360px,calc(100vw - 32px))',
-    'max-height:calc(100vh - 32px)',
-    'border-radius:20px',
-    'overflow:auto',
-    'box-shadow:0 24px 70px rgba(0,0,0,0.16)',
-    'background:#fff',
-    'color:#171717',
-    'font:13px/1.45 "Instrument Sans",system-ui,sans-serif',
-    'text-align:left',
-    'direction:ltr',
-    'opacity:1',
-    'filter:none',
-    'mix-blend-mode:normal',
-    'transform:none',
-    'isolation:isolate',
-    'contain:layout style paint',
-    'color-scheme:light',
-    'pointer-events:auto',
-    'box-sizing:border-box',
-  ].join(';');
+  host.style.cssText = HOST_BASE_STYLE;
 
   const shadow = host.attachShadow({ mode: 'open' });
   const st = document.createElement('style');
