@@ -12,7 +12,8 @@
     "offscreen",
     "activeTab",
     "scripting",
-    "desktopCapture"
+    "desktopCapture",
+    "tabs"
   ],
   "host_permissions": ["http://*/*", "https://*/*"],
   "web_accessible_resources": [

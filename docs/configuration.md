@@ -54,7 +54,7 @@ Used by `apps/jobs`.
 | `OPENROUTER_HTTP_REFERER`, `OPENROUTER_APP_URL`, `PAPER_APP_URL`, `NEXT_PUBLIC_APP_URL` | Optional | OpenRouter attribution URL, first non-empty value wins. |
 | `OPENROUTER_X_TITLE` | Optional | OpenRouter attribution title. |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Transcript-ready emails. |
-| `PAPER_ENQUEUE_HTTP_PORT` | Optional local dev | Starts the local `/enqueue` helper in jobs. |
+| `PAPER_ENQUEUE_HTTP_PORT` | Optional but required for Worker→Redis enqueue | Starts `POST /enqueue` in jobs; pair with `PAPER_ENQUEUE_BASE_URL` in Worker env. |
 | `PAPER_STT_PROVIDER` | Optional | Defaults to `dev`; real providers must be wired in code. |
 | `DEEPGRAM_API_KEY` | Optional future STT | Reserved for a future STT provider integration. |
 
@@ -78,11 +78,25 @@ Runtime variables/secrets:
 | `PAPER_APP_URL` | Yes | Public web app URL used for recording detail links. |
 | `PAPER_VERSION` | Optional | Returned by `/healthz`. |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Backend-owned auth mail from the Worker: OTP codes, welcome mail, and sign-in activity mail. If `RESEND_API_KEY` is absent in local dev, OTP codes are logged in the Worker terminal instead of being emailed. |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional unless Worker routes enqueue jobs | Allows Worker routes to enqueue directly to Redis via Upstash REST. This is separate from `REDIS_URL`; the current Worker code cannot use a normal Redis TCP URL. |
+| `PAPER_ENQUEUE_BASE_URL` | Required for finalize/queue routes that LPUSH | HTTP base of the jobs enqueue sidecar (e.g. `http://127.0.0.1:8790`). The Worker `fetch`es `POST /enqueue`; jobs use `REDIS_URL` + `ioredis` to `LPUSH`. Cloudflare Workers cannot open raw Redis TCP, so this bridges to the same Redis as `apps/jobs`. |
 
 Local Worker dev gets these values from the repo-root `.env` because `apps/workers/package.json` runs through `scripts/run-worker-with-root-env.mjs`.
 
-`cd apps/workers && bun run dev` uses Wrangler's default local mode, so D1/R2 show as `[simulated locally]`. Use `cd apps/workers && bun run dev:remote` when you explicitly want a temporary Cloudflare preview Worker connected to the real remote D1/R2 bindings.
+**Default: `bun run dev:workers`**
+
+The Worker process runs on your machine. **R2** is configured in `wrangler.toml` with **`remote = true`**, so part uploads go to the **real** `bucket_name` in your Cloudflare account (e.g. **`paper`**) and show up in the R2 UI. D1 still uses a **local** simulation unless you add `remote = true` on `[[d1_databases]]` (not enabled by default, to avoid touching production D1).
+
+**Fully offline (local R2 + local D1, nothing in the dashboard R2 bucket):**
+
+```bash
+bun run dev:workers:local
+```
+
+(`wrangler dev --local` — disables all remote bindings.)
+
+**Why not `wrangler dev --remote`?** It uploads your script and hits the `edge-preview` API; that flow is brittle and often fails. Cloudflare now recommends **local `wrangler dev` + per-binding `remote = true`** instead (see [Remote bindings](https://developers.cloudflare.com/workers/development-testing/#remote-bindings)). The script name `dev:workers:remote` is kept as an **alias** of `dev:workers` for old muscle memory.
+
+**Inspect purely local R2 (when using `dev:workers:local`)**: data under `apps/workers/.wrangler/state/`, or Wrangler R2 object commands with `--local`.
 
 Production Worker secrets should be set outside `wrangler.toml`:
 
@@ -90,7 +104,8 @@ Production Worker secrets should be set outside `wrangler.toml`:
 cd apps/workers
 bunx wrangler secret put PAPER_INTERNAL_SECRET
 bunx wrangler secret put PAPER_EXTENSION_JWT_SECRET
-bunx wrangler secret put UPSTASH_REDIS_REST_TOKEN
+# If jobs enqueue is on a public URL in production (required for a deployed Worker):
+# bunx wrangler secret put PAPER_ENQUEUE_BASE_URL
 ```
 
 Non-secret production values can live in `wrangler.toml` under `[vars]`, or be managed in the Cloudflare dashboard.
@@ -119,11 +134,10 @@ bunx wrangler whoami
 
 `wrangler login` stores an OAuth token on your machine. `wrangler whoami` confirms the account and permissions; it does not print an API key. Create `CLOUDFLARE_API_TOKEN` only when you need non-interactive auth, such as CI or a headless deploy machine.
 
-## Redis Modes
+## Redis and enqueue
 
-`apps/jobs` reads `REDIS_URL` and uses a normal Redis TCP connection. Your `REDIS_URL` may point to Docker Redis (`redis://127.0.0.1:6379`) or to a hosted Redis provider, as long as that provider accepts standard Redis connections.
-
-`apps/workers` runs on Cloudflare Workers and currently enqueues through Upstash-compatible REST only. If a Worker route needs to push directly into queues, set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` to a REST-compatible endpoint. A plain cloud Redis `redis://...` value in `REDIS_URL` is not enough for Worker runtime enqueueing.
+- **`REDIS_URL`** is used only by **Node** (`apps/jobs`) with a normal TCP connection (`ioredis`).
+- The **Worker** cannot use `REDIS_URL` (no raw TCP in Workers). It sends **`POST` JSON to `PAPER_ENQUEUE_BASE_URL/enqueue`**, and the **jobs** process (when started with `PAPER_ENQUEUE_HTTP_PORT`) performs **`LPUSH`** to the **same** Redis. No Upstash: one Redis, one `REDIS_URL` for jobs, one HTTP base URL for the Worker to reach the sidecar.
 
 ## Matching Rules
 

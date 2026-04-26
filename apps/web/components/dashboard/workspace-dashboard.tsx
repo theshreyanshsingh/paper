@@ -3,8 +3,8 @@
 import type { ComponentType, ReactNode, Ref } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { AnimatePresence, motion } from 'framer-motion';
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
+import { createContext, forwardRef, useContext, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { FolderOpenIcon } from '@/components/dashboard/icons/folder-open-icon';
 import { HouseIcon } from '@/components/dashboard/icons/house-icon';
 import { MenuIcon } from '@/components/dashboard/icons/menu-icon';
@@ -20,6 +20,24 @@ type DashboardShellProps = {
   email: string;
   children: ReactNode;
 };
+
+export type DashboardRecordingTopBar = {
+  title: string;
+  subtitle: string;
+};
+
+const SetDashboardRecordingTopBarContext = createContext<React.Dispatch<
+  React.SetStateAction<DashboardRecordingTopBar | null>
+> | null>(null);
+
+function noOpSetRecordingTopBar(_: React.SetStateAction<DashboardRecordingTopBar | null>) {
+  // Used when `DashboardShell` provider is missing; stable reference for effect deps.
+}
+
+/** Call from recording detail pages to show title + metadata in the shell header (beside search). */
+export function useSetDashboardRecordingTopBar() {
+  return useContext(SetDashboardRecordingTopBarContext) ?? noOpSetRecordingTopBar;
+}
 
 type AnimatedIconHandle = {
   startAnimation: () => void;
@@ -58,20 +76,6 @@ const riseVariants = {
     opacity: 1,
     y: 0,
     transition: { duration: 0.42, ease: motionEase },
-  },
-};
-
-const mobileSidebarVariants = {
-  hidden: { x: -20, opacity: 0 },
-  visible: {
-    x: 0,
-    opacity: 1,
-    transition: { duration: 0.18, ease: motionEase },
-  },
-  exit: {
-    x: -20,
-    opacity: 0,
-    transition: { duration: 0.14, ease: motionEase },
   },
 };
 
@@ -199,6 +203,7 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [compact, setCompact] = useState(true);
   const [brandHovered, setBrandHovered] = useState(false);
+  const [recordingTopBar, setRecordingTopBar] = useState<DashboardRecordingTopBar | null>(null);
   const initial = (email.trim()[0] ?? '?').toUpperCase();
 
   useEffect(() => {
@@ -227,6 +232,11 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
       : pathname.startsWith('/w/')
         ? 'meetings'
         : 'dashboard');
+
+  const recordingBackHref = (() => {
+    const m = pathname.match(/^\/w\/([^/]+)\/recordings\/[^/]+$/);
+    return m ? `/w/${encodeURIComponent(m[1])}` : null;
+  })();
 
   const primaryNav: NavItem[] = [
     { label: 'Home', href: '/dashboard', icon: HouseIcon, active: resolvedView === 'dashboard' },
@@ -338,8 +348,9 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
   };
 
   return (
-    <div className="h-dvh bg-white text-neutral-900">
-      <div className="grid h-full min-h-0 grid-cols-[minmax(0,1fr)] lg:grid-cols-[auto_minmax(0,1fr)]">
+    <SetDashboardRecordingTopBarContext.Provider value={setRecordingTopBar}>
+      <div className="h-dvh bg-white text-neutral-900">
+      <div className="flex h-full min-h-0 flex-row">
         <motion.aside
           className="hidden h-full overflow-hidden border-r border-neutral-200 bg-white lg:block"
           initial={false}
@@ -349,50 +360,67 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
           {sidebar(false)}
         </motion.aside>
 
-        <AnimatePresence>
-          {mobileSidebarOpen ? (
-            <>
-              <motion.button
-                type="button"
-                aria-label="Close sidebar overlay"
-                className="fixed inset-0 z-40 bg-neutral-950/8 lg:hidden"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.18 }}
-                onClick={() => setMobileSidebarOpen(false)}
-              />
-              <motion.aside
-                className="fixed inset-y-0 left-0 z-50 w-[84vw] max-w-[290px] overflow-hidden rounded-r-2xl bg-white lg:hidden"
-                variants={mobileSidebarVariants}
-                initial="hidden"
-                animate="visible"
-                exit="exit"
-              >
-                {sidebar(true)}
-              </motion.aside>
-            </>
-          ) : null}
-        </AnimatePresence>
+        <aside
+          className={`h-full shrink-0 overflow-hidden bg-white transition-[width] duration-200 ease-out lg:hidden ${
+            mobileSidebarOpen ? 'w-[min(84vw,290px)] border-r border-neutral-200' : 'w-0 border-r-0'
+          }`}
+          aria-hidden={!mobileSidebarOpen}
+        >
+          <div className="flex h-full w-[min(84vw,290px)] flex-col">{sidebar(true)}</div>
+        </aside>
 
         <motion.main
           variants={shellVariants}
           initial="hidden"
           animate="visible"
-          className="flex min-h-0 flex-col bg-white"
+          className="flex min-h-0 min-w-0 flex-1 flex-col bg-white"
         >
           <motion.header variants={riseVariants} className="shrink-0 bg-white px-4 py-3 sm:px-6 lg:px-8">
-            <div className="flex min-h-8 items-center justify-between gap-3">
+            <div className="flex min-h-8 w-full flex-nowrap items-center gap-2 sm:gap-3">
               <button
                 type="button"
-                onClick={() => setMobileSidebarOpen(true)}
-                className="inline-flex rounded-md border border-neutral-200 bg-white px-2 py-1 text-neutral-700 transition hover:bg-neutral-50 lg:hidden"
-                aria-label="Open sidebar"
+                onClick={() => setMobileSidebarOpen((open) => !open)}
+                className="inline-flex shrink-0 rounded-md border border-neutral-200 bg-white px-2 py-1 text-neutral-700 transition hover:bg-neutral-50 lg:hidden"
+                aria-expanded={mobileSidebarOpen}
+                aria-label={mobileSidebarOpen ? 'Close sidebar' : 'Open sidebar'}
               >
                 <SidebarPanelIcon size={16} className="text-neutral-700" />
               </button>
 
-              <div className="ml-auto flex items-center gap-2">
+              {recordingBackHref ? (
+                <Link
+                  href={recordingBackHref}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium leading-none text-neutral-500 transition hover:text-black"
+                >
+                  <svg
+                    className="h-3.5 w-3.5 shrink-0 text-current"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden
+                  >
+                    <path d="M15 6l-6 6 6 6" />
+                  </svg>
+                  Back to meetings
+                </Link>
+              ) : null}
+
+              <div className="min-w-0 flex-1">
+                {recordingTopBar ? (
+                  <p
+                    className="truncate text-xs text-neutral-900 sm:text-sm"
+                    title={`${recordingTopBar.title} · ${recordingTopBar.subtitle}`}
+                  >
+                    <span className="font-semibold tracking-tight">{recordingTopBar.title}</span>
+                    <span className="font-normal text-neutral-500"> · {recordingTopBar.subtitle}</span>
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="ml-auto flex shrink-0 items-center gap-2">
                 <label className="hidden min-w-[240px] items-center gap-2 rounded-md border border-neutral-200 bg-white px-2 py-1 sm:flex">
                   <SearchIcon size={14} className="text-neutral-400" />
                   <input
@@ -419,6 +447,7 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
         </motion.main>
       </div>
     </div>
+    </SetDashboardRecordingTopBarContext.Provider>
   );
 }
 

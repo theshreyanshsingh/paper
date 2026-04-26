@@ -13,8 +13,12 @@ const workerDevVarKeys = [
   'PAPER_APP_URL',
   'RESEND_API_KEY',
   'EMAIL_FROM',
-  'UPSTASH_REDIS_REST_URL',
-  'UPSTASH_REDIS_REST_TOKEN',
+  'PAPER_ENQUEUE_BASE_URL',
+  'PAPER_R2_USE_S3_API',
+  'R2_ACCESS_KEY_ID',
+  'R2_SECRET_ACCESS_KEY',
+  'R2_ACCOUNT_ID',
+  'R2_BUCKET',
 ];
 
 function usage() {

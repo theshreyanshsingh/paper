@@ -64,7 +64,8 @@ const HOST_BASE_STYLE = [
   'max-height:calc(100vh - 32px)',
   'border-radius:20px',
   'overflow:auto',
-  'box-shadow:0 24px 70px rgba(0,0,0,0.16)',
+  /* Elevation is on `.paper-popup-layout` (and `.paper-dock` when collapsed); a host + inner `box-shadow` read as a double-stacked card. */
+  'box-shadow:none !important',
   'background:#fff',
   'color:#171717',
   'font:13px/1.45 "Instrument Sans",system-ui,sans-serif !important',

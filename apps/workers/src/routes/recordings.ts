@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordingTranscriptionRequestedSchema } from '@paper/shared';
 import { requireExtensionAuth, type ExtAuthVariables } from '../middleware/extension-auth';
-import { lpushDomainEvent } from '../lib/upstash-enqueue';
+import { lpushDomainEvent } from '../lib/enqueue-via-http';
+import { hasWritableR2Storage, putR2Object } from '../lib/r2-put';
 import type { PaperBindings } from '../types';
 
 const startBodySchema = z.object({
@@ -20,7 +21,7 @@ const finalizeBodySchema = z.object({
 const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
 
 app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => {
-  if (!c.env.DB || !c.env.AUDIO_BUCKET) {
+  if (!c.env.DB || !hasWritableR2Storage(c.env)) {
     return c.json({ error: 'Storage not bound' }, 503);
   }
   const ext = c.get('ext');
@@ -67,7 +68,7 @@ app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => 
 });
 
 app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, async (c) => {
-  if (!c.env.DB || !c.env.AUDIO_BUCKET) {
+  if (!c.env.DB || !hasWritableR2Storage(c.env)) {
     return c.json({ error: 'Storage not bound' }, 503);
   }
   const ext = c.get('ext');
@@ -97,7 +98,7 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
   const size = buf.byteLength;
   const checksum = c.req.header('x-paper-part-sha256') ?? c.req.header('X-Paper-Part-Sha256') ?? null;
   const contentType = c.req.header('content-type') ?? 'application/octet-stream';
-  await c.env.AUDIO_BUCKET.put(key, buf, { httpMetadata: { contentType } });
+  await putR2Object(c.env, key, buf, { contentType });
   const now = Math.floor(Date.now() / 1000);
   const partId = crypto.randomUUID();
   await c.env.DB.prepare(
@@ -177,18 +178,32 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     return c.json({ error: 'event' }, 500);
   }
   const q = await lpushDomainEvent(c.env, ev.data);
-  if (!q.configured || !q.ok) {
+
+  // No enqueue bridge (`PAPER_ENQUEUE_BASE_URL`): parts are already in R2 — still complete the row as successful (no 503 / no `failed`).
+  if (!q.configured) {
+    await c.env.DB.prepare(
+      'UPDATE recordings SET status = ?1, expected_parts = ?2, ended_at = ?3, updated_at = ?3 WHERE id = ?4'
+    )
+      .bind('ready', p.data.expectedParts, now, rid)
+      .run();
+    return c.json({
+      ok: true,
+      enqueue: {
+        skipped: true,
+        reason:
+          q.error ??
+          'Set PAPER_ENQUEUE_BASE_URL (e.g. http://127.0.0.1:8790) and run apps/jobs with PAPER_ENQUEUE_HTTP_PORT=8790',
+      },
+    });
+  }
+
+  if (!q.ok) {
     await c.env.DB.prepare('UPDATE recordings SET status = ?1, expected_parts = ?2, ended_at = ?3, updated_at = ?3 WHERE id = ?4')
       .bind('failed', p.data.expectedParts, now, rid)
       .run();
-    return c.json(
-      {
-        error: q.configured ? 'Transcription enqueue failed' : 'Transcription queue is not configured',
-        enqueue: q,
-      },
-      q.configured ? 500 : 503
-    );
+    return c.json({ error: 'Transcription enqueue failed', enqueue: q }, 500);
   }
+
   await c.env.DB.prepare(
     'UPDATE recordings SET status = ?1, expected_parts = ?2, ended_at = ?3, updated_at = ?3 WHERE id = ?4'
   )

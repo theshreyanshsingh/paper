@@ -51,18 +51,17 @@ For local Docker Redis, use:
 REDIS_URL=redis://127.0.0.1:6379
 ```
 
-For hosted Redis, copy the provider's normal Redis connection URL into `REDIS_URL`. This powers `apps/jobs`.
+For hosted Redis, copy the provider's normal Redis connection URL into `REDIS_URL`. This powers `apps/jobs` (TCP via `ioredis`).
 
-Cloudflare Worker enqueueing is separate. The current Worker runtime cannot use a raw Redis TCP URL, so Worker routes that enqueue directly need an Upstash-compatible REST endpoint:
+The **Worker** cannot open that TCP connection. Run `apps/jobs` with `PAPER_ENQUEUE_HTTP_PORT` so it exposes `POST /enqueue`, which `LPUSH`es into the **same** Redis. Point the Worker at it:
 
 ```dotenv
-UPSTASH_REDIS_REST_URL=...
-UPSTASH_REDIS_REST_TOKEN=...
+REDIS_URL=redis://...
+PAPER_ENQUEUE_HTTP_PORT=8790
+PAPER_ENQUEUE_BASE_URL=http://127.0.0.1:8790
 ```
 
-In Upstash, create or open a Redis database, then copy the REST URL and token from the REST API section. Use the standard/full token only on the server/Worker, never in browser code.
-
-Reference: [Upstash Redis REST API](https://upstash.com/docs/redis/features/restapi).
+For a **deployed** Worker, `PAPER_ENQUEUE_BASE_URL` must be a URL your Worker can reach on the public internet (for example the jobs service behind your host, or a tunnel to your dev machine). Set it as a Worker secret in production.
 
 ## 4) Cloudflare Login And Account ID
 
@@ -117,7 +116,7 @@ cd apps/workers
 bunx wrangler r2 bucket create paper
 ```
 
-Make sure `apps/workers/wrangler.toml` has the same bucket name under the `AUDIO_BUCKET` R2 binding. Worker code uses this binding, so it does not need R2 S3 keys at runtime.
+`wrangler.toml` should set `bucket_name` to that bucket (e.g. `paper`). With **`remote = true`** on the R2 binding, local `wrangler dev` writes to that real bucket. Worker code uses the `AUDIO_BUCKET` binding, not R2 S3 keys, at runtime.
 
 Only create R2 S3 credentials if an external script/tool needs S3-compatible access:
 
@@ -144,10 +143,11 @@ Local Worker dev receives values from the repo-root `.env` through the package s
 cd apps/workers
 bunx wrangler secret put PAPER_INTERNAL_SECRET
 bunx wrangler secret put PAPER_EXTENSION_JWT_SECRET
-bunx wrangler secret put UPSTASH_REDIS_REST_TOKEN
+# If recording finalize must enqueue: point at a reachable jobs `/enqueue` URL.
+# bunx wrangler secret put PAPER_ENQUEUE_BASE_URL
 ```
 
-Non-secret values such as `PAPER_APP_URL`, `PAPER_VERSION`, and `UPSTASH_REDIS_REST_URL` can be `[vars]` in `wrangler.toml` or dashboard variables.
+Non-secret values such as `PAPER_APP_URL` and `PAPER_VERSION` can be `[vars]` in `wrangler.toml` or dashboard variables. Use secrets for any enqueue URL that is not safe to commit.
 
 Reference: [Cloudflare Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/).
 

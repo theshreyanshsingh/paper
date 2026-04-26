@@ -9,6 +9,9 @@
   "scripts": {
     "build": "turbo run build",
     "dev": "turbo run dev",
+    "dev:workers": "bun run --cwd apps/workers dev",
+    "dev:workers:local": "bun run --cwd apps/workers dev:local",
+    "dev:workers:remote": "bun run --cwd apps/workers dev",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",

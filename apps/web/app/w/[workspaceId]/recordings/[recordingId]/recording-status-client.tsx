@@ -2,8 +2,7 @@
 
 import { AiSummaryMarkdown } from '@/components/dashboard/ai-summary-markdown';
 import { AnimatePresence, motion } from 'framer-motion';
-import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 type Row = {
   id: string;
@@ -28,6 +27,10 @@ type Row = {
   }>;
 };
 
+function titleForRow(row: Row): string {
+  return row.title?.trim() || row.sourceTabTitle?.trim() || 'Untitled meeting';
+}
+
 function formatDetailTime(seconds: number | null): string {
   if (!seconds) return 'Time unavailable';
   return new Intl.DateTimeFormat('en', {
@@ -45,13 +48,6 @@ function formatDuration(startedAt: number | null, endedAt: number | null): strin
   return `${minutes} min`;
 }
 
-function formatSegmentTime(ms: number): string {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  const minutes = Math.floor(totalSeconds / 60).toString().padStart(2, '0');
-  const seconds = (totalSeconds % 60).toString().padStart(2, '0');
-  return `${minutes}:${seconds}`;
-}
-
 function buildSummaryMarkdown(row: Row): string {
   if (row.transcriptSegments.length === 0) {
     if (row.status === 'ready') {
@@ -62,33 +58,62 @@ function buildSummaryMarkdown(row: Row): string {
   return row.transcriptSegments.map((s) => `- ${s.text.replace(/\n+/g, ' ').trim()}`).join('\n');
 }
 
+function isTerminalRecordingStatus(status: string): boolean {
+  return status === 'ready' || status === 'failed' || status === 'aborted';
+}
+
 export function RecordingStatusClient(props: { workspaceId: string; recordingId: string }) {
   const { workspaceId, recordingId } = props;
   const [row, setRow] = useState<Row | null | false>(null);
-  const [panel, setPanel] = useState<'transcript' | 'chat'>('transcript');
-
-  const load = useCallback(async () => {
-    const r = await fetch(`/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}`, {
-      credentials: 'same-origin',
-    });
-    if (r.status === 401) {
-      setRow(false);
-      return;
-    }
-    if (!r.ok) {
-      setRow(null);
-      return;
-    }
-    setRow((await r.json()) as Row);
-  }, [workspaceId, recordingId]);
+  const [aiChatOpen, setAiChatOpen] = useState(false);
 
   useEffect(() => {
-    void load();
-    const t = setInterval(() => {
-      void load();
+    let cancelled = false;
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+
+    const stopPolling = () => {
+      if (intervalId != null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const url = `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}`;
+
+    async function fetchOnce() {
+      const r = await fetch(url, { credentials: 'same-origin' });
+      if (cancelled) return;
+
+      if (r.status === 401) {
+        setRow(false);
+        stopPolling();
+        return;
+      }
+      if (!r.ok) {
+        setRow(null);
+        stopPolling();
+        return;
+      }
+
+      const data = (await r.json()) as Row;
+      if (cancelled) return;
+      setRow(data);
+
+      if (isTerminalRecordingStatus(data.status)) {
+        stopPolling();
+      }
+    }
+
+    void fetchOnce();
+    intervalId = setInterval(() => {
+      void fetchOnce();
     }, 3_000);
-    return () => clearInterval(t);
-  }, [load]);
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+    };
+  }, [workspaceId, recordingId]);
 
   const summaryMarkdown = useMemo(() => {
     if (row == null || row === false) return '';
@@ -104,112 +129,116 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   }
   if (row == null) {
     return (
-      <div className="mx-auto w-full max-w-6xl px-4 py-6 text-xs text-neutral-900 sm:px-6 lg:px-8">
-        <p>Loading or recording not found…</p>
+      <div
+        className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8"
+        role="status"
+        aria-label="Loading recording"
+      >
+        <div className="shrink-0 space-y-3 border-b border-neutral-200 pb-4">
+          <div className="h-5 w-2/3 max-w-md rounded-md paper-skeleton-shimmer" />
+          <div className="h-3 w-1/2 max-w-sm rounded paper-skeleton-shimmer" />
+        </div>
+        <div className="pt-6">
+          <div className="h-3 w-32 rounded paper-skeleton-shimmer" />
+          <div className="mt-3 space-y-2">
+            <div className="h-3 w-full max-w-2xl rounded paper-skeleton-shimmer" />
+            <div className="h-3 w-5/6 max-w-xl rounded paper-skeleton-shimmer" />
+            <div className="h-3 w-4/5 max-w-lg rounded paper-skeleton-shimmer" />
+          </div>
+        </div>
       </div>
     );
   }
 
-  const timingLine = `${formatDetailTime(row.startedAt ?? row.createdAt)} · ${formatDuration(row.startedAt, row.endedAt)} · ${row.status}`;
+  const metaLine = [
+    formatDetailTime(row.startedAt ?? row.createdAt),
+    formatDuration(row.startedAt, row.endedAt),
+    row.expectedParts != null ? `${row.uploadedParts}/${row.expectedParts} parts` : null,
+    row.status,
+  ]
+    .filter((s): s is string => Boolean(s))
+    .join(' · ');
 
   return (
     <div className="mx-auto flex h-full min-h-0 w-full max-w-7xl flex-col px-4 py-6 sm:px-6 lg:px-8">
-      <div className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-neutral-200 pb-4">
-        <div className="flex min-w-0 flex-col gap-2">
-          <p className="truncate text-xs text-neutral-500" title={timingLine}>
-            {timingLine}
-          </p>
-          <Link
-            href={`/w/${encodeURIComponent(workspaceId)}`}
-            className="group inline-flex w-fit items-center gap-2 rounded-md px-2 py-1 text-xs font-medium text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900"
+      <header className="shrink-0 border-b border-neutral-200 pb-4">
+        <div className="flex items-center justify-between gap-3">
+          <p
+            className="min-w-0 truncate"
+            title={`${titleForRow(row)} · ${metaLine}`}
           >
-            <motion.span
-              aria-hidden
-              className="inline-flex text-lg leading-none"
-              initial={false}
-              whileHover={{ x: -2 }}
-              transition={{ duration: 0.12 }}
-            >
-              ‹
-            </motion.span>
-            Back to meetings
-          </Link>
+            <span className="text-base font-semibold tracking-tight text-neutral-900 sm:text-lg">{titleForRow(row)}</span>
+            <span className="text-xs font-normal text-neutral-500"> · {metaLine}</span>
+          </p>
+          <button
+            type="button"
+            onClick={() => setAiChatOpen(true)}
+            className="inline-flex shrink-0 items-center justify-center rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
+          >
+            AI Chat
+          </button>
         </div>
-        <div className="flex items-center gap-0.5 rounded-md bg-neutral-50 p-0.5">
-          {[
-            ['transcript', 'Transcript'],
-            ['chat', 'Chat'],
-          ].map(([key, item]) => (
-            <button
-              type="button"
-              key={item}
-              onClick={() => setPanel(key as 'transcript' | 'chat')}
-              className={
-                panel === key
-                  ? 'rounded-md bg-white px-2 py-1 text-xs font-medium text-neutral-900'
-                  : 'rounded-md px-2 py-1 text-xs font-medium text-neutral-500 transition hover:text-neutral-900'
-              }
-            >
-              {item}
-            </button>
-          ))}
-        </div>
-      </div>
+      </header>
 
-      <div className="paper-scrollbar-hidden flex min-h-0 flex-1 flex-col gap-8 overflow-y-auto pt-6 lg:flex-row lg:gap-10">
-        <section className="min-w-0 flex-1 lg:min-h-0">
+      <div className="paper-scrollbar-hidden min-h-0 flex-1 overflow-y-auto pt-6">
+        <section className="min-w-0">
           <h2 className="text-xs font-semibold text-neutral-900">General Summary</h2>
           <div
-            className="mt-3 min-h-[min(280px,45vh)] w-full max-w-3xl rounded-md bg-neutral-50/80 px-2 py-1 [font-family:var(--font-sans)]"
+            className="mt-3 min-h-[min(280px,45vh)] w-full max-w-3xl rounded-md bg-white px-2 py-1 [font-family:var(--font-sans)]"
             role="region"
             aria-label="AI summary"
           >
             <AiSummaryMarkdown markdown={summaryMarkdown} />
           </div>
         </section>
-
-        <aside className="flex min-h-[min(360px,50vh)] w-full min-w-0 flex-col lg:sticky lg:top-3 lg:h-[min(calc(100dvh-7.5rem),900px)] lg:w-[400px] lg:shrink-0">
-          <label className="flex items-center gap-2 rounded-md bg-neutral-50 px-2 py-1 text-xs text-neutral-500">
-            <span aria-hidden>⌕</span>
-            <input
-              type="text"
-              placeholder="Find or Replace"
-              className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-neutral-400"
-            />
-          </label>
-
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={panel}
-              initial={{ opacity: 0, x: -10 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: 10 }}
-              transition={{ duration: 0.14 }}
-              className="paper-scrollbar-hidden mt-4 min-h-0 flex-1 space-y-5 overflow-y-auto pr-1"
-            >
-              {panel === 'chat' ? (
-                <div className="px-2 py-1 text-xs leading-relaxed text-neutral-600">
-                  Chat for this meeting will appear here once meeting Q&A is connected.
-                </div>
-              ) : row.transcriptSegments.length > 0 ? (
-                row.transcriptSegments.map((segment) => (
-                  <div key={segment.id} className="px-2 py-1 text-xs leading-relaxed">
-                    <div className="flex items-baseline gap-2">
-                      <span className="min-w-0 font-medium text-neutral-900">{segment.speakerLabel ?? 'Speaker'}</span>
-                      <span className="ml-auto shrink-0 font-mono text-[11px] text-neutral-500">
-                        {formatSegmentTime(segment.startMs)}
-                      </span>
-                    </div>
-                    <p className="mt-2 text-neutral-700">{segment.text}</p>
-                  </div>
-                ))
-              ) : (
-                <p className="px-2 py-1 text-xs text-neutral-500">Transcript is not available yet.</p>
-              )}
-            </motion.div>
-          </AnimatePresence>
-        </aside>
       </div>
+
+      <AnimatePresence>
+        {aiChatOpen ? (
+          <>
+            <motion.button
+              key="ai-chat-backdrop"
+              type="button"
+              aria-label="Close AI chat"
+              className="fixed inset-0 z-50 bg-neutral-950/20"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              onClick={() => setAiChatOpen(false)}
+            />
+            <motion.aside
+              key="ai-chat-panel"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ai-chat-title"
+              className="fixed inset-y-0 right-0 z-[60] flex w-[min(100vw,420px)] flex-col bg-white"
+              initial={{ x: '100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '100%' }}
+              transition={{ duration: 0.22, ease: [0.25, 0.1, 0.25, 1] }}
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3">
+                <h2 id="ai-chat-title" className="text-xs font-semibold text-neutral-900">
+                  AI Chat
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setAiChatOpen(false)}
+                  className="rounded-md px-2 py-1 text-xs font-medium text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="paper-scrollbar-hidden flex-1 overflow-y-auto px-4 py-4">
+                <p className="text-xs leading-relaxed text-neutral-600">
+                  Chat for this meeting will appear here once meeting Q&A is connected.
+                </p>
+              </div>
+            </motion.aside>
+          </>
+        ) : null}
+      </AnimatePresence>
     </div>
   );
 }

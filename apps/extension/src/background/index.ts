@@ -11,6 +11,7 @@ import {
 import { chooseDesktopStreamId } from '../lib/desktop-pick';
 import {
   getActiveRecording,
+  getCapturedSourceTabId,
   getCaptureState,
   getTabStreamId,
   listMeetingCandidates,
@@ -107,6 +108,24 @@ async function onInstalled(): Promise<void> {
 
 chrome.runtime.onInstalled.addListener(() => {
   void onInstalled();
+});
+
+/**
+ * Tab capture: if the user closes the tab we were recording, stop the recorder and finalize uploads
+ * (same as explicit Stop). Desktop/window capture has no `capturedSourceTabId`, so this does not run.
+ */
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (getCaptureState() !== 'capturing') {
+    return;
+  }
+  const sourceTabId = getCapturedSourceTabId();
+  if (sourceTabId == null || tabId !== sourceTabId) {
+    return;
+  }
+  console.log('paper bg: source tab closed, finalizing recording');
+  void stopCapture().catch((e) => {
+    console.error('paper bg: stopCapture after source tab close failed', e);
+  });
 });
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -327,9 +346,16 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
 
   if (m.type === PAPER_MESSAGE.STOP_CAPTURE) {
-    void stopCapture().then(() => {
-      sendResponse({ ok: true });
-    });
+    void (async () => {
+      try {
+        await stopCapture();
+        sendResponse({ ok: true as const });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.error('paper bg: STOP_CAPTURE failed', msg);
+        sendResponse({ ok: false as const, error: msg });
+      }
+    })();
     return true;
   }
 

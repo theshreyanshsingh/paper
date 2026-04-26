@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { embedEventSchema } from '@paper/shared';
-import { lpushDomainEvent } from '../lib/upstash-enqueue';
+import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { requireInternal } from '../middleware/internal-auth';
 import type { PaperBindings } from '../types';
 

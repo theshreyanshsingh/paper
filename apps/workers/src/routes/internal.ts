@@ -4,7 +4,8 @@ import { parseDomainEvent } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
 import { sendAuthEmail } from '../lib/auth-email';
-import { lpushDomainEvent } from '../lib/upstash-enqueue';
+import { lpushDomainEvent } from '../lib/enqueue-via-http';
+import { putR2Object } from '../lib/r2-put';
 import type { PaperBindings } from '../types';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
@@ -99,9 +100,7 @@ app.get('/users/:userId', requireInternal, async (c) => {
 });
 
 /**
- * LPUSH a domain event to Redis. Requires Upstash env (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`)
- * in production, or set them in `.dev.vars` for `wrangler dev` when testing with remote Redis.
- * Local all-in-Docker: run the jobs `enqueue` HTTP (see @paper/jobs) instead, or use Upstash free tier.
+ * LPUSH a domain event via the jobs `POST /enqueue` sidecar (see `PAPER_ENQUEUE_BASE_URL` + `REDIS_URL`).
  */
 app.post('/queue', requireInternal, async (c) => {
   let raw: unknown;
@@ -119,8 +118,8 @@ app.post('/queue', requireInternal, async (c) => {
   if (!r.configured) {
     return c.json(
       {
-        error: 'Redis REST not configured',
-        hint: 'Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN, or use jobs HTTP enqueue in dev',
+        error: 'Enqueue bridge not configured',
+        hint: 'Set PAPER_ENQUEUE_BASE_URL (e.g. http://127.0.0.1:8790) and run apps/jobs with PAPER_ENQUEUE_HTTP_PORT=8790 and REDIS_URL',
       },
       503
     );
@@ -180,9 +179,8 @@ app.put('/r2/:key{.+}', requireInternal, async (c) => {
   if (body == null) {
     return c.json({ error: 'Empty body' }, 400);
   }
-  await c.env.AUDIO_BUCKET.put(key, body, {
-    httpMetadata: c.req.header('content-type') ? { contentType: c.req.header('content-type')! } : undefined,
-  });
+  const ct = c.req.header('content-type') ?? undefined;
+  await putR2Object(c.env, key, body, { contentType: ct });
   return c.json({ ok: true, key });
 });
 

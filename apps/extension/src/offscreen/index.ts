@@ -25,6 +25,9 @@ type RecordingHandle = {
   accessToken: string;
   workspaceId: string;
   recordingId: string;
+  /** Fulfilled in `onstop` after in-flight R2 part PUTs and `/finalize` succeed. */
+  awaitStop: { resolve: () => void; reject: (e: Error) => void } | null;
+  pipelineSettled: boolean;
 };
 
 let current: RecordingHandle | null = null;
@@ -32,6 +35,23 @@ let current: RecordingHandle | null = null;
 function stopActiveMedia(): void {
   current?.media.getTracks().forEach((t) => t.stop());
   current = null;
+}
+
+function settleStopPromise(h: RecordingHandle, err?: Error): void {
+  if (h.pipelineSettled) {
+    return;
+  }
+  h.pipelineSettled = true;
+  const d = h.awaitStop;
+  h.awaitStop = null;
+  if (!d) {
+    return;
+  }
+  if (err) {
+    d.reject(err);
+  } else {
+    d.resolve();
+  }
 }
 
 function captureConstraints(streamId: string, mode: RecordingMode, sourceKind: 'tab' | 'desktop'): MediaStreamConstraints {
@@ -178,6 +198,8 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     accessToken: m.accessToken,
     workspaceId: m.workspaceId,
     recordingId: m.recordingId,
+    awaitStop: null,
+    pipelineSettled: false,
   };
   current = handle;
 
@@ -218,8 +240,9 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
 
   rec.onstop = () => {
     void (async () => {
+      let err: Error | undefined;
       try {
-        await Promise.all(uploadPromises);
+        await Promise.all(handle.uploadPromises);
         const n = partIndex.n;
         await postFinalize(
           handle.apiBase,
@@ -228,9 +251,11 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
           handle.recordingId,
           n
         );
-      } catch (err) {
+      } catch (e) {
+        err = e instanceof Error ? e : new Error(String(e));
         console.error('paper: finish recording failed', err);
       } finally {
+        settleStopPromise(handle, err);
         stopActiveMedia();
       }
     })();
@@ -239,7 +264,12 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   rec.start(CHUNK_MS);
 }
 
-async function stopRecorderOnly(): Promise<void> {
+/**
+ * Stops the MediaRecorder, waits for in-flight R2 part uploads, then for `/finalize`
+ * to succeed. Callers (service worker) should await this so the tab is not torn down
+ * before the upload pipeline runs.
+ */
+async function stopRecorderAndWaitForR2(): Promise<void> {
   const h = current;
   if (!h) {
     return;
@@ -247,7 +277,19 @@ async function stopRecorderOnly(): Promise<void> {
   if (h.recorder.state === 'inactive') {
     return;
   }
+  h.pipelineSettled = false;
+  const done = new Promise<void>((resolve, reject) => {
+    h.awaitStop = { resolve, reject };
+  });
+  try {
+    if (typeof h.recorder.requestData === 'function') {
+      h.recorder.requestData();
+    }
+  } catch (e) {
+    console.warn('paper: MediaRecorder.requestData', e);
+  }
   h.recorder.stop();
+  await done;
 }
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
@@ -289,10 +331,10 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
   if (m.type === 'PAPER_OFFSCREEN_STOP_RECORDING') {
     void (async () => {
       try {
-        await stopRecorderOnly();
-        sendResponse({ ok: true });
+        await stopRecorderAndWaitForR2();
+        sendResponse({ ok: true as const });
       } catch (error) {
-        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        sendResponse({ ok: false as const, error: error instanceof Error ? error.message : String(error) });
       }
     })();
     return true;

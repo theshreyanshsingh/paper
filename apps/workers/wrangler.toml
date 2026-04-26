@@ -7,8 +7,14 @@ compatibility_date = "2024-12-30"
 binding = "DB"
 database_name = "Paper"
 database_id = "1fdc4cea-5eb5-4b65-ae70-b2c2c7f27278"
+# Optional: for `wrangler dev --remote`, use a separate preview DB so dev does not touch production D1:
+#   npx wrangler d1 create paper-api-preview
+#   npx wrangler d1 migrations apply DB --remote  # after adding preview_database_id below
+# preview_database_id = "<uuid from create output>"
 migrations_dir = "migrations"
 
+# R2: keep default local simulation only. `remote = true` or `wrangler dev --remote` triggers Cloudflare
+# `edge-preview` / remote-proxy APIs, which often fail (auth, token scope, account). `deploy` uses real R2.
 [[r2_buckets]]
 binding = "AUDIO_BUCKET"
 bucket_name = "paper"

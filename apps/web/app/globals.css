@@ -46,3 +46,24 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
     @apply rotate-180;
   }
 }
+
+@keyframes paper-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.paper-skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    #f4f4f5 0%,
+    #e4e4e7 20%,
+    #f4f4f5 40%,
+    #f4f4f5 100%
+  );
+  background-size: 200% 100%;
+  animation: paper-shimmer 1.2s ease-in-out infinite;
+}

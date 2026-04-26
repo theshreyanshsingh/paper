@@ -3,7 +3,7 @@ import { chooseDesktopStreamId } from '../lib/desktop-pick';
 import { getApiBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
 
 type ActiveRecording = { recordingId: string; recordingPageUrl: string; startedAt: number };
-type OffscreenResponse = { ok: true } | { ok: false; error: string };
+type OffscreenResponse = { ok: true } | { ok: false; error: string } | undefined;
 export type MeetingCandidate = { id: number; title: string; url: string; score: number };
 type CaptureSource =
   | { kind: 'tab'; tabId: number; title?: string; url?: string }
@@ -11,6 +11,8 @@ type CaptureSource =
 
 let state: 'idle' | 'capturing' = 'idle';
 let active: ActiveRecording | null = null;
+/** Set only for `pickedKind: 'tab'` — closing this tab should stop the recording and finalize. */
+let capturedSourceTabId: number | null = null;
 
 export function getCaptureState(): 'idle' | 'capturing' {
   return state;
@@ -18,6 +20,10 @@ export function getCaptureState(): 'idle' | 'capturing' {
 
 export function getActiveRecording(): ActiveRecording | null {
   return active;
+}
+
+export function getCapturedSourceTabId(): number | null {
+  return capturedSourceTabId;
 }
 
 async function ensureOffscreenDocument(): Promise<void> {
@@ -162,6 +168,8 @@ export async function startCaptureWithMode(
     await abortRecording(apiBase, session.accessToken, workspaceId, started.recordingId);
     throw new Error(response?.error ?? 'Offscreen failed to start recording');
   }
+  capturedSourceTabId =
+    pickedKind === 'tab' && typeof pickedTabInfo?.id === 'number' ? pickedTabInfo.id : null;
   active = {
     recordingId: started.recordingId,
     recordingPageUrl: started.recordingPageUrl,
@@ -175,14 +183,29 @@ export async function stopCapture(): Promise<void> {
     return;
   }
   const recordingPageUrl = active?.recordingPageUrl;
-  if (recordingPageUrl) {
-    void chrome.tabs.create({ url: recordingPageUrl });
-  }
+  let errMsg: string | undefined;
   try {
-    await chrome.runtime.sendMessage({ target: 'paper-offscreen', type: 'PAPER_OFFSCREEN_STOP_RECORDING' });
+    const response = (await chrome.runtime.sendMessage({
+      target: 'paper-offscreen',
+      type: 'PAPER_OFFSCREEN_STOP_RECORDING',
+    })) as OffscreenResponse;
+    if (response == null) {
+      errMsg = 'No response from the recording process (is the extension context still open?)';
+    } else if (response.ok === false) {
+      errMsg = response.error?.trim() || 'Recording did not finish uploading to storage';
+    }
+  } catch (e) {
+    errMsg = e instanceof Error ? e.message : String(e);
   } finally {
     state = 'idle';
     active = null;
+    capturedSourceTabId = null;
+  }
+  if (recordingPageUrl) {
+    void chrome.tabs.create({ url: recordingPageUrl });
+  }
+  if (errMsg) {
+    throw new Error(errMsg);
   }
 }
 

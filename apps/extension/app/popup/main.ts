@@ -167,7 +167,8 @@ function setInPageRecordingMode(enabled: boolean): void {
   host.style.height = '';
   host.style.maxHeight = 'calc(100vh - 32px)';
   host.style.borderRadius = '20px';
-  host.style.boxShadow = '0 24px 70px rgba(0,0,0,0.16)';
+  /* Single elevation: only `.paper-popup-layout` (shadow DOM) draws the card drop shadow. */
+  host.style.boxShadow = 'none';
 }
 
 function setInPageDockMode(collapsed: boolean): void {
@@ -189,7 +190,8 @@ function setInPageDockMode(collapsed: boolean): void {
     host.style.height = `${targetSize}px`;
     host.style.maxHeight = `${targetSize}px`;
     host.style.borderRadius = '9999px';
-    host.style.boxShadow = '0 12px 28px rgba(0,0,0,0.22)';
+    /* `.paper-dock` carries the circular shadow; host shadow + dock = double ring. */
+    host.style.boxShadow = 'none';
   } else {
     setInPageRecordingMode(true);
   }
@@ -702,8 +704,18 @@ function renderReady(mode: RecordingMode): void {
     recState.textContent = 'Wrapping up';
     recProgress.textContent = 'Finishing upload';
     try {
-      await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE });
-      setStatus('info', 'Finishing upload in the background. The recording page is opening now.');
+      const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE })) as
+        | { ok: true }
+        | { ok: false; error?: string }
+        | undefined;
+      if (r && r.ok === false) {
+        const out = normalizeCaptureError(r.error ?? 'Upload did not complete');
+        recordingView.dataset.phase = 'recording';
+        stopBtn.disabled = false;
+        setStatus(out.kind, out.message);
+        return;
+      }
+      setStatus('info', 'Your recording is saved. Opening the recording page.');
       finishTimeout = setTimeout(() => {
         leaveCaptureState();
       }, 1400);
