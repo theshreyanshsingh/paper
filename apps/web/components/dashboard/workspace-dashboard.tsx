@@ -2,12 +2,17 @@
 
 import type { ComponentType, ReactNode, Ref } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { useParams, usePathname, useRouter } from 'next/navigation';
 import { AnimatePresence, motion } from 'framer-motion';
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { ChannelManageMenu } from '@/components/dashboard/channel-manage-menu';
+import { WorkspaceChannelMutationsProvider } from '@/components/dashboard/workspace-channel-mutations';
 import { signOut } from 'next-auth/react';
+import { CreateChannelModal } from '@/components/dashboard/create-channel-modal';
+import { AutomationIcon } from '@/components/dashboard/icons/automation-icon';
 import { FolderOpenIcon } from '@/components/dashboard/icons/folder-open-icon';
 import { HouseIcon } from '@/components/dashboard/icons/house-icon';
+import { IntegrationIcon } from '@/components/dashboard/icons/integration-icon';
 import { SearchIcon } from '@/components/dashboard/icons/search-icon';
 import type { SettingsGearIconHandle } from '@/components/dashboard/icons/settings-gear-icon';
 import { SettingsGearIcon } from '@/components/dashboard/icons/settings-gear-icon';
@@ -15,9 +20,18 @@ import type { SignOutIconHandle } from '@/components/dashboard/icons/sign-out-ic
 import { SignOutIcon } from '@/components/dashboard/icons/sign-out-icon';
 import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
 import { UsersIcon } from '@/components/dashboard/icons/users-icon';
+import type { WorkspaceChannelListItem } from '@/lib/workspace-api';
 import { mktSerifTitle } from '@/lib/marketing';
 
-type DashboardView = 'dashboard' | 'meetings' | 'recording' | 'teams' | 'settings';
+type DashboardView =
+  | 'dashboard'
+  | 'meetings'
+  | 'recording'
+  | 'teams'
+  | 'settings'
+  | 'integrations'
+  | 'automations'
+  | 'channel';
 
 type DashboardShellProps = {
   currentView?: DashboardView;
@@ -151,28 +165,38 @@ function SidebarLink({
 }
 
 function ChannelLink({
+  href,
   label,
   compact,
+  active,
   onClick,
 }: {
+  href: string;
   label: string;
   compact: boolean;
+  active: boolean;
   onClick?: () => void;
 }) {
   return (
-    <button
-      type="button"
+    <Link
+      href={href}
       title={compact ? label : undefined}
       onClick={onClick}
       className={
         compact
-          ? 'flex h-8 w-8 items-center justify-center rounded-md px-2 py-1 text-xs text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900'
-          : 'flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900'
+          ? `flex h-8 w-8 items-center justify-center rounded-md px-2 py-1 text-xs transition ${
+              active
+                ? 'bg-neutral-100 font-medium text-neutral-900'
+                : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900'
+            }`
+          : active
+            ? 'flex w-full items-center gap-2 rounded-md bg-neutral-100 px-2 py-1 text-left text-xs font-medium text-neutral-900 transition'
+            : 'flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900'
       }
     >
       <span className="font-mono text-[11px] text-neutral-400">#</span>
-      <span className={compact ? 'sr-only' : ''}>{label}</span>
-    </button>
+      <span className={compact ? 'sr-only' : 'truncate'}>{label}</span>
+    </Link>
   );
 }
 
@@ -214,17 +238,75 @@ function PlanStatusRow({ compact, workspaceId: _ws }: { compact: boolean; worksp
   );
 }
 
+function resolveDashboardView(pathname: string, workspaceId: string): DashboardView {
+  if (/\/w\/[^/]+\/recordings\//.test(pathname)) {
+    return 'recording';
+  }
+  if (pathname.includes('/teams')) {
+    return 'teams';
+  }
+  if (pathname.includes('/settings')) {
+    return 'settings';
+  }
+  const w = `/w/${encodeURIComponent(workspaceId)}`;
+  if (pathname === `${w}/integrations` || pathname.startsWith(`${w}/integrations/`)) {
+    return 'integrations';
+  }
+  if (pathname === `${w}/automations` || pathname.startsWith(`${w}/automations/`)) {
+    return 'automations';
+  }
+  if (pathname.startsWith(`${w}/channels/`)) {
+    return 'channel';
+  }
+  if (pathname === w || pathname === `${w}/` || pathname.startsWith(`${w}/recordings`)) {
+    return 'meetings';
+  }
+  if (pathname === '/dashboard' || pathname === '/dashboard/') {
+    return 'dashboard';
+  }
+  if (pathname.startsWith('/w/')) {
+    return 'meetings';
+  }
+  return 'dashboard';
+}
+
 export function DashboardShell({ currentView, workspaceId, email, displayName, children }: DashboardShellProps) {
   const pathname = usePathname();
+  const params = useParams();
+  const router = useRouter();
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [compact, setCompact] = useState(false);
   const [brandHovered, setBrandHovered] = useState(false);
   const [recordingTopBar, setRecordingTopBar] = useState<DashboardRecordingTopBar | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [createChannelOpen, setCreateChannelOpen] = useState(false);
+  const [channels, setChannels] = useState<WorkspaceChannelListItem[]>([]);
+  const [channelLoadError, setChannelLoadError] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const settingsMenuIconRef = useRef<SettingsGearIconHandle | null>(null);
   const signOutMenuIconRef = useRef<SignOutIconHandle | null>(null);
   const initial = (displayName?.trim()[0] ?? email.trim()[0] ?? '?').toUpperCase();
+
+  const channelParam = typeof params?.channelId === 'string' ? params.channelId : null;
+  const [channelHeaderTitle, setChannelHeaderTitle] = useState<string | null>(null);
+
+  const channelMutations = useMemo(
+    () => ({
+      notifyRenamed: (id: string, name: string) => {
+        setChannels((prev) => prev.map((c) => (c.id === id ? { ...c, name } : c)));
+        if (channelParam === id) {
+          setChannelHeaderTitle(name);
+        }
+      },
+      notifyDeleted: (id: string) => {
+        setChannels((prev) => prev.filter((c) => c.id !== id));
+        if (channelParam === id) {
+          router.push(`/w/${encodeURIComponent(workspaceId)}`);
+        }
+      },
+    }),
+    [channelParam, router, workspaceId]
+  );
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -262,17 +344,52 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
     }
   }
 
-  const resolvedView: DashboardView =
-    currentView ??
-    (pathname.includes('/recordings/')
-      ? 'recording'
-      : pathname.includes('/teams')
-        ? 'teams'
-        : pathname.includes('/settings')
-          ? 'settings'
-          : pathname.startsWith('/w/')
-            ? 'meetings'
-            : 'dashboard');
+  const resolvedView: DashboardView = currentView ?? resolveDashboardView(pathname, workspaceId);
+
+  useEffect(() => {
+    if (!channelParam) {
+      setChannelHeaderTitle(null);
+      return;
+    }
+    setChannelHeaderTitle(null);
+    let cancelled = false;
+    void fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/channels/${encodeURIComponent(channelParam)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { channel?: { name?: string } } | null) => {
+        if (!cancelled && d?.channel?.name) {
+          setChannelHeaderTitle(d.channel.name);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setChannelHeaderTitle(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [channelParam, workspaceId]);
+
+  useEffect(() => {
+    if (!workspaceId) return;
+    let cancelled = false;
+    setChannelLoadError(false);
+    void fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/channels`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { channels?: WorkspaceChannelListItem[] } | null) => {
+        if (!cancelled && d?.channels) {
+          setChannels(d.channels);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setChannelLoadError(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId, pathname]);
 
   const recordingBackHref = (() => {
     const m = pathname.match(/^\/w\/([^/]+)\/recordings\/[^/]+$/);
@@ -287,7 +404,18 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
       icon: FolderOpenIcon,
       active: resolvedView === 'meetings' || resolvedView === 'recording',
     },
-    { label: 'Notes', href: '/dashboard#ask', icon: SparklesIcon },
+    {
+      label: 'Integration',
+      href: `/w/${workspaceId}/integrations`,
+      icon: IntegrationIcon,
+      active: resolvedView === 'integrations',
+    },
+    {
+      label: 'Automations',
+      href: `/w/${workspaceId}/automations`,
+      icon: AutomationIcon,
+      active: resolvedView === 'automations',
+    },
   ];
 
   const bottomNav: NavItem[] = [
@@ -361,18 +489,102 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
           </nav>
 
           <div>
-            <p className={`px-2 text-[11px] font-medium uppercase tracking-[0.18em] text-neutral-400 ${isCompact ? 'sr-only' : ''}`}>
-              Channels
-            </p>
+            <div
+              className={
+                isCompact
+                  ? 'mb-0 flex w-full items-center justify-center'
+                  : 'mb-0 flex w-full min-w-0 items-center justify-between gap-2 pl-2 pr-1.5'
+              }
+            >
+              <p
+                className={`text-[11px] font-medium uppercase tracking-[0.18em] text-neutral-400 ${
+                  isCompact ? 'sr-only' : ''
+                }`}
+              >
+                Channels
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateChannelOpen(true);
+                  setMobileSidebarOpen(false);
+                }}
+                className={`inline-flex shrink-0 items-center justify-center rounded-md text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 ${
+                  isCompact ? 'size-8' : 'size-6'
+                }`}
+                aria-label="Create channel"
+                title="Create channel"
+              >
+                <svg
+                  className="h-3.5 w-3.5"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+            </div>
             <div className={isCompact ? 'flex flex-col items-center space-y-1' : 'mt-2 space-y-1'}>
-              {['general', 'action-items', 'recordings'].map((item) => (
-                <ChannelLink
-                  key={item}
-                  label={item}
-                  compact={isCompact}
-                  onClick={() => setMobileSidebarOpen(false)}
-                />
-              ))}
+              {channels.length === 0 && !channelLoadError && !isCompact ? (
+                <p className="px-2 text-[11px] leading-snug text-neutral-400">No channels yet. Use + to create one.</p>
+              ) : null}
+              {channelLoadError && !isCompact ? (
+                <p className="px-2 text-[11px] text-neutral-400">Could not load channels.</p>
+              ) : null}
+              {channels.map((ch) => {
+                const href = `/w/${encodeURIComponent(workspaceId)}/channels/${encodeURIComponent(ch.id)}`;
+                const active =
+                  channelParam != null
+                    ? ch.id === channelParam
+                    : false;
+                if (isCompact) {
+                  return (
+                    <ChannelLink
+                      key={ch.id}
+                      href={href}
+                      label={ch.name}
+                      compact
+                      active={active}
+                      onClick={() => setMobileSidebarOpen(false)}
+                    />
+                  );
+                }
+                return (
+                  <div
+                    key={ch.id}
+                    className={
+                      active
+                        ? 'group flex w-full min-w-0 max-w-full items-center overflow-visible rounded-md bg-neutral-100'
+                        : 'group flex w-full min-w-0 max-w-full items-center overflow-visible rounded-md text-neutral-500 transition hover:bg-neutral-100'
+                    }
+                  >
+                    <Link
+                      href={href}
+                      onClick={() => setMobileSidebarOpen(false)}
+                      className={
+                        active
+                          ? 'flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs font-medium text-neutral-900 transition'
+                          : 'flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs transition group-hover:text-neutral-900'
+                      }
+                    >
+                      <span className="shrink-0 font-mono text-[11px] text-neutral-400">#</span>
+                      <span className="min-w-0 flex-1 truncate">{ch.name}</span>
+                    </Link>
+                    <ChannelManageMenu
+                      workspaceId={workspaceId}
+                      channelId={ch.id}
+                      channelName={ch.name}
+                      triggerVariant="sidebarRow"
+                      className="pr-0.5"
+                    />
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -395,7 +607,8 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
   };
 
   return (
-    <SetDashboardRecordingTopBarContext.Provider value={setRecordingTopBar}>
+    <WorkspaceChannelMutationsProvider value={channelMutations}>
+      <SetDashboardRecordingTopBarContext.Provider value={setRecordingTopBar}>
       <div className="h-dvh bg-white text-neutral-900">
       <div className="flex h-full min-h-0 flex-row">
         <motion.aside
@@ -438,6 +651,17 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
                 <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Settings</h1>
               ) : onTeamsRoute ? (
                 <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Teams</h1>
+              ) : resolvedView === 'integrations' ? (
+                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Integration</h1>
+              ) : resolvedView === 'automations' ? (
+                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Automations</h1>
+              ) : resolvedView === 'channel' ? (
+                <h1
+                  className={`${mktSerifTitle} min-w-0 max-w-[min(12rem,40vw)] shrink-0 truncate text-xl leading-tight sm:max-w-xs sm:text-2xl`}
+                  title={channelHeaderTitle ?? undefined}
+                >
+                  {channelHeaderTitle ? `# ${channelHeaderTitle}` : 'Channel'}
+                </h1>
               ) : resolvedView === 'meetings' ? (
                 <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Meetings</h1>
               ) : null}
@@ -567,13 +791,29 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
             </div>
           </motion.header>
 
-          <div className="paper-scrollbar-hidden min-h-0 flex-1 overflow-y-auto scroll-smooth bg-white">
+          <div className="paper-scrollbar-hidden flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-smooth bg-white">
             {children}
           </div>
         </motion.main>
       </div>
     </div>
-    </SetDashboardRecordingTopBarContext.Provider>
+      <CreateChannelModal
+        open={createChannelOpen}
+        workspaceId={workspaceId}
+        onClose={() => setCreateChannelOpen(false)}
+        onCreated={(ch) => {
+          setChannels((prev) => {
+            const next = [
+              ...prev.filter((c) => c.id !== ch.id),
+              { id: ch.id, slug: ch.slug, name: ch.name, createdAt: ch.createdAt },
+            ];
+            next.sort((a, b) => a.name.localeCompare(b.name));
+            return next;
+          });
+        }}
+      />
+      </SetDashboardRecordingTopBarContext.Provider>
+    </WorkspaceChannelMutationsProvider>
   );
 }
 

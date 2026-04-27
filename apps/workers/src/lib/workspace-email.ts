@@ -38,3 +38,46 @@ export async function sendWorkspaceInviteEmail(
 export function workspaceInviteAcceptUrl(env: PaperBindings, token: string): string {
   return `${resolveAppUrl(env)}/invite/${token}`;
 }
+
+export function channelPageUrl(
+  env: PaperBindings,
+  workspaceId: string,
+  channelId: string
+): string {
+  return `${resolveAppUrl(env)}/w/${encodeURIComponent(workspaceId)}/channels/${encodeURIComponent(channelId)}`;
+}
+
+export async function sendChannelInviteEmail(
+  env: PaperBindings,
+  input: {
+    to: string;
+    workspaceName: string;
+    channelName: string;
+    channelSlug: string;
+    inviterName: string;
+    channelUrl: string;
+  }
+): Promise<void> {
+  const { channelSlug, workspaceName, inviterName, channelUrl, to, channelName } = input;
+  const subject = `${inviterName} added you to #${channelSlug} · ${workspaceName}`;
+  const displayName = channelName.trim() || channelSlug;
+  const title = `You've been added to #${channelSlug}`;
+  const intro = `${inviterName} invited you to "${displayName}" in ${workspaceName} on Paper.`;
+  const html = renderPaperEmail({
+    eyebrow: 'Channel',
+    title,
+    intro,
+    bodyHtml: `<p style="margin:0;color:#525252;font:400 15px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">Jump into the channel to read messages and catch up. You can mention <span style="font-family:ui-monospace,monospace;">@paper</span> when you want the assistant in the thread.</p>`,
+    ctaLabel: 'Open channel',
+    ctaUrl: channelUrl,
+    footnote:
+      'This email was sent because someone on your team added you in Paper. If that sounds wrong, you can ask them or ignore this message.',
+  });
+  const text = `${inviterName} added you to #${channelSlug} (${displayName}) in ${workspaceName} on Paper.\n\nOpen: ${channelUrl}\n\nSign in with the same email this message was sent to.`;
+  await sendResendEmail(env, {
+    to,
+    subject,
+    html,
+    text,
+  });
+}

@@ -3,8 +3,14 @@ import { z } from 'zod';
 import { parseDomainEvent, recordingTranscriptionRequestedSchema } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
+import { ensureDefaultGeneralChannel } from '../lib/workspace-default-channel';
 import { sendAuthEmail } from '../lib/auth-email';
-import { sendWorkspaceInviteEmail, workspaceInviteAcceptUrl } from '../lib/workspace-email';
+import {
+  channelPageUrl,
+  sendChannelInviteEmail,
+  sendWorkspaceInviteEmail,
+  workspaceInviteAcceptUrl,
+} from '../lib/workspace-email';
 import { sendRecordingSummaryReadyEmail } from '../lib/recording-ready-email';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { deleteR2Object, getR2Object, hasWritableR2Storage, putR2Object } from '../lib/r2-put';
@@ -1795,6 +1801,720 @@ app.post('/workspace/knowledge-upload', requireInternal, async (c) => {
     .bind(docId, b.workspaceId, map.d1_user_id, b.filename, b.contentType, r2Key, bytes.byteLength, now)
     .run();
   return c.json({ ok: true, id: docId });
+});
+
+function channelSlugBase(name: string): string {
+  const s = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return s || 'channel';
+}
+
+async function uniqueChannelSlug(
+  db: NonNullable<PaperBindings['DB']>,
+  workspaceId: string,
+  base: string
+): Promise<string> {
+  let slug = base;
+  let n = 0;
+  for (;;) {
+    const row = await db
+      .prepare('SELECT 1 AS ok FROM workspace_channels WHERE workspace_id = ?1 AND slug = ?2')
+      .bind(workspaceId, slug)
+      .first<{ ok: number }>();
+    if (!row) return slug;
+    n += 1;
+    slug = `${base}-${n}`;
+  }
+}
+
+const workspaceChannelListBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+});
+
+app.post('/workspace/channels-list', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceChannelListBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const nowList = Math.floor(Date.now() / 1000);
+  try {
+    await ensureDefaultGeneralChannel(c.env.DB, b.workspaceId, nowList, map.d1_user_id);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('no such table')) {
+      return c.json(
+        { error: 'Channels schema missing. Run: cd apps/workers && npx wrangler d1 migrations apply DB --local' },
+        503
+      );
+    }
+    throw e;
+  }
+  const rows = await c.env.DB
+    .prepare(
+      `SELECT c.id, c.slug, c.name, c.created_at as createdAt
+       FROM workspace_channels c
+       INNER JOIN workspace_channel_members m ON m.channel_id = c.id AND m.user_id = ?2
+       WHERE c.workspace_id = ?1
+       ORDER BY c.name ASC`
+    )
+    .bind(b.workspaceId, map.d1_user_id)
+    .all<{ id: string; slug: string; name: string; createdAt: number }>();
+  return c.json({ channels: rows.results ?? [] });
+});
+
+const workspaceChannelCreateBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  name: z.string().min(1).max(80),
+});
+
+app.post('/workspace/channel-create', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceChannelCreateBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const base = channelSlugBase(b.name);
+  const slug = await uniqueChannelSlug(c.env.DB, b.workspaceId, base);
+  const id = crypto.randomUUID();
+  const mId = crypto.randomUUID();
+  await c.env.DB
+    .prepare(
+      `INSERT INTO workspace_channels (id, workspace_id, slug, name, created_by_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+    )
+    .bind(id, b.workspaceId, slug, b.name.trim(), map.d1_user_id, now, now)
+    .run();
+  await c.env.DB
+    .prepare(
+      `INSERT INTO workspace_channel_members (id, channel_id, user_id, created_at) VALUES (?1, ?2, ?3, ?4)`
+    )
+    .bind(mId, id, map.d1_user_id, now)
+    .run();
+  return c.json({ channel: { id, slug, name: b.name.trim(), createdAt: now } });
+});
+
+const workspaceChannelGetBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  channelId: z.string().min(1),
+});
+
+app.post('/workspace/channel-get', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceChannelGetBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const inChannel = await c.env.DB
+    .prepare(
+      `SELECT 1 AS ok FROM workspace_channel_members WHERE channel_id = ?1 AND user_id = ?2`
+    )
+    .bind(b.channelId, map.d1_user_id)
+    .first<{ ok: number }>();
+  if (!inChannel) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const ch = await c.env.DB
+    .prepare(
+      `SELECT id, slug, name, created_at as createdAt
+       FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2`
+    )
+    .bind(b.channelId, b.workspaceId)
+    .first<{ id: string; slug: string; name: string; createdAt: number }>();
+  if (!ch) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const members = await c.env.DB
+    .prepare(
+      `SELECT u.id as userId, u.email, u.name
+       FROM workspace_channel_members cm
+       JOIN users u ON u.id = cm.user_id
+       WHERE cm.channel_id = ?1
+       ORDER BY u.email ASC`
+    )
+    .bind(b.channelId)
+    .all<{ userId: string; email: string; name: string | null }>();
+  return c.json({
+    channel: ch,
+    members: (members.results ?? []).map((m) => ({
+      userId: m.userId,
+      email: m.email,
+      name: m.name,
+    })),
+  });
+});
+
+const workspaceChannelAddMemberBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  channelId: z.string().min(1),
+  targetUserId: z.string().min(1),
+});
+
+app.post('/workspace/channel-add-member', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceChannelAddMemberBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const myRole = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!myRole) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const inWs = await c.env.DB
+    .prepare(
+      'SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 LIMIT 1'
+    )
+    .bind(b.workspaceId, b.targetUserId)
+    .first<{ ok: number }>();
+  if (!inWs) {
+    return c.json({ error: 'Target is not a workspace member' }, 400);
+  }
+  const inCh = await c.env.DB
+    .prepare('SELECT 1 FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.channelId, b.workspaceId)
+    .first();
+  if (!inCh) {
+    return c.json({ error: 'Channel not found' }, 404);
+  }
+  const actorInCh = await c.env.DB
+    .prepare(
+      'SELECT 1 FROM workspace_channel_members WHERE channel_id = ?1 AND user_id = ?2'
+    )
+    .bind(b.channelId, map.d1_user_id)
+    .first();
+  if (!actorInCh) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const rowId = crypto.randomUUID();
+  try {
+    await c.env.DB
+      .prepare(
+        `INSERT INTO workspace_channel_members (id, channel_id, user_id, created_at) VALUES (?1, ?2, ?3, ?4)`
+      )
+      .bind(rowId, b.channelId, b.targetUserId, now)
+      .run();
+  } catch {
+    return c.json({ ok: true, kind: 'already_member' as const });
+  }
+
+  const chRow = await c.env.DB
+    .prepare('SELECT name, slug FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.channelId, b.workspaceId)
+    .first<{ name: string; slug: string }>();
+  const wsRow = await c.env.DB
+    .prepare('SELECT name FROM workspaces WHERE id = ?1')
+    .bind(b.workspaceId)
+    .first<{ name: string }>();
+  const targetRow = await c.env.DB
+    .prepare('SELECT email FROM users WHERE id = ?1')
+    .bind(b.targetUserId)
+    .first<{ email: string }>();
+  const inviterRow = await c.env.DB
+    .prepare('SELECT name, email FROM users WHERE id = ?1')
+    .bind(map.d1_user_id)
+    .first<{ name: string | null; email: string }>();
+  if (targetRow?.email) {
+    const inviterName = inviterRow?.name?.trim() || inviterRow?.email || 'A teammate';
+    const slug = chRow?.slug ?? 'channel';
+    const chName = chRow?.name?.trim() ?? slug;
+    const url = channelPageUrl(c.env, b.workspaceId, b.channelId);
+    try {
+      await sendChannelInviteEmail(c.env, {
+        to: targetRow.email,
+        workspaceName: wsRow?.name ?? 'Workspace',
+        channelName: chName,
+        channelSlug: slug,
+        inviterName,
+        channelUrl: url,
+      });
+    } catch (err) {
+      console.error('[workspace/channel-add-member] channel invite email failed', err);
+    }
+  }
+
+  return c.json({ ok: true, kind: 'added' as const });
+});
+
+const workspaceChannelUpdateBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  channelId: z.string().min(1),
+  name: z.string().min(1).max(80),
+});
+
+app.post('/workspace/channel-update', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceChannelUpdateBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const inCh = await c.env.DB
+    .prepare(
+      'SELECT 1 AS ok FROM workspace_channel_members WHERE channel_id = ?1 AND user_id = ?2'
+    )
+    .bind(b.channelId, map.d1_user_id)
+    .first<{ ok: number }>();
+  if (!inCh) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const exists = await c.env.DB
+    .prepare('SELECT 1 FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.channelId, b.workspaceId)
+    .first();
+  if (!exists) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const trimmed = b.name.trim();
+  await c.env.DB
+    .prepare(
+      'UPDATE workspace_channels SET name = ?1, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+    )
+    .bind(trimmed, now, b.channelId, b.workspaceId)
+    .run();
+  return c.json({ ok: true, channel: { id: b.channelId, name: trimmed } });
+});
+
+const workspaceChannelDeleteBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  channelId: z.string().min(1),
+});
+
+app.post('/workspace/channel-delete', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceChannelDeleteBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const wmem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!wmem || !isWorkspaceAdminRole(wmem.role)) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const row = await c.env.DB
+    .prepare('SELECT id FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.channelId, b.workspaceId)
+    .first<{ id: string }>();
+  if (!row) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  await c.env.DB
+    .prepare('DELETE FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.channelId, b.workspaceId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const channelMessageListBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  channelId: z.string().min(1),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  beforeCreatedAt: z.number().int().optional(),
+});
+
+app.post('/workspace/channel-messages-list', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = channelMessageListBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const inChannel = await c.env.DB
+    .prepare(
+      'SELECT 1 AS ok FROM workspace_channel_members WHERE channel_id = ?1 AND user_id = ?2'
+    )
+    .bind(b.channelId, map.d1_user_id)
+    .first<{ ok: number }>();
+  if (!inChannel) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const inWs = await c.env.DB
+    .prepare('SELECT 1 FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.channelId, b.workspaceId)
+    .first();
+  if (!inWs) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const limit = b.limit ?? 60;
+  let rows: { results: Array<{ id: string; body: string; createdAt: number; email: string; name: string | null; userId: string }> } | null;
+  try {
+    if (b.beforeCreatedAt != null) {
+      rows = await c.env.DB
+        .prepare(
+          `SELECT m.id, m.user_id as userId, m.body, m.created_at as createdAt, u.email, u.name
+           FROM workspace_channel_messages m
+           JOIN users u ON u.id = m.user_id
+           WHERE m.channel_id = ?1 AND m.created_at < ?2
+           ORDER BY m.created_at DESC
+           LIMIT ?3`
+        )
+        .bind(b.channelId, b.beforeCreatedAt, limit)
+        .all<{
+          id: string;
+          userId: string;
+          body: string;
+          createdAt: number;
+          email: string;
+          name: string | null;
+        }>();
+    } else {
+      rows = await c.env.DB
+        .prepare(
+          `SELECT m.id, m.user_id as userId, m.body, m.created_at as createdAt, u.email, u.name
+           FROM workspace_channel_messages m
+           JOIN users u ON u.id = m.user_id
+           WHERE m.channel_id = ?1
+           ORDER BY m.created_at DESC
+           LIMIT ?2`
+        )
+        .bind(b.channelId, limit)
+        .all<{
+          id: string;
+          userId: string;
+          body: string;
+          createdAt: number;
+          email: string;
+          name: string | null;
+        }>();
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('no such table')) {
+      return c.json(
+        {
+          error:
+            'Run: cd apps/workers && npx wrangler d1 migrations apply DB --local',
+        },
+        503
+      );
+    }
+    throw e;
+  }
+  const list = (rows?.results ?? []).slice().reverse();
+  const hasMore = (rows?.results?.length ?? 0) === limit;
+  return c.json({
+    messages: list.map((m) => ({
+      id: m.id,
+      userId: m.userId,
+      body: m.body,
+      createdAt: m.createdAt,
+      author: { email: m.email, name: m.name },
+    })),
+    hasMore,
+  });
+});
+
+const channelMessagePostBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  channelId: z.string().min(1),
+  body: z.string().min(1).max(8000),
+});
+
+app.post('/workspace/channel-message-post', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = channelMessagePostBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const text = b.body.replace(/\r\n/g, '\n').trim();
+  if (!text) {
+    return c.json({ error: 'Message is empty' }, 400);
+  }
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const wmem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!wmem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const inChannel = await c.env.DB
+    .prepare(
+      'SELECT 1 AS ok FROM workspace_channel_members WHERE channel_id = ?1 AND user_id = ?2'
+    )
+    .bind(b.channelId, map.d1_user_id)
+    .first<{ ok: number }>();
+  if (!inChannel) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const inWs = await c.env.DB
+    .prepare('SELECT 1 FROM workspace_channels WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.channelId, b.workspaceId)
+    .first();
+  if (!inWs) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const id = crypto.randomUUID();
+  const author = await c.env.DB
+    .prepare('SELECT email, name FROM users WHERE id = ?1')
+    .bind(map.d1_user_id)
+    .first<{ email: string; name: string | null }>();
+  try {
+    await c.env.DB
+      .prepare(
+        `INSERT INTO workspace_channel_messages (id, channel_id, user_id, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`
+      )
+      .bind(id, b.channelId, map.d1_user_id, text, now)
+      .run();
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('no such table')) {
+      return c.json(
+        {
+          error:
+            'Run: cd apps/workers && npx wrangler d1 migrations apply DB --local',
+        },
+        503
+      );
+    }
+    throw e;
+  }
+  return c.json({
+    message: {
+      id,
+      userId: map.d1_user_id,
+      body: text,
+      createdAt: now,
+      author: { email: author?.email ?? '', name: author?.name ?? null },
+    },
+  });
+});
+
+const workspaceCalendarBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+});
+
+app.post('/workspace/google-calendar-get', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceCalendarBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  let row: { connected: number; updatedAt: number } | null;
+  try {
+    row = await c.env.DB
+      .prepare('SELECT connected, updated_at as updatedAt FROM workspace_google_calendar WHERE workspace_id = ?1')
+      .bind(b.workspaceId)
+      .first<{ connected: number; updatedAt: number }>();
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('no such table')) {
+      return c.json(
+        {
+          error:
+            'Schema missing. Run: cd apps/workers && npx wrangler d1 migrations apply DB --local',
+        },
+        503
+      );
+    }
+    throw e;
+  }
+  return c.json({ connected: (row?.connected ?? 0) === 1 });
+});
+
+const workspaceCalendarSetBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  connected: z.boolean(),
+});
+
+app.post('/workspace/google-calendar-set', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceCalendarSetBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    await c.env.DB
+      .prepare(
+        `INSERT INTO workspace_google_calendar (workspace_id, connected, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(workspace_id) DO UPDATE SET connected = ?2, updated_at = ?3`
+      )
+      .bind(b.workspaceId, b.connected ? 1 : 0, now)
+      .run();
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('no such table')) {
+      return c.json(
+        {
+          error:
+            'Schema missing. Run: cd apps/workers && npx wrangler d1 migrations apply DB --local',
+        },
+        503
+      );
+    }
+    throw e;
+  }
+  return c.json({ ok: true, connected: b.connected });
 });
 
 export { app as internalRoutes };

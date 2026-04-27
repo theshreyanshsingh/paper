@@ -184,3 +184,124 @@ export async function uploadKnowledgeDocument(input: {
 }): Promise<{ ok: boolean; id: string }> {
   return postInternal('/v1/internal/workspace/knowledge-upload', input);
 }
+
+export type WorkspaceChannelListItem = {
+  id: string;
+  slug: string;
+  name: string;
+  createdAt: number;
+};
+
+export async function fetchWorkspaceChannels(input: {
+  webUserId: string;
+  workspaceId: string;
+}): Promise<{ channels: WorkspaceChannelListItem[] }> {
+  return postInternal('/v1/internal/workspace/channels-list', input);
+}
+
+export async function createWorkspaceChannel(input: {
+  webUserId: string;
+  workspaceId: string;
+  name: string;
+}): Promise<{ channel: { id: string; slug: string; name: string; createdAt: number } }> {
+  return postInternal('/v1/internal/workspace/channel-create', input);
+}
+
+export type WorkspaceChannelMember = {
+  userId: string;
+  email: string;
+  name: string | null;
+};
+
+export async function fetchWorkspaceChannel(input: {
+  webUserId: string;
+  workspaceId: string;
+  channelId: string;
+}): Promise<{
+  channel: { id: string; slug: string; name: string; createdAt: number };
+  members: WorkspaceChannelMember[];
+}> {
+  return postInternal('/v1/internal/workspace/channel-get', input);
+}
+
+export async function addWorkspaceChannelMember(input: {
+  webUserId: string;
+  workspaceId: string;
+  channelId: string;
+  targetUserId: string;
+}): Promise<{ ok: true; kind: 'added' | 'already_member' }> {
+  return postInternal('/v1/internal/workspace/channel-add-member', input);
+}
+
+export async function addWorkspaceChannelMemberResult(input: {
+  webUserId: string;
+  workspaceId: string;
+  channelId: string;
+  targetUserId: string;
+}): Promise<
+  { ok: true; data: { ok: true; kind: 'added' | 'already_member' } } | { ok: false; status: number; body: unknown }
+> {
+  return postInternalResult<{ ok: true; kind: 'added' | 'already_member' }>(
+    '/v1/internal/workspace/channel-add-member',
+    input
+  );
+}
+
+export async function getWorkspaceGoogleCalendar(input: {
+  webUserId: string;
+  workspaceId: string;
+}): Promise<{ connected: boolean }> {
+  return postInternal('/v1/internal/workspace/google-calendar-get', input);
+}
+
+export async function setWorkspaceGoogleCalendar(input: {
+  webUserId: string;
+  workspaceId: string;
+  connected: boolean;
+}): Promise<{ ok: true; connected: boolean }> {
+  return postInternal('/v1/internal/workspace/google-calendar-set', input);
+}
+
+export type ChannelMessageRow = {
+  id: string;
+  userId: string;
+  body: string;
+  createdAt: number;
+  author: { email: string; name: string | null };
+};
+
+export async function fetchChannelMessages(input: {
+  webUserId: string;
+  workspaceId: string;
+  channelId: string;
+  limit?: number;
+  beforeCreatedAt?: number;
+}): Promise<{ messages: ChannelMessageRow[]; hasMore: boolean }> {
+  return postInternal('/v1/internal/workspace/channel-messages-list', input);
+}
+
+export async function postChannelMessage(input: {
+  webUserId: string;
+  workspaceId: string;
+  channelId: string;
+  body: string;
+}): Promise<{ message: ChannelMessageRow }> {
+  return postInternal('/v1/internal/workspace/channel-message-post', input);
+}
+
+export async function updateWorkspaceChannel(input: {
+  webUserId: string;
+  workspaceId: string;
+  channelId: string;
+  name: string;
+}): Promise<{ ok: true; channel: { id: string; name: string } }> {
+  return postInternal('/v1/internal/workspace/channel-update', input);
+}
+
+export async function deleteWorkspaceChannel(input: {
+  webUserId: string;
+  workspaceId: string;
+  channelId: string;
+}): Promise<{ ok: true }> {
+  return postInternal('/v1/internal/workspace/channel-delete', input);
+}

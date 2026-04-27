@@ -1,4 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types';
+import { ensureDefaultGeneralChannel } from './workspace-default-channel';
 
 export type EnsureWebUserInput = {
   db: D1Database;
@@ -98,6 +99,7 @@ export async function ensureD1UserForWeb(input: EnsureWebUserInput): Promise<{
     )
     .bind(wmem, wsId, userId, now)
     .run();
+  await ensureDefaultGeneralChannel(db, wsId, now, userId);
   await db
     .prepare(
       `INSERT OR REPLACE INTO web_user_map (web_user_id, d1_user_id, created_at) VALUES (?1, ?2, ?3)`
@@ -141,5 +143,6 @@ async function bootstrapWorkspaceForUser(
     )
     .bind(wmem, wsId, d1UserId, now)
     .run();
+  await ensureDefaultGeneralChannel(db, wsId, now, d1UserId);
   return { d1UserId, workspaceId: wsId };
 }
