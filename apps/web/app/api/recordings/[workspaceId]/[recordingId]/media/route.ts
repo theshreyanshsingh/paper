@@ -1,0 +1,61 @@
+import { auth } from '@/auth';
+import { NextResponse } from 'next/server';
+
+type Ctx = { params: Promise<{ workspaceId: string; recordingId: string }> };
+
+function workerBase(): string {
+  return (process.env.PAPER_API_BASE ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
+}
+
+function internalSecret(): string {
+  const internal = process.env.PAPER_INTERNAL_SECRET;
+  if (!internal) {
+    throw new Error('PAPER_INTERNAL_SECRET is not set');
+  }
+  return internal;
+}
+
+/**
+ * Full merged WebM (all parts concatenated in R2 at `merged_r2_key`). 404 until merge completes.
+ */
+export async function GET(_req: Request, { params }: Ctx): Promise<Response> {
+  const session = await auth();
+  if (!session?.user?.id) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  const { workspaceId, recordingId } = await params;
+
+  let res: Response;
+  try {
+    res = await fetch(`${workerBase()}/v1/internal/recording/full`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Paper-Internal': internalSecret(),
+      },
+      body: JSON.stringify({
+        webUserId: session.user.id,
+        workspaceId,
+        recordingId,
+      }),
+    });
+  } catch {
+    return NextResponse.json({ error: 'Worker unreachable' }, { status: 502 });
+  }
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    return NextResponse.json(
+      { error: text || `Worker ${res.status}` },
+      { status: res.status === 404 ? 404 : 502 }
+    );
+  }
+
+  const ct = res.headers.get('Content-Type') ?? 'video/webm';
+  return new NextResponse(res.body, {
+    headers: {
+      'Content-Type': ct,
+      'Cache-Control': 'private, max-age=300',
+    },
+  });
+}

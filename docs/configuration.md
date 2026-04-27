@@ -48,15 +48,15 @@ Used by `apps/jobs`.
 | `DATABASE_URL` | Required for embeddings/agent checkpoints | Postgres with pgvector and LangGraph checkpoint tables. |
 | `PAPER_API_BASE` | Required for STT/email callbacks | Worker API URL. |
 | `PAPER_INTERNAL_SECRET` | Required for STT/email callbacks | Shared secret used by jobs when calling Worker internal routes. Must match the Worker runtime value. |
-| `OPENROUTER_API_KEY` | Required for embeddings/RAG | OpenRouter API key. If absent, embedding work is skipped. |
+| `OPENROUTER_API_KEY` | Required for STT + embeddings | Jobs: transcription via `chat/completions` + `video_url` (WebM data URL) and embeddings. If absent, those steps fail or skip. |
 | `OPENROUTER_BASE_URL` | Optional | Defaults to `https://openrouter.ai/api/v1`. |
 | `OPENROUTER_EMBEDDING_MODEL` | Optional | Defaults to `openai/text-embedding-3-small`. |
 | `OPENROUTER_HTTP_REFERER`, `OPENROUTER_APP_URL`, `PAPER_APP_URL`, `NEXT_PUBLIC_APP_URL` | Optional | OpenRouter attribution URL, first non-empty value wins. |
 | `OPENROUTER_X_TITLE` | Optional | OpenRouter attribution title. |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Transcript-ready emails. |
 | `PAPER_ENQUEUE_HTTP_PORT` | Optional but required for Worker→Redis enqueue | Starts `POST /enqueue` in jobs; pair with `PAPER_ENQUEUE_BASE_URL` in Worker env. |
-| `PAPER_STT_PROVIDER` | Optional | Defaults to `dev`; real providers must be wired in code. |
-| `DEEPGRAM_API_KEY` | Optional future STT | Reserved for a future STT provider integration. |
+| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | Required in jobs for STT | Same as Worker S3 path: jobs read `part-*.webm` from R2 for transcription. |
+| `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-2.0-flash-001` (must accept video input for `data:video/webm` URLs). |
 
 ## Worker Runtime
 
@@ -84,17 +84,15 @@ Local Worker dev gets these values from the repo-root `.env` because `apps/worke
 
 **Default: `bun run dev:workers`**
 
-The Worker process runs on your machine. **R2** is configured in `wrangler.toml` with **`remote = true`**, so part uploads go to the **real** `bucket_name` in your Cloudflare account (e.g. **`paper`**) and show up in the R2 UI. D1 still uses a **local** simulation unless you add `remote = true` on `[[d1_databases]]` (not enabled by default, to avoid touching production D1).
+The Worker runs **locally** (Miniflare). **D1** defaults to **`remote = false`** in `wrangler.toml`, so the dev database lives under `apps/workers/.wrangler/state` — **not** the same file as production. That avoids Wrangler’s **remote proxy** to D1, which calls `/workers/subdomain/edge-preview` and often errors (“Failed to start the remote proxy session”) unless your API token and account can create that session.
 
-**Fully offline (local R2 + local D1, nothing in the dashboard R2 bucket):**
+- To **migrate production D1** from your machine, run `cd apps/workers && npx wrangler d1 migrations apply DB --remote`, or set **`PAPER_D1_MIGRATIONS_TARGET=remote`** in root `.env` so the pre-dev hook applies to remote (default is `local`).
 
-```bash
-bun run dev:workers:local
-```
+- To try **live D1 during `wrangler dev`**, set **`remote = true`** on `[[d1_databases]]` (you need a working edge-preview / remote binding session; use `wrangler login` and a token with Workers + D1 access).
 
-(`wrangler dev --local` — disables all remote bindings.)
+**R2:** the Miniflare binding is still “local”; for **real** objects in the `paper` bucket, set **`PAPER_R2_USE_S3_API=1`** and R2 API credentials in the repo-root `.env` (synced to `.dev.vars`). `deploy` uses the real R2 binding.
 
-**Why not `wrangler dev --remote`?** It uploads your script and hits the `edge-preview` API; that flow is brittle and often fails. Cloudflare now recommends **local `wrangler dev` + per-binding `remote = true`** instead (see [Remote bindings](https://developers.cloudflare.com/workers/development-testing/#remote-bindings)). The script name `dev:workers:remote` is kept as an **alias** of `dev:workers` for old muscle memory.
+**`dev:workers:remote` / `dev:workers:local`:** naming aliases; neither passes `wrangler dev --remote` (that flag targets a different, brittle path). `dev:local` uses `wrangler dev --local` (fully local).
 
 **Inspect purely local R2 (when using `dev:workers:local`)**: data under `apps/workers/.wrangler/state/`, or Wrangler R2 object commands with `--local`.
 

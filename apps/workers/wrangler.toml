@@ -7,14 +7,17 @@ compatibility_date = "2024-12-30"
 binding = "DB"
 database_name = "Paper"
 database_id = "1fdc4cea-5eb5-4b65-ae70-b2c2c7f27278"
-# Optional: for `wrangler dev --remote`, use a separate preview DB so dev does not touch production D1:
-#   npx wrangler d1 create paper-api-preview
-#   npx wrangler d1 migrations apply DB --remote  # after adding preview_database_id below
-# preview_database_id = "<uuid from create output>"
+# `remote = true` forces a **remote proxy** (edge-preview) so `wrangler dev` talks to production D1; that API often
+# fails with "Failed to start the remote proxy session" (token / Workers access / account policy).
+# **`false`** = local D1 under `.wrangler/state` so `wrangler dev` starts reliably. Apply prod schema with
+# `PAPER_D1_MIGRATIONS_TARGET=remote` or `wrangler d1 migrations apply DB --remote` when you need it.
+# After pulling new migrations, local DB must be updated: `cd apps/workers && npx wrangler d1 migrations apply DB --local`
+# (also run automatically before `bun run dev` via `scripts/run-worker-with-root-env.mjs`).
+remote = false
 migrations_dir = "migrations"
 
-# R2: keep default local simulation only. `remote = true` or `wrangler dev --remote` triggers Cloudflare
-# `edge-preview` / remote-proxy APIs, which often fail (auth, token scope, account). `deploy` uses real R2.
+# R2 binding stays local in Miniflare; use `PAPER_R2_USE_S3_API` + R2 creds in `.dev.vars` for real uploads in dev.
+# Deployed Worker uses this binding against the live bucket.
 [[r2_buckets]]
 binding = "AUDIO_BUCKET"
 bucket_name = "paper"

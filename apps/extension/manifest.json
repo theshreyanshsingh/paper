@@ -18,8 +18,19 @@
   "host_permissions": ["http://*/*", "https://*/*"],
   "web_accessible_resources": [
     {
-      "resources": ["font/InstrumentSerif-Regular.ttf", "font/InstrumentSerif-Regular.woff2"],
+      "resources": [
+        "font/InstrumentSerif-Regular.ttf",
+        "font/InstrumentSerif-Regular.woff2"
+      ],
       "matches": ["http://*/*", "https://*/*"]
+    },
+    {
+      "resources": [
+        "app/mic-grant/embed.html",
+        "mic-embed.js",
+        "chunks/*.js"
+      ],
+      "matches": ["http://*/*", "https://*/*", "http://localhost/*", "http://127.0.0.1/*"]
     }
   ],
   "externally_connectable": {

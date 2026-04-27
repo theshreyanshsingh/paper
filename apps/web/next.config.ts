@@ -8,6 +8,10 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   output: 'standalone',
   outputFileTracingRoot: root,
+  // NextAuth’s client still reads NEXTAUTH_URL for __NEXTAUTH; keep it aligned with AUTH_URL (Auth.js).
+  env: {
+    NEXTAUTH_URL: process.env.AUTH_URL ?? process.env.NEXTAUTH_URL ?? 'http://localhost:3000',
+  },
 };
 
 export default nextConfig;

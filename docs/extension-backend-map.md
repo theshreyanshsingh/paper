@@ -370,10 +370,9 @@ Consumer:
 Current behavior:
 
 1. receive `recording.transcription.requested`
-2. call `transcribeSource(...)`
-3. post a transcript segment to Worker internal route
-4. enqueue embedding event
-5. call internal `recording/complete-stt`
+2. call `transcribeSource({ kind: 'recording', r2Prefix })` — lists `part-*.webm` in R2 (same keys for **audio** and **video** capture), OpenRouter STT per part
+3. for **each** segment: `POST` to Worker `recordings/.../segments`, then LPUSH embedding
+4. call internal `recording/complete-stt` after all segments
 
 ### Embedding path
 
@@ -461,31 +460,7 @@ The SSE transcript stream and agent WebSocket routes are for `meetings`:
 
 The extension does not currently use those routes.
 
-### 3. STT is still a stub
-
-File:
-
-- `apps/jobs/src/consumers/stt-provider.ts`
-
-Current behavior:
-
-- only `PAPER_STT_PROVIDER=dev` exists
-- returns a synthetic transcript line, not real transcription
-
-### 4. Only the first STT segment is currently processed
-
-Files:
-
-- `apps/jobs/src/consumers/recording-stt.ts`
-- `apps/jobs/src/consumers/stt-chunk.ts`
-
-Both consumers do:
-
-- `const [segment] = await transcribeSource(...)`
-
-So even if a future STT provider returns many segments, current code would only persist the first one.
-
-### 5. Agent WebSocket is still a stub
+### 3. Agent WebSocket is still a stub
 
 File:
 
@@ -497,7 +472,7 @@ Current behavior:
 - returns `Echo: <text>`
 - does not invoke a real agent pipeline
 
-### 6. Web app product UI is still mostly shell-level
+### 4. Web app product UI is still mostly shell-level
 
 Files:
 
@@ -510,7 +485,7 @@ Current status:
 - recording status page exists
 - broader meetings/workspace product UI is still placeholder text
 
-### 7. Production extension bridge is not fully generalized yet
+### 5. Production extension bridge is not fully generalized yet
 
 Files:
 
@@ -524,7 +499,7 @@ That means production deployment needs both:
 - `externally_connectable.matches` updated in manifest
 - trusted origin logic updated in background code
 
-### 8. App base URL storage uses a local ad hoc key
+### 6. App base URL storage uses a local ad hoc key
 
 File:
 

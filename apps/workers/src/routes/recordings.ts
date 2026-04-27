@@ -1,10 +1,19 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { recordingTranscriptionRequestedSchema } from '@paper/shared';
 import { requireExtensionAuth, type ExtAuthVariables } from '../middleware/extension-auth';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
+import { scheduleMergeInWaitUntil } from '../lib/recording-merge';
 import { hasWritableR2Storage, putR2Object } from '../lib/r2-put';
 import type { PaperBindings } from '../types';
+
+function getExecutionContext(c: Context): ExecutionContext | undefined {
+  try {
+    return c.executionCtx;
+  } catch {
+    return undefined;
+  }
+}
 
 const startBodySchema = z.object({
   captureMode: z.enum(['audio', 'video']),
@@ -14,8 +23,16 @@ const startBodySchema = z.object({
   sourceUrl: z.string().max(2048).optional().nullable(),
 });
 
+const MAX_CAPTURE_SEC = 7 * 24 * 60 * 60;
+
 const finalizeBodySchema = z.object({
   expectedParts: z.number().int().min(0).max(100_000),
+  /**
+   * Client (offscreen MediaRecorder) wall times — closer to real capture than API start vs finalize server time.
+   * When both set and valid, overwrites D1 `started_at` / `ended_at` and STT `recordingWallClockSec`.
+   */
+  captureStartedAtSec: z.number().int().min(0).optional(),
+  captureEndedAtSec: z.number().int().min(0).optional(),
 });
 
 const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
@@ -140,7 +157,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     return c.json({ error: p.error.flatten() }, 400);
   }
   const rec = await c.env.DB.prepare(
-    'SELECT id, user_id, r2_prefix, uploaded_parts FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, r2_prefix, uploaded_parts, started_at, ended_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(rid, workspaceId)
     .first<{
@@ -148,6 +165,8 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
       user_id: string;
       r2_prefix: string | null;
       uploaded_parts: number;
+      started_at: number | null;
+      ended_at: number | null;
     }>();
   if (!rec || rec.user_id !== ext.sub) {
     return c.json({ error: 'Not found' }, 404);
@@ -166,6 +185,26 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     return c.json({ error: 'Missing r2 prefix' }, 500);
   }
   const now = Math.floor(Date.now() / 1000);
+  const a = p.data.captureStartedAtSec;
+  const b = p.data.captureEndedAtSec;
+  /**
+   * `b > a` would reject sub‑second / same-second captures after client uses second precision.
+   * `b` may be at or slightly after server `now` if the device clock is ahead; cap extreme skew.
+   */
+  const clientOk =
+    typeof a === 'number' &&
+    typeof b === 'number' &&
+    b >= a &&
+    b - a <= MAX_CAPTURE_SEC &&
+    a <= now + 120 &&
+    b <= now + 300;
+  const wallClockSec: number | undefined = clientOk
+    ? b - a
+    : rec.started_at != null && now > rec.started_at
+      ? Math.min(now - rec.started_at, MAX_CAPTURE_SEC)
+      : undefined;
+  const startAtSec = clientOk ? a : (rec.started_at ?? now);
+  const endAtSec = clientOk ? b : now;
   const ev = recordingTranscriptionRequestedSchema.safeParse({
     type: 'recording.transcription.requested',
     workspaceId,
@@ -173,19 +212,31 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     r2Prefix: rec.r2_prefix,
     idempotencyKey: `rec-tx-${rid}`,
     occurredAt: new Date().toISOString(),
+    ...(wallClockSec != null ? { recordingWallClockSec: wallClockSec } : {}),
   });
   if (!ev.success) {
     return c.json({ error: 'event' }, 500);
   }
   const q = await lpushDomainEvent(c.env, ev.data);
 
+  const afterFinalizeDb = () => {
+    if (hasWritableR2Storage(c.env) && p.data.expectedParts > 0) {
+      scheduleMergeInWaitUntil(getExecutionContext(c), c.env, c.env.DB, {
+        recordingId: rid,
+        r2Prefix: rec.r2_prefix!,
+        expectedParts: p.data.expectedParts,
+      });
+    }
+  };
+
   // No enqueue bridge (`PAPER_ENQUEUE_BASE_URL`): parts are already in R2 — still complete the row as successful (no 503 / no `failed`).
   if (!q.configured) {
     await c.env.DB.prepare(
-      'UPDATE recordings SET status = ?1, expected_parts = ?2, ended_at = ?3, updated_at = ?3 WHERE id = ?4'
+      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5 WHERE id = ?6'
     )
-      .bind('ready', p.data.expectedParts, now, rid)
+      .bind('ready', p.data.expectedParts, startAtSec, endAtSec, now, rid)
       .run();
+    afterFinalizeDb();
     return c.json({
       ok: true,
       enqueue: {
@@ -198,17 +249,30 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   }
 
   if (!q.ok) {
-    await c.env.DB.prepare('UPDATE recordings SET status = ?1, expected_parts = ?2, ended_at = ?3, updated_at = ?3 WHERE id = ?4')
-      .bind('failed', p.data.expectedParts, now, rid)
+    // R2 is complete; only the jobs HTTP bridge (→ Redis) failed. Do not 500: the client would
+    // think finalize failed. Mark upload complete; operator can fix REDIS / jobs and re-drive STT.
+    console.error('[recordings/finalize] enqueue failed', { recordingId: rid, error: q.error });
+    await c.env.DB.prepare(
+      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5 WHERE id = ?6'
+    )
+      .bind('ready', p.data.expectedParts, startAtSec, endAtSec, now, rid)
       .run();
-    return c.json({ error: 'Transcription enqueue failed', enqueue: q }, 500);
+    afterFinalizeDb();
+    return c.json({
+      ok: true,
+      enqueue: {
+        failed: true,
+        error: q.error ?? 'POST /enqueue did not return 200/202',
+      },
+    });
   }
 
   await c.env.DB.prepare(
-    'UPDATE recordings SET status = ?1, expected_parts = ?2, ended_at = ?3, updated_at = ?3 WHERE id = ?4'
+    'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5 WHERE id = ?6'
   )
-    .bind('processing', p.data.expectedParts, now, rid)
+    .bind('processing', p.data.expectedParts, startAtSec, endAtSec, now, rid)
     .run();
+  afterFinalizeDb();
   return c.json({ ok: true, enqueue: q });
 });
 
@@ -240,7 +304,7 @@ app.get('/workspaces/:ws/recordings/:rid/status', requireExtensionAuth, async (c
   const workspaceId = c.req.param('ws');
   const rid = c.req.param('rid');
   const r = await c.env.DB.prepare(
-    'SELECT id, status, r2_prefix, expected_parts, uploaded_parts, started_at, ended_at, capture_mode, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, status, r2_prefix, expected_parts, uploaded_parts, started_at, ended_at, capture_mode, created_at, merged_r2_key, merged_at, merge_error FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(rid, workspaceId)
     .first<{
@@ -253,6 +317,9 @@ app.get('/workspaces/:ws/recordings/:rid/status', requireExtensionAuth, async (c
       ended_at: number | null;
       capture_mode: string;
       created_at: number;
+      merged_r2_key: string | null;
+      merged_at: number | null;
+      merge_error: string | null;
     }>();
   if (!r) {
     return c.json({ error: 'Not found' }, 404);
@@ -273,6 +340,9 @@ app.get('/workspaces/:ws/recordings/:rid/status', requireExtensionAuth, async (c
     endedAt: r.ended_at,
     captureMode: r.capture_mode,
     createdAt: r.created_at,
+    mergedR2Key: r.merged_r2_key,
+    mergedAt: r.merged_at,
+    mergeError: r.merge_error,
   });
 });
 

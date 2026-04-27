@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/auth';
+import { auth } from '@/lib/auth/edge';
+import { redirectToAuthUrlHostIfDevMismatch } from '@/lib/dev-auth-host';
 import { safeCallbackUrl } from '@/lib/safe-callback-url';
 
 function isProtectedPage(pathname: string): boolean {
@@ -29,5 +30,18 @@ export default auth((req) => {
 });
 
 export const config = {
-  matcher: ['/dashboard', '/dashboard/:path*', '/extension/connect', '/w/:path*', '/api/extension/token', '/api/recordings/:path*'],
+  matcher: [
+    '/',
+    '/login',
+    '/pricing',
+    '/onboarding',
+    '/onboarding/:path*',
+    '/api/auth/:path*',
+    '/dashboard',
+    '/dashboard/:path*',
+    '/extension/connect',
+    '/w/:path*',
+    '/api/extension/token',
+    '/api/recordings/:path*',
+  ],
 };

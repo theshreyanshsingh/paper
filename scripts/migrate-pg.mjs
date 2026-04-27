@@ -7,6 +7,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { loadRootEnv } from './root-env.mjs';
+
+loadRootEnv();
 
 const { Client } = pg;
 const __dirname = dirname(fileURLToPath(import.meta.url));

@@ -27,9 +27,13 @@ export function renderPaperEmail(options: PaperEmailOptions): string {
     ? `<p style="margin:0 0 20px 0;color:#525252;font:400 16px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">${escapeHtml(options.intro)}</p>`
     : '';
   const bodyHtml = options.bodyHtml ?? '';
+  const bodySection =
+    bodyHtml.trim().length > 0
+      ? `<div style="border:1px solid #e5e5e5;border-radius:12px;background:#fafafa;padding:20px 18px;">${bodyHtml}</div>`
+      : '';
   const ctaHtml =
     options.ctaLabel && options.ctaUrl
-      ? `<div style="margin:28px 0 0;"><a href="${escapeHtml(options.ctaUrl)}" style="display:inline-block;border:1px solid #d4d4d4;border-radius:8px;background:#ffffff;padding:10px 16px;color:#171717;font:500 14px/1.2 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;text-decoration:none;">${escapeHtml(options.ctaLabel)}</a></div>`
+      ? `<div style="margin:28px 0 0;text-align:center;"><a href="${escapeHtml(options.ctaUrl)}" style="display:inline-block;border:1px solid #d4d4d4;border-radius:8px;background:#ffffff;padding:10px 16px;color:#171717;font:500 14px/1.2 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;text-decoration:none;">${escapeHtml(options.ctaLabel)}</a></div>`
       : '';
   const footnoteHtml = options.footnote
     ? `<p style="margin:28px 0 0;color:#737373;font:400 13px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">${escapeHtml(options.footnote)}</p>`
@@ -55,9 +59,7 @@ export function renderPaperEmail(options: PaperEmailOptions): string {
           </div>
         </div>
         <div style="padding:0 32px 36px;">
-          <div style="border:1px solid #e5e5e5;border-radius:12px;background:#fafafa;padding:20px 18px;">
-            ${bodyHtml}
-          </div>
+          ${bodySection}
           ${ctaHtml}
           ${footnoteHtml}
         </div>

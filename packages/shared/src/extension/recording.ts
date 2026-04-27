@@ -6,6 +6,14 @@ export type RecordingMode = z.infer<typeof recordingModeSchema>;
 
 export const PAPER_SESSION_KEY = 'paper:sessionV1' as const;
 export const PAPER_RECORDING_MODE_KEY = 'paper:recordingModeV1' as const;
+/** When true, request the device microphone and mix with tab/system audio (user can toggle in the capture UI). */
+export const PAPER_INCLUDE_MIC_KEY = 'paper:includeMicV1' as const;
+/**
+ * Set when the user completed extension-origin gUM (in-panel `app/mic-grant/embed.html` iframe) so
+ * the offscreen recorder reuses the same `chrome-extension://` mic permission; offscreen gUM has no
+ * user gesture.
+ */
+export const PAPER_EXT_MIC_PRIMER_KEY = 'paper:extMicPrimerV1' as const;
 export const PAPER_WORKSPACE_ID_KEY = 'paper:workspaceIdV1' as const;
 export const PAPER_API_BASE_KEY = 'paper:apiBaseUrlV1' as const;
 export const PAPER_APP_BASE_KEY = 'paper:appBaseUrlV1' as const;

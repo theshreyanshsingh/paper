@@ -3,21 +3,28 @@
 import type { ComponentType, ReactNode, Ref } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { motion } from 'framer-motion';
-import { createContext, forwardRef, useContext, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { signOut } from 'next-auth/react';
 import { FolderOpenIcon } from '@/components/dashboard/icons/folder-open-icon';
 import { HouseIcon } from '@/components/dashboard/icons/house-icon';
-import { MenuIcon } from '@/components/dashboard/icons/menu-icon';
 import { SearchIcon } from '@/components/dashboard/icons/search-icon';
+import type { SettingsGearIconHandle } from '@/components/dashboard/icons/settings-gear-icon';
+import { SettingsGearIcon } from '@/components/dashboard/icons/settings-gear-icon';
+import type { SignOutIconHandle } from '@/components/dashboard/icons/sign-out-icon';
+import { SignOutIcon } from '@/components/dashboard/icons/sign-out-icon';
 import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
+import { UsersIcon } from '@/components/dashboard/icons/users-icon';
 import { mktSerifTitle } from '@/lib/marketing';
 
-type DashboardView = 'dashboard' | 'meetings' | 'recording';
+type DashboardView = 'dashboard' | 'meetings' | 'recording' | 'teams' | 'settings';
 
 type DashboardShellProps = {
   currentView?: DashboardView;
   workspaceId: string;
   email: string;
+  /** Shown in avatar; falls back to email initial. */
+  displayName?: string | null;
   children: ReactNode;
 };
 
@@ -102,35 +109,6 @@ function SidebarPanelIcon({ className = '', size = 18 }: { className?: string; s
   );
 }
 
-const SettingsGlyph = forwardRef<AnimatedIconHandle, { className?: string; size?: number; isAnimated?: boolean }>(
-  ({ className, size = 15 }, ref) => {
-    useImperativeHandle(ref, () => ({
-      startAnimation: () => undefined,
-      stopAnimation: () => undefined,
-    }));
-
-    return (
-      <span className={`inline-flex items-center justify-center ${className ?? ''}`} style={{ width: size, height: size }}>
-        <svg
-          width={size}
-          height={size}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden
-        >
-          <circle cx="12" cy="12" r="3" />
-          <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 0 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21a2 2 0 0 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1A2 2 0 0 1 4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H3a2 2 0 0 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1A2 2 0 0 1 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.6V3a2 2 0 0 1 4 0v.1a1.7 1.7 0 0 0 1 1.6h.1a1.7 1.7 0 0 0 1.9-.3l.1-.1A2 2 0 0 1 19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.6 1h.1a2 2 0 0 1 0 4H21a1.7 1.7 0 0 0-1.6 1Z" />
-        </svg>
-      </span>
-    );
-  }
-);
-SettingsGlyph.displayName = 'SettingsGlyph';
-
 function SidebarLink({
   item,
   compact,
@@ -198,13 +176,72 @@ function ChannelLink({
   );
 }
 
-export function DashboardShell({ currentView, workspaceId, email, children }: DashboardShellProps) {
+function PlanStatusRow({ compact, workspaceId: _ws }: { compact: boolean; workspaceId: string }) {
+  return (
+    <div
+      className={
+        compact
+          ? 'flex w-full flex-col items-center gap-1.5 py-0.5'
+          : 'flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left'
+      }
+    >
+      <span
+        className={`inline-flex min-w-0 items-center gap-1.5 text-xs text-neutral-600 ${compact ? 'flex-col' : ''}`}
+        title="Free plan"
+      >
+        <svg
+          className="h-3.5 w-3.5 shrink-0 text-sky-800"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          aria-hidden
+        >
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v5l3 1.5" strokeLinecap="round" />
+        </svg>
+        <span className={compact ? 'max-w-[4.5rem] truncate text-center text-[10px] leading-tight' : 'truncate'}>
+          {compact ? 'Free' : 'Free plan'}
+        </span>
+      </span>
+      <Link
+        href="/pricing"
+        className={`shrink-0 font-medium text-sky-900 underline-offset-2 transition hover:underline ${compact ? 'text-[10px]' : 'text-xs'}`}
+      >
+        Upgrade
+      </Link>
+    </div>
+  );
+}
+
+export function DashboardShell({ currentView, workspaceId, email, displayName, children }: DashboardShellProps) {
   const pathname = usePathname();
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [compact, setCompact] = useState(true);
+  const [compact, setCompact] = useState(false);
   const [brandHovered, setBrandHovered] = useState(false);
   const [recordingTopBar, setRecordingTopBar] = useState<DashboardRecordingTopBar | null>(null);
-  const initial = (email.trim()[0] ?? '?').toUpperCase();
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const settingsMenuIconRef = useRef<SettingsGearIconHandle | null>(null);
+  const signOutMenuIconRef = useRef<SignOutIconHandle | null>(null);
+  const initial = (displayName?.trim()[0] ?? email.trim()[0] ?? '?').toUpperCase();
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (accountMenuRef.current?.contains(e.target as Node)) return;
+      setAccountMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAccountMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [accountMenuOpen]);
 
   useEffect(() => {
     try {
@@ -229,9 +266,13 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
     currentView ??
     (pathname.includes('/recordings/')
       ? 'recording'
-      : pathname.startsWith('/w/')
-        ? 'meetings'
-        : 'dashboard');
+      : pathname.includes('/teams')
+        ? 'teams'
+        : pathname.includes('/settings')
+          ? 'settings'
+          : pathname.startsWith('/w/')
+            ? 'meetings'
+            : 'dashboard');
 
   const recordingBackHref = (() => {
     const m = pathname.match(/^\/w\/([^/]+)\/recordings\/[^/]+$/);
@@ -250,12 +291,15 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
   ];
 
   const bottomNav: NavItem[] = [
-    { label: 'Teams', href: '#teams', icon: FolderOpenIcon },
-    { label: 'Settings', href: '#settings', icon: SettingsGlyph },
+    { label: 'Teams', href: `/w/${workspaceId}/teams`, icon: UsersIcon, active: resolvedView === 'teams' },
   ];
 
+  const onSettingsRoute = pathname.includes('/settings');
+  const onTeamsRoute = pathname.includes('/teams');
+  const navCompact = compact;
+
   const sidebar = (isMobile = false) => {
-    const isCompact = !isMobile && compact;
+    const isCompact = !isMobile && navCompact;
 
     return (
       <div className="flex h-full flex-col overflow-hidden bg-white px-2 py-3">
@@ -342,6 +386,9 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
               onClick={() => setMobileSidebarOpen(false)}
             />
           ))}
+          <div className={isCompact ? 'w-full pt-1' : 'pt-0.5'}>
+            <PlanStatusRow compact={isCompact} workspaceId={workspaceId} />
+          </div>
         </div>
       </div>
     );
@@ -354,7 +401,7 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
         <motion.aside
           className="hidden h-full overflow-hidden border-r border-neutral-200 bg-white lg:block"
           initial={false}
-          animate={{ width: compact ? 64 : 228 }}
+          animate={{ width: navCompact ? 64 : 228 }}
           transition={{ duration: 0.1, ease: motionEase }}
         >
           {sidebar(false)}
@@ -375,7 +422,7 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
           animate="visible"
           className="flex min-h-0 min-w-0 flex-1 flex-col bg-white"
         >
-          <motion.header variants={riseVariants} className="shrink-0 bg-white px-4 py-3 sm:px-6 lg:px-8">
+          <motion.header variants={riseVariants} className="relative z-20 shrink-0 overflow-visible bg-white px-4 py-3 sm:px-6 lg:px-8">
             <div className="flex min-h-8 w-full flex-nowrap items-center gap-2 sm:gap-3">
               <button
                 type="button"
@@ -386,6 +433,14 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
               >
                 <SidebarPanelIcon size={16} className="text-neutral-700" />
               </button>
+
+              {onSettingsRoute ? (
+                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Settings</h1>
+              ) : onTeamsRoute ? (
+                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Teams</h1>
+              ) : resolvedView === 'meetings' ? (
+                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Meetings</h1>
+              ) : null}
 
               {recordingBackHref ? (
                 <Link
@@ -411,7 +466,7 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
               <div className="min-w-0 flex-1">
                 {recordingTopBar ? (
                   <p
-                    className="truncate text-xs text-neutral-900 sm:text-sm"
+                    className="truncate text-xs text-neutral-900"
                     title={`${recordingTopBar.title} · ${recordingTopBar.subtitle}`}
                   >
                     <span className="font-semibold tracking-tight">{recordingTopBar.title}</span>
@@ -421,22 +476,93 @@ export function DashboardShell({ currentView, workspaceId, email, children }: Da
               </div>
 
               <div className="ml-auto flex shrink-0 items-center gap-2">
-                <label className="hidden min-w-[240px] items-center gap-2 rounded-md border border-neutral-200 bg-white px-2 py-1 sm:flex">
-                  <SearchIcon size={14} className="text-neutral-400" />
-                  <input
-                    type="text"
-                    placeholder="Search"
-                    className="min-w-0 flex-1 bg-transparent text-xs text-neutral-900 outline-none placeholder:text-neutral-400"
-                  />
-                </label>
-                <Link
-                  href="/dashboard"
-                  aria-label={`Open dashboard for ${email}`}
-                  title={email}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-semibold text-neutral-700 transition hover:bg-neutral-50"
-                >
-                  {initial}
-                </Link>
+                {resolvedView !== 'recording' ? (
+                  <label className="hidden max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2 py-1 sm:flex">
+                    <SearchIcon size={13} className="shrink-0 text-neutral-400" />
+                    <input
+                      type="text"
+                      placeholder="Search"
+                      className="min-w-0 flex-1 border-0 bg-transparent px-0 py-0 text-xs leading-tight text-neutral-900 outline-none placeholder:text-neutral-400"
+                    />
+                  </label>
+                ) : null}
+                <div className="relative shrink-0" ref={accountMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setAccountMenuOpen((o) => !o)}
+                    aria-label="Account menu"
+                    aria-haspopup="menu"
+                    aria-expanded={accountMenuOpen}
+                    title={email}
+                    className="inline-flex size-6 items-center justify-center rounded-md border border-neutral-200 bg-white text-[10px] font-semibold text-neutral-700 transition hover:bg-neutral-50"
+                  >
+                    {initial}
+                  </button>
+                  <AnimatePresence>
+                    {accountMenuOpen ? (
+                      <motion.div
+                        key="account-menu"
+                        role="menu"
+                        aria-labelledby="account-menu-title"
+                        initial={{ opacity: 0, y: -6, scale: 0.98 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: -6, scale: 0.98 }}
+                        transition={{ duration: 0.16, ease: motionEase }}
+                        className="absolute right-0 top-full z-[200] mt-1.5 w-[min(18rem,calc(100vw-1.5rem))] origin-top-right overflow-hidden rounded-xl border border-neutral-200 bg-white py-1 shadow-lg"
+                      >
+                        <div className="border-b border-neutral-100 px-3 py-2.5">
+                          <p id="account-menu-title" className="text-sm font-medium text-neutral-900">
+                            Account
+                          </p>
+                          <p className="mt-0.5 truncate text-xs text-neutral-500" title={email}>
+                            {email}
+                          </p>
+                        </div>
+                        <div className="p-0.5" role="none">
+                          <Link
+                            role="menuitem"
+                            href={`/w/${encodeURIComponent(workspaceId)}/settings`}
+                            onClick={() => setAccountMenuOpen(false)}
+                            onMouseEnter={() => settingsMenuIconRef.current?.startAnimation()}
+                            onMouseLeave={() => settingsMenuIconRef.current?.stopAnimation()}
+                            onFocus={() => settingsMenuIconRef.current?.startAnimation()}
+                            onBlur={() => settingsMenuIconRef.current?.stopAnimation()}
+                            className="flex items-center gap-2.5 rounded-md px-2.5 py-2 text-xs text-neutral-800 transition hover:bg-neutral-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-400/80 focus-visible:ring-offset-1"
+                          >
+                            <SettingsGearIcon
+                              ref={settingsMenuIconRef}
+                              size={14}
+                              className="shrink-0 text-neutral-500"
+                              isAnimated
+                            />
+                            <span>Settings</span>
+                          </Link>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAccountMenuOpen(false);
+                              void signOut({ callbackUrl: '/login' });
+                            }}
+                            onMouseEnter={() => signOutMenuIconRef.current?.startAnimation()}
+                            onMouseLeave={() => signOutMenuIconRef.current?.stopAnimation()}
+                            onFocus={() => signOutMenuIconRef.current?.startAnimation()}
+                            onBlur={() => signOutMenuIconRef.current?.stopAnimation()}
+                            className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs text-neutral-800 transition hover:bg-neutral-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-400/80 focus-visible:ring-offset-1"
+                          >
+                            <SignOutIcon
+                              ref={signOutMenuIconRef}
+                              size={14}
+                              className="shrink-0 text-neutral-500"
+                              isAnimated
+                            />
+                            <span>Sign out</span>
+                          </button>
+                        </div>
+                      </motion.div>
+                    ) : null}
+                  </AnimatePresence>
+                </div>
               </div>
             </div>
           </motion.header>

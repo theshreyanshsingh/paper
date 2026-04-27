@@ -94,7 +94,9 @@ async function abortRecording(apiBase: string, accessToken: string, workspaceId:
 
 export async function startCaptureWithMode(
   mode: RecordingMode,
-  preObtained: { streamId: string; pickedKind: 'tab' | 'desktop'; pickedTabInfo?: chrome.tabs.Tab }
+  preObtained: { streamId: string; pickedKind: 'tab' | 'desktop'; pickedTabInfo?: chrome.tabs.Tab },
+  includeMicrophone: boolean,
+  displayTitle?: string
 ): Promise<void> {
   if (state === 'capturing') {
     await stopCapture();
@@ -126,8 +128,11 @@ export async function startCaptureWithMode(
         body: JSON.stringify({
           captureMode: mode === 'video' ? 'video' : 'audio',
           sourceType: pickedKind === 'tab' ? 'tab' : 'screen',
-          title: pickedTabInfo?.title?.trim() || (pickedKind === 'tab' ? 'Meeting capture' : 'Extension capture'),
-          sourceTabTitle: pickedTabInfo?.title ?? null,
+          title: (() => {
+            const t = displayTitle?.trim() ?? '';
+            return t.length > 0 ? t : null;
+          })(),
+          sourceTabTitle: pickedTabInfo?.title?.trim() ?? null,
           sourceUrl: pickedTabInfo?.url ?? null,
         }),
       }
@@ -158,6 +163,7 @@ export async function startCaptureWithMode(
     streamId,
     sourceKind: pickedKind,
     mode,
+    includeMicrophone,
     apiBase,
     accessToken: session.accessToken,
     workspaceId,

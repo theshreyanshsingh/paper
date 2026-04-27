@@ -36,9 +36,15 @@ function syncWorkerDevVars() {
   writeFileSync(devVarsPath, `${lines.join('\n')}\n`);
 }
 
-async function applyLocalD1Migrations() {
+/**
+ * Applies migrations. Target: `PAPER_D1_MIGRATIONS_TARGET` = `local` | `remote` (default `local` to match `remote = false` in wrangler.toml).
+ * You can set `remote` in .env to push schema to production D1 without using remote D1 at dev runtime.
+ */
+async function applyD1Migrations() {
+  const target = (process.env.PAPER_D1_MIGRATIONS_TARGET ?? 'local').toLowerCase();
+  const flag = target === 'remote' ? '--remote' : '--local';
   await new Promise((resolve, reject) => {
-    const child = spawn('wrangler', ['d1', 'migrations', 'apply', 'DB', '--local'], {
+    const child = spawn('wrangler', ['d1', 'migrations', 'apply', 'DB', flag], {
       stdio: 'inherit',
       env: {
         ...process.env,
@@ -83,8 +89,27 @@ loadRootEnv();
 async function main() {
   if (command === 'wrangler' && args[0] === 'dev') {
     syncWorkerDevVars();
-    if (!args.includes('--remote')) {
-      await applyLocalD1Migrations();
+    const skipMigrations =
+      args.includes('--remote') ||
+      process.env.PAPER_SKIP_D1_MIGRATIONS === '1' ||
+      process.env.PAPER_SKIP_D1_MIGRATIONS === 'true';
+    if (!skipMigrations) {
+      const target = (process.env.PAPER_D1_MIGRATIONS_TARGET ?? 'local').toLowerCase();
+      try {
+        await applyD1Migrations();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`\n[run-worker] wrangler d1 migrations apply (${target}) failed — refusing to start dev with a possibly stale D1 schema.`);
+        console.error(
+          '  Remote: Code 7403 often means missing/invalid CLOUDFLARE_API_TOKEN or token lacks D1 access.'
+        );
+        console.error('  Fix: from apps/workers run:');
+        console.error('    npx wrangler d1 migrations apply DB --local');
+        console.error('    npx wrangler d1 migrations apply DB --remote   # production D1 only\n');
+        console.error(msg, '\n');
+        console.error('  To bypass (not recommended): PAPER_SKIP_D1_MIGRATIONS=1\n');
+        process.exit(1);
+      }
     }
   }
 

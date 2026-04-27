@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Paper — Mic</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        padding: 6px 8px;
+        font: 12px/1.35 system-ui, sans-serif;
+        color: #171717;
+        background: #fafafa;
+      }
+      #go {
+        -webkit-appearance: none;
+        appearance: none;
+        display: block;
+        width: 100%;
+        margin: 0;
+        padding: 5px 12px;
+        min-height: 30px;
+        border: 1px solid #171717;
+        border-radius: 8px;
+        background: #171717;
+        color: #fff;
+        font: 600 12px/1.25 system-ui, sans-serif;
+        cursor: pointer;
+        text-align: center;
+      }
+      #go:hover:not(:disabled) {
+        background: #262626;
+        border-color: #262626;
+      }
+      #go:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      #ok {
+        display: none;
+        color: #525252;
+        font-size: 11px;
+        line-height: 1.35;
+        margin: 5px 0 0;
+      }
+      #err {
+        display: none;
+        color: #b91c1c;
+        font-size: 11px;
+        line-height: 1.35;
+        margin: 5px 0 0;
+      }
+    </style>
+  </head>
+  <body>
+    <button type="button" id="go">Enable microphone</button>
+    <p id="ok">Microphone allowed for Paper. You can record now.</p>
+    <p id="err"></p>
+    <script type="module" src="./embed.ts"></script>
+  </body>
+</html>

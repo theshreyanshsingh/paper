@@ -1,7 +1,16 @@
 import { PAPER_MESSAGE } from '../lib/messages';
 import { PAPER_INPAGE_HOST_ID } from '../lib/inpage-ids';
 import { isInjectableUrl } from '../lib/injectable-tab';
-import { getAppBaseUrl, getOauthState, getRecordingMode, setOauthState, setRecordingMode, setSession, setWorkspaceId } from '../lib/storage';
+import {
+  getAppBaseUrl,
+  getIncludeMicrophone,
+  getOauthState,
+  getRecordingMode,
+  setOauthState,
+  setRecordingMode,
+  setSession,
+  setWorkspaceId,
+} from '../lib/storage';
 import {
   recordingModeSchema,
   paperExtensionExternalMessageSchema,
@@ -155,7 +164,13 @@ chrome.runtime.onConnect.addListener((port) => {
     if (typeof message !== 'object' || message === null) {
       return;
     }
-    const m = message as { type?: string; mode?: string; tabId?: number };
+    const m = message as {
+      type?: string;
+      mode?: string;
+      tabId?: number;
+      includeMicrophone?: boolean;
+      displayTitle?: string;
+    };
     if (m.type !== PAPER_MESSAGE.START_CAPTURE) {
       return;
     }
@@ -168,6 +183,8 @@ chrome.runtime.onConnect.addListener((port) => {
     const senderTabId = typeof port.sender?.tab?.id === 'number' ? port.sender.tab.id : undefined;
     const requestedTabId = typeof m.tabId === 'number' ? m.tabId : undefined;
     const mode = parsed.data;
+    const fromPortIncludeMic = m.includeMicrophone;
+    const displayTitle = typeof m.displayTitle === 'string' ? m.displayTitle : undefined;
 
     /**
      * IMPORTANT: do NOT await anything before `acquireStreamId`. Storage / fetch / offscreen
@@ -177,7 +194,11 @@ chrome.runtime.onConnect.addListener((port) => {
     void (async () => {
       try {
         const acquired = await acquireStreamId(mode, requestedTabId, senderTabId);
-        await withServiceWorkerHeartbeat(startCaptureWithMode(mode, acquired));
+        const includeMicrophone =
+          typeof fromPortIncludeMic === 'boolean' ? fromPortIncludeMic : await getIncludeMicrophone();
+        await withServiceWorkerHeartbeat(
+          startCaptureWithMode(mode, acquired, includeMicrophone, displayTitle)
+        );
         console.log('paper bg: startCaptureRequest ok');
         safePost({ ok: true });
         if (typeof requestedTabId === 'number' && requestedTabId !== senderTabId) {
@@ -305,6 +326,17 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
       await chrome.tabs.create({ url: u.toString() });
       sendResponse({ ok: true });
     })();
+    return true;
+  }
+
+  if (m.type === PAPER_MESSAGE.OPEN_URL_IN_NEW_TAB) {
+    const url = (m as { url?: string }).url;
+    if (typeof url !== 'string' || !url.trim()) {
+      sendResponse({ ok: false, error: 'Missing url' });
+      return true;
+    }
+    void chrome.tabs.create({ url: url.trim() });
+    sendResponse({ ok: true });
     return true;
   }
 

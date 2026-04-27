@@ -45,6 +45,10 @@ export const recordingTranscriptionRequestedSchema = eventEnvelopeBaseSchema.ext
   r2Prefix: z.string().min(1),
   idempotencyKey: z.string().min(1),
   occurredAt: z.string().datetime().optional(),
+  /** Wall-clock capture length (seconds); caps STT segment endMs when part time-slices overestimate. */
+  recordingWallClockSec: z.number().nonnegative().optional(),
+  /** Per-run OpenRouter model id (e.g. google/gemini-2.0-flash-001). */
+  openRouterSttModel: z.string().min(1).max(160).optional(),
 });
 
 export const domainEventSchema = z.discriminatedUnion('type', [

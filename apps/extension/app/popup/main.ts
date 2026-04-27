@@ -1,4 +1,5 @@
 import {
+  PAPER_EXT_MIC_PRIMER_KEY,
   PAPER_SESSION_KEY,
   paperUiCopy,
   recordingModeSchema,
@@ -9,13 +10,46 @@ import { PAPER_INPAGE_HOST_ID, PAPER_EXT_ROOT_ID } from '../../src/lib/inpage-id
 import {
   getApiBaseUrl,
   getAppBaseUrl,
+  getExtMicPrimer,
+  getIncludeMicrophone,
   getRecordingMode,
   getSession,
   setApiBaseUrl,
   setAppBaseUrl,
+  setIncludeMicrophone,
   setRecordingMode,
   setWorkspaceId,
 } from '../../src/lib/storage';
+
+const PAPER_MIC_EMBED_H = 'paper-mic-embed-h' as const;
+if (typeof window !== 'undefined') {
+  window.addEventListener('message', (ev: MessageEvent) => {
+    const d = ev.data;
+    if (!d || d.type !== PAPER_MIC_EMBED_H || typeof d.h !== 'number') {
+      return;
+    }
+    const el =
+      document.getElementById(PAPER_EXT_ROOT_ID) ??
+      document.getElementById(PAPER_INPAGE_HOST_ID)?.shadowRoot?.getElementById(PAPER_EXT_ROOT_ID);
+    if (el == null) {
+      return;
+    }
+    const frame = el.querySelector<HTMLIFrameElement>('#paperMicPrimerFrame');
+    if (frame == null || ev.source !== frame.contentWindow) {
+      return;
+    }
+    const h = Math.min(240, Math.max(32, Math.ceil(d.h)));
+    frame.style.height = `${h}px`;
+  });
+}
+
+function micGrantEmbedUrl(): string {
+  return chrome.runtime.getURL('app/mic-grant/embed.html');
+}
+
+function openUrlInNewTab(url: string): void {
+  void chrome.runtime.sendMessage({ type: PAPER_MESSAGE.OPEN_URL_IN_NEW_TAB, url });
+}
 
 function getRoot(): HTMLElement {
   const el =
@@ -51,12 +85,32 @@ const IC = {
 
 let capturePoll: ReturnType<typeof setInterval> | undefined;
 
+/** Fired from stop (delayed leave) or cleared when capture UI is re-applied. */
+let captureFlowTimer: ReturnType<typeof setTimeout> | undefined;
+
 function clearCapturePoll(): void {
   if (!capturePoll) {
     return;
   }
   clearInterval(capturePoll);
   capturePoll = undefined;
+}
+
+function clearCaptureFlowTimer(): void {
+  if (captureFlowTimer) {
+    clearTimeout(captureFlowTimer);
+    captureFlowTimer = undefined;
+  }
+}
+
+/** Always target the current `#go` node — `goBtn` in a prior `renderReady` can be detached after `render()`. */
+function setGoCtaLabelText(text: string) {
+  const last = getRoot()
+    .querySelector<HTMLButtonElement>('#go')
+    ?.querySelector<HTMLSpanElement>('span:last-child');
+  if (last) {
+    last.textContent = text;
+  }
 }
 
 function formatElapsed(startedAt: number): string {
@@ -80,7 +134,13 @@ function formatRecorderDate(date: Date = new Date()): string {
   }
 }
 
-function startCapturePort(mode: RecordingMode, tabId?: number): Promise<{ ok: boolean; error?: string }> {
+async function startCapturePort(
+  mode: RecordingMode,
+  tabId: number | undefined,
+  includeMicrophone: boolean | undefined,
+  displayTitle = ''
+): Promise<{ ok: boolean; error?: string }> {
+  const inc = includeMicrophone ?? (await getIncludeMicrophone());
   return new Promise((resolve, reject) => {
     const port = chrome.runtime.connect({ name: 'paper-capture' });
     let settled = false;
@@ -129,6 +189,8 @@ function startCapturePort(mode: RecordingMode, tabId?: number): Promise<{ ok: bo
       type: PAPER_MESSAGE.START_CAPTURE,
       mode,
       tabId,
+      includeMicrophone: inc,
+      displayTitle,
     });
   });
 }
@@ -276,25 +338,46 @@ function attachHostDragHandle(handle: HTMLElement, opts?: { clickThreshold?: num
   });
 }
 
-function modeTabsHtml(active: RecordingMode, context: 'choose' | 'ready'): string {
+function modeTabsHtml(active: RecordingMode): string {
   const vCls = active === 'video' ? 'paper-cap-tab is-on' : 'paper-cap-tab';
   const aCls = active === 'audio' ? 'paper-cap-tab is-on' : 'paper-cap-tab';
-  const d = context === 'choose' ? 'data-choose' : 'data-switch';
   return `
     <div class="paper-cap-tabs" role="tablist" aria-label="Capture type">
-      <button type="button" class="${vCls}" role="tab" ${d}="video" aria-selected="${active === 'video'}" title="Video + audio (tab)">${IC.videoCam}</button>
-      <button type="button" class="${aCls}" role="tab" ${d}="audio" aria-selected="${active === 'audio'}" title="Audio only">${IC.audio}</button>
+      <button type="button" class="${vCls}" role="tab" data-switch="video" aria-selected="${active === 'video'}" title="Video + audio (tab)">${IC.videoCam}</button>
+      <button type="button" class="${aCls}" role="tab" data-switch="audio" aria-selected="${active === 'audio'}" title="Audio only">${IC.audio}</button>
     </div>`;
+}
+
+function micRadioGroupHtml(micOn: boolean, extMicPrimed: boolean, embedSrc: string): string {
+  const primer =
+    micOn && !extMicPrimed
+      ? `<div class="paper-mic-primer-wrap">
+  <p class="paper-cap-hint paper-mic-primer-hint">One-time: click below so Chrome can allow the microphone for Paper (same window — no new tab). Chrome will show its permission bar here.</p>
+  <iframe class="paper-mic-primer-iframe" id="paperMicPrimerFrame" title="Enable Paper microphone" allow="microphone" src="${embedSrc}"></iframe>
+</div>`
+      : '';
+  return `<div class="paper-mic-radios" id="micRadios" role="radiogroup" aria-label="Microphone">
+  <p class="paper-mic-rad-kicker">Microphone</p>
+  <label class="paper-mic-rad-row">
+    <input type="radio" name="paperMic" value="off" ${micOn ? '' : 'checked'} />
+    <span>Tab or system sound only</span>
+  </label>
+  <label class="paper-mic-rad-row">
+    <input type="radio" name="paperMic" value="on" ${micOn ? 'checked' : ''} />
+    <span>Also include my microphone (mixed with tab or system sound)</span>
+  </label>
+  ${primer}
+</div>`;
 }
 
 function renderSignIn(): void {
   clearCapturePoll();
   const wrap = el(`
-    <div class="paper-shell">
-      <p class="paper-kicker">Step 1 · ${paperUiCopy.name}</p>
-      <h1 class="paper-title">Sign in</h1>
-      <p class="paper-lead">Use the same login as the website (email code, Google, or GitHub). A new tab will open — complete sign-in there, then return here.</p>
-      <button type="button" class="paper-btn" id="openLogin">Sign in in browser</button>
+    <div class="paper-shell paper-shell--signin">
+      <div class="paper-signin-logo" aria-label="${paperUiCopy.name}">${paperUiCopy.name}</div>
+      <h1 class="paper-title">Continue with your account</h1>
+      <p class="paper-lead">${paperUiCopy.tagline} Record this tab to capture the meeting, then get a transcript and summary in your workspace once you’re signed in.</p>
+      <button type="button" class="paper-btn paper-btn--primary paper-signin-cta" id="openLogin">Continue in your browser</button>
       <details class="paper-dev-details" style="margin-top:12px">
         <summary class="paper-hint" style="cursor:pointer">Advanced (local dev URLs)</summary>
         <div class="paper-field-stack" style="margin-top:8px">
@@ -323,11 +406,10 @@ function renderSignIn(): void {
   });
 }
 
-function bindModeTabs(wrap: HTMLElement, context: 'choose' | 'ready'): void {
-  const attr = context === 'choose' ? 'data-choose' : 'data-switch';
-  wrap.querySelectorAll(`[${attr}]`).forEach((b) => {
+function bindModeTabs(wrap: HTMLElement): void {
+  wrap.querySelectorAll('[data-switch]').forEach((b) => {
     b.addEventListener('click', async () => {
-      const m = (b as HTMLElement).getAttribute(attr);
+      const m = (b as HTMLElement).getAttribute('data-switch');
       if (!m) return;
       const mode = recordingModeSchema.parse(m);
       await setRecordingMode(mode);
@@ -336,55 +418,12 @@ function bindModeTabs(wrap: HTMLElement, context: 'choose' | 'ready'): void {
   });
 }
 
-function renderChooseMode(): void {
+async function renderReady(mode: RecordingMode): Promise<void> {
   clearCapturePoll();
-  const active: RecordingMode = 'video';
-  const wrap = el(`
-    <div class="paper-popup-layout">
-      <div class="paper-popup-main">
-        <header class="paper-cap-header">
-          ${modeTabsHtml(active, 'choose')}
-        </header>
-        <div class="paper-cap-stack">
-          <p class="paper-kicker">Step 2 · Capture</p>
-          <h1 class="paper-title">Choose capture mode</h1>
-          <p class="paper-cap-hint">Choose how ${paperUiCopy.name} captures the meeting.</p>
-          <button type="button" class="paper-cap-pill" data-pick="video">
-            <span class="paper-cap-pill-ico" aria-hidden="true">${IC.videoCam}</span>
-            <span>Video + audio</span>
-          </button>
-          <button type="button" class="paper-cap-pill" data-pick="audio">
-            <span class="paper-cap-pill-ico" aria-hidden="true">${IC.audio}</span>
-            <span>Audio only</span>
-          </button>
-          <p class="paper-cap-status paper-cap-status--ok" id="st"></p>
-          <p class="paper-cap-status paper-cap-status--err" id="er"></p>
-          <button type="button" class="paper-cap-subtlebtn" id="capClose" data-paper-close title="Close">
-            <span>Close</span>
-          </button>
-        </div>
-      </div>
-    </div>
-  `);
-  getRoot().replaceChildren(wrap);
-  wireClose(wrap);
-  wrap.querySelectorAll('[data-pick]').forEach((b) => {
-    b.addEventListener('click', async () => {
-      const p = (b as HTMLElement).getAttribute('data-pick');
-      const mode = recordingModeSchema.parse(p);
-      await setRecordingMode(mode);
-      await render();
-    });
-  });
-  bindModeTabs(wrap, 'choose');
-}
-
-function renderReady(mode: RecordingMode): void {
-  clearCapturePoll();
-  const hint =
-    mode === 'video'
-      ? 'Capture this tab right now, or pick a different one below.'
-      : 'Capture audio from this tab right now, or pick a different one below.';
+  /* Avoid a previous mount's setTimeout(leave) mutating a detached #go; clear before replaceChildren. */
+  clearCaptureFlowTimer();
+  const includeMic = await getIncludeMicrophone();
+  const extMicPrimed = await getExtMicPrimer();
   const ctaLabel = mode === 'video' ? 'Record this tab' : 'Record this tab (audio)';
   const recorderModeLabel = mode === 'video' ? 'Video + audio' : 'Audio only';
   const wrap = el(`
@@ -393,7 +432,7 @@ function renderReady(mode: RecordingMode): void {
         <header class="paper-cap-header paper-cap-header--ready" id="topHeader">
           <div class="paper-cap-brand" aria-label="Paper">Paper</div>
           <div class="paper-cap-header-actions">
-            ${modeTabsHtml(mode, 'ready')}
+            ${modeTabsHtml(mode)}
             <button type="button" class="paper-cap-iconbtn paper-cap-headclose" id="headClose" hidden title="Collapse to dock" aria-label="Collapse to dock">
               ${IC.x}
             </button>
@@ -402,9 +441,21 @@ function renderReady(mode: RecordingMode): void {
         <section class="paper-cap-idle" id="idleView">
           <div class="paper-cap-stack">
             <h1 class="paper-title">Capture a meeting</h1>
-            <p class="paper-cap-hint">${hint}</p>
-            <div class="paper-source-list" id="sources"></div>
+            <div class="paper-title-field" id="paperTitleField">
+              <label class="paper-label" for="recordingTitle">Title</label>
+              <input
+                class="paper-input"
+                type="text"
+                id="recordingTitle"
+                name="recordingTitle"
+                maxlength="512"
+                placeholder="Leave empty to be auto-generated"
+                spellcheck="true"
+                autocomplete="off"
+              />
+            </div>
             <div class="paper-cap-status" id="status" aria-live="polite"></div>
+            ${micRadioGroupHtml(includeMic, extMicPrimed, micGrantEmbedUrl())}
             <button type="button" class="paper-cap-pill paper-cap-pill--primary" id="go">
               <span class="paper-cap-pill-ico">${mode === 'video' ? IC.videoCam : IC.audio}</span>
               <span>${ctaLabel}</span>
@@ -445,7 +496,10 @@ function renderReady(mode: RecordingMode): void {
           <div class="paper-recorder-statusrail">
             <div class="paper-recorder-pill">
               <span class="paper-recorder-pill-label">State</span>
-              <span class="paper-recorder-pill-value" id="recState">Recording live</span>
+              <span class="paper-recorder-pill-value paper-recorder-pill-value--state" id="recStateRow">
+                <span class="paper-recstate-spin" id="recStateSpin" hidden aria-hidden="true"></span>
+                <span id="recState">Recording live</span>
+              </span>
             </div>
             <div class="paper-recorder-pill">
               <span class="paper-recorder-pill-label">Capture</span>
@@ -467,7 +521,8 @@ function renderReady(mode: RecordingMode): void {
   const recordingView = wrap.querySelector('#recordingView') as HTMLElement;
   const status = wrap.querySelector('#status') as HTMLElement;
   const stopBtn = wrap.querySelector('#stop') as HTMLButtonElement;
-  const sources = wrap.querySelector('#sources') as HTMLElement;
+  const recStateSpin = wrap.querySelector('#recStateSpin') as HTMLElement;
+  const titleInput = wrap.querySelector('#recordingTitle') as HTMLInputElement;
   const openRecordingBtn = wrap.querySelector('#openRecording') as HTMLButtonElement;
   const goBtn = wrap.querySelector('#go') as HTMLButtonElement;
   const recTimer = wrap.querySelector('#recTimer') as HTMLElement;
@@ -479,7 +534,6 @@ function renderReady(mode: RecordingMode): void {
   const dock = wrap.querySelector('#paperDock') as HTMLButtonElement;
   const root = getRoot();
   let activeRecordingUrl: string | undefined;
-  let finishTimeout: ReturnType<typeof setTimeout> | undefined;
   let startInFlight = false;
   let collapsed = false;
   recDate.textContent = formatRecorderDate();
@@ -487,10 +541,11 @@ function renderReady(mode: RecordingMode): void {
   const setIdleLocked = (locked: boolean) => {
     idleView.classList.toggle('paper-cap-idle--locked', locked);
     goBtn.disabled = locked;
-    wrap.querySelectorAll<HTMLButtonElement>('.paper-source-btn').forEach((b) => {
+    titleInput.disabled = locked;
+    wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
       b.disabled = locked;
     });
-    wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
+    wrap.querySelectorAll<HTMLInputElement>('input[name="paperMic"]').forEach((b) => {
       b.disabled = locked;
     });
   };
@@ -517,7 +572,13 @@ function renderReady(mode: RecordingMode): void {
     setInPageDockMode(false);
   };
 
-  bindModeTabs(wrap, 'ready');
+  bindModeTabs(wrap);
+  wrap.querySelectorAll<HTMLInputElement>('input[name="paperMic"]').forEach((rad) => {
+    rad.addEventListener('change', async () => {
+      const on = (wrap.querySelector('input[name="paperMic"]:checked') as HTMLInputElement | null)?.value === 'on';
+      await setIncludeMicrophone(on);
+    });
+  });
 
   /**
    * The three-dot is a dual-purpose control: drag to move the popup, tap to toggle the
@@ -545,7 +606,7 @@ function renderReady(mode: RecordingMode): void {
     if (!activeRecordingUrl) {
       return;
     }
-    void chrome.tabs.create({ url: activeRecordingUrl });
+    openUrlInNewTab(activeRecordingUrl);
   });
 
   const setStatus = (kind: 'info' | 'error', message: string) => {
@@ -599,6 +660,15 @@ function renderReady(mode: RecordingMode): void {
         message: 'The Paper API is unreachable. Start the worker (e.g. `bun run dev` in apps/workers) and try again.',
       };
     }
+    if (
+      /Permission dismissed|NotAllowed|microphone is unavailable|mic is unavailable|NotReadableError/i.test(raw)
+    ) {
+      return {
+        kind: 'error',
+        message:
+          'Microphone was blocked or unavailable. If the mic is on in Paper, use “Enable microphone” in the Microphone section, allow Chrome when it asks, then try Record again.',
+      };
+    }
     if (raw === 'Capture start was interrupted.') {
       return {
         kind: 'error',
@@ -618,12 +688,10 @@ function renderReady(mode: RecordingMode): void {
       if (typeof startedAt === 'number') {
         recTimer.textContent = formatElapsed(startedAt);
       }
+      recStateSpin.hidden = true;
       return;
     }
-    if (finishTimeout) {
-      clearTimeout(finishTimeout);
-      finishTimeout = undefined;
-    }
+    clearCaptureFlowTimer();
     activeRecordingUrl = recordingPageUrl ?? activeRecordingUrl;
     openRecordingBtn.disabled = !activeRecordingUrl;
     recordingView.dataset.phase = 'recording';
@@ -639,6 +707,7 @@ function renderReady(mode: RecordingMode): void {
     stopBtn.disabled = false;
     recTimer.textContent = startedAt ? formatElapsed(startedAt) : '00:00';
     recState.textContent = 'Recording live';
+    recStateSpin.hidden = true;
     recProgress.textContent = 'Background capture active';
     setStatus('info', '');
     if (animate) {
@@ -655,10 +724,7 @@ function renderReady(mode: RecordingMode): void {
     }
   };
   const leaveCaptureState = () => {
-    if (finishTimeout) {
-      clearTimeout(finishTimeout);
-      finishTimeout = undefined;
-    }
+    clearCaptureFlowTimer();
     if (collapsed) {
       expandFromDock();
     }
@@ -676,7 +742,9 @@ function renderReady(mode: RecordingMode): void {
     stopBtn.disabled = false;
     recTimer.textContent = '00:00';
     recState.textContent = 'Recording live';
+    recStateSpin.hidden = true;
     recProgress.textContent = 'Background capture active';
+    setGoCtaLabelText(ctaLabel);
   };
   const syncCaptureState = async (): Promise<boolean> => {
     try {
@@ -702,6 +770,7 @@ function renderReady(mode: RecordingMode): void {
     recordingView.dataset.phase = 'finishing';
     stopBtn.disabled = true;
     recState.textContent = 'Wrapping up';
+    recStateSpin.hidden = false;
     recProgress.textContent = 'Finishing upload';
     try {
       const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE })) as
@@ -712,31 +781,42 @@ function renderReady(mode: RecordingMode): void {
         const out = normalizeCaptureError(r.error ?? 'Upload did not complete');
         recordingView.dataset.phase = 'recording';
         stopBtn.disabled = false;
+        recStateSpin.hidden = true;
         setStatus(out.kind, out.message);
         return;
       }
       setStatus('info', 'Your recording is saved. Opening the recording page.');
-      finishTimeout = setTimeout(() => {
+      recStateSpin.hidden = true;
+      captureFlowTimer = setTimeout(() => {
         leaveCaptureState();
       }, 1400);
     } catch (e) {
       const out = normalizeCaptureError(e);
       recordingView.dataset.phase = 'recording';
       stopBtn.disabled = false;
+      recStateSpin.hidden = true;
       setStatus(out.kind, out.message);
     }
   });
-  const start = async (tabId?: number) => {
+  const start = async () => {
     if (startInFlight || root.classList.contains('paper--recording')) {
+      return;
+    }
+    const wantMic = await getIncludeMicrophone();
+    if (wantMic && !(await getExtMicPrimer())) {
+      setStatus(
+        'error',
+        'Use “Enable microphone” in the Microphone section above, allow Chrome when it asks, then click Record again.'
+      );
       return;
     }
     startInFlight = true;
     setStatus('info', '');
     setIdleLocked(true);
-    goBtn.querySelector('span:last-child')!.textContent = 'Starting recording...';
+    setGoCtaLabelText('Starting recording...');
     clearCapturePoll();
     try {
-      const r = await startCapturePort(mode, tabId);
+      const r = await startCapturePort(mode, undefined, wantMic, titleInput.value);
       if (r?.ok) {
         applyCaptureState(undefined, undefined, { animate: true });
         capturePoll = setInterval(() => {
@@ -756,34 +836,12 @@ function renderReady(mode: RecordingMode): void {
       startInFlight = false;
       if (!root.classList.contains('paper--recording')) {
         setIdleLocked(false);
-        goBtn.querySelector('span:last-child')!.textContent = ctaLabel;
+        setGoCtaLabelText(ctaLabel);
       }
     }
   };
   wrap.querySelector('#go')?.addEventListener('click', () => {
     void start();
-  });
-  void chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_CAPTURE_SOURCES }).then((r) => {
-    if (!r?.ok || !Array.isArray(r.sources) || r.sources.length < 1) {
-      sources.innerHTML = '<p class="paper-cap-hint">No likely meeting tabs found. Use the native picker below.</p>';
-      return;
-    }
-    sources.replaceChildren(
-      ...r.sources.map((s: { id: number; title: string; url: string }) => {
-        const b = el(`
-          <button type="button" class="paper-source-btn">
-            <span class="paper-source-title"></span>
-            <span class="paper-source-url"></span>
-          </button>
-        `) as HTMLButtonElement;
-        (b.querySelector('.paper-source-title') as HTMLElement).textContent = s.title;
-        (b.querySelector('.paper-source-url') as HTMLElement).textContent = new URL(s.url).host;
-        b.addEventListener('click', () => {
-          void start(s.id);
-        });
-        return b;
-      })
-    );
   });
   void syncCaptureState().then((capturing) => {
     if (!capturing || capturePoll) {
@@ -804,12 +862,12 @@ async function render(): Promise<void> {
   if (session.workspaceId) {
     await setWorkspaceId(session.workspaceId);
   }
-  const mode = await getRecordingMode();
+  let mode = await getRecordingMode();
   if (!mode) {
-    renderChooseMode();
-    return;
+    await setRecordingMode('video');
+    mode = 'video';
   }
-  renderReady(mode);
+  await renderReady(mode);
 }
 
 function watchSessionRerender(): void {
@@ -817,7 +875,7 @@ function watchSessionRerender(): void {
     return;
   }
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes[PAPER_SESSION_KEY]) {
+    if (area === 'local' && (changes[PAPER_SESSION_KEY] || changes[PAPER_EXT_MIC_PRIMER_KEY])) {
       void render();
     }
   });

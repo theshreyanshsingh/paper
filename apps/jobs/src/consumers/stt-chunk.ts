@@ -10,35 +10,39 @@ export async function processSttMessage(ev: TranscribeEvent, ctx: { redis: Redis
     return;
   }
 
-  const [segment] = await transcribeSource({ kind: 'object', r2ObjectKey: ev.r2ObjectKey });
-  if (!segment) {
+  const segments = await transcribeSource({ kind: 'object', r2ObjectKey: ev.r2ObjectKey });
+  if (segments.length === 0) {
     console.log('[stt] no transcript segments emitted', ev.meetingId);
     return;
   }
-  const r = await fetch(
-    `${base}/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/meetings/${encodeURIComponent(ev.meetingId)}/segments`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
-      body: JSON.stringify(segment),
+  for (const segment of segments) {
+    const r = await fetch(
+      `${base}/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/meetings/${encodeURIComponent(
+        ev.meetingId
+      )}/segments`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
+        body: JSON.stringify(segment),
+      }
+    );
+    if (!r.ok) {
+      console.error('[stt] Worker segment append failed', r.status, await r.text());
+      return;
     }
-  );
-  if (!r.ok) {
-    console.error('[stt] Worker segment append failed', r.status, await r.text());
-    return;
+    const row = (await r.json()) as { id: string; sequence: number; text: string; startMs?: number; endMs?: number };
+    const embedPayload = {
+      type: 'embedding.queued' as const,
+      workspaceId: ev.workspaceId,
+      meetingId: ev.meetingId,
+      segmentId: row.id,
+      idempotencyKey: `embed-${row.id}`,
+      segmentText: row.text,
+      startMs: row.startMs ?? 0,
+      endMs: row.endMs ?? 1500,
+      occurredAt: new Date().toISOString(),
+    };
+    await ctx.redis.lpush('paper:queue:embedding', JSON.stringify(embedPayload));
+    console.log('[stt] segment written + embed queued', ev.meetingId, row.id);
   }
-  const row = (await r.json()) as { id: string; sequence: number; text: string; startMs?: number; endMs?: number };
-  const embedPayload = {
-    type: 'embedding.queued' as const,
-    workspaceId: ev.workspaceId,
-    meetingId: ev.meetingId,
-    segmentId: row.id,
-    idempotencyKey: `embed-${row.id}`,
-    segmentText: row.text,
-    startMs: row.startMs ?? 0,
-    endMs: row.endMs ?? 1500,
-    occurredAt: new Date().toISOString(),
-  };
-  await ctx.redis.lpush('paper:queue:embedding', JSON.stringify(embedPayload));
-  console.log('[stt] segment written + embed queued', ev.meetingId, row.id);
 }

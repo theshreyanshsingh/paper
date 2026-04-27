@@ -1,5 +1,7 @@
 export type RecordingListItem = {
   id: string;
+  /** Recording’s workspace (set by list API); use for URLs when it differs from the current shell workspace. */
+  workspaceId?: string;
   title: string | null;
   sourceTabTitle: string | null;
   sourceUrl: string | null;
@@ -9,12 +11,40 @@ export type RecordingListItem = {
   uploadedParts: number;
   startedAt: number | null;
   endedAt: number | null;
+  /** Wall-clock length in seconds (endedAt − startedAt) when both are set. */
+  durationSec: number | null;
   createdAt: number;
+  /** R2 object key for merged full `full.webm` (worker concat); null until merge finishes. */
+  mergedR2Key: string | null;
+  /** Unix seconds when merged object was written. */
+  mergedAt: number | null;
   transcriptSegmentCount: number;
+  /** Last STT segment end time (ms); speech length for duration labels when present. */
+  transcriptEndMs: number | null;
+  /** Distinct non-empty `speaker_label` values from transcript segments (for filters). */
+  speakerLabels: string[];
+  /** Workspace member who captured the recording (`scope: 'shared'` lists). */
+  recordedByName: string | null;
+  recordedByEmail: string | null;
 };
 
-export type RecordingLookup = Omit<RecordingListItem, 'transcriptSegmentCount'> & {
+export type RecordingLookup = Omit<
+  RecordingListItem,
+  'transcriptSegmentCount' | 'transcriptEndMs' | 'speakerLabels' | 'recordedByName' | 'recordedByEmail'
+> & {
   r2Prefix: string | null;
+  /** False when the viewer is a workspace member but not the recorder (read-only). */
+  canMutateRecording: boolean;
+  recordedByName: string | null;
+  recordedByEmail: string | null;
+  /** Set when merge failed in the worker (ops/debug). */
+  mergeError?: string | null;
+  /** User-edited summary (markdown); when null, UI uses AI or transcript-derived text. */
+  summaryMarkdown?: string | null;
+  /** Jobs: full STT as raw markdown. */
+  transcriptMarkdown?: string | null;
+  /** Jobs: Fireflies-style meeting notes (raw markdown). */
+  aiSummaryMarkdown?: string | null;
   transcriptSegments: Array<{
     id: string;
     sequence: number;
@@ -57,6 +87,7 @@ export async function listWorkspaceRecordings(input: {
   webUserId: string;
   workspaceId: string;
   limit?: number;
+  scope?: 'mine' | 'shared';
 }): Promise<RecordingListItem[]> {
   const data = await postInternal<{ recordings: RecordingListItem[] }>('/v1/internal/recording/list', input);
   return data.recordings;
@@ -68,4 +99,59 @@ export async function lookupWorkspaceRecording(input: {
   recordingId: string;
 }): Promise<RecordingLookup> {
   return postInternal<RecordingLookup>('/v1/internal/recording/lookup', input);
+}
+
+export async function updateWorkspaceRecordingSummary(input: {
+  webUserId: string;
+  workspaceId: string;
+  recordingId: string;
+  summaryMarkdown: string;
+}): Promise<{ ok: boolean }> {
+  return postInternal<{ ok: boolean }>('/v1/internal/recording/update-summary', input);
+}
+
+export async function updateWorkspaceRecordingTitle(input: {
+  webUserId: string;
+  workspaceId: string;
+  recordingId: string;
+  title: string;
+}): Promise<{ ok: boolean }> {
+  return postInternal<{ ok: boolean }>('/v1/internal/recording/update-title', input);
+}
+
+export async function deleteWorkspaceRecordings(input: {
+  webUserId: string;
+  workspaceId: string;
+  recordingIds: string[];
+}): Promise<{ ok: boolean }> {
+  return postInternal<{ ok: boolean }>('/v1/internal/recording/delete', input);
+}
+
+export async function shareWorkspaceRecordingWithMembers(input: {
+  webUserId: string;
+  workspaceId: string;
+  recordingId: string;
+  /** NextAuth user ids and/or D1 user ids (team snapshot `member.userId`). */
+  sharedWithUserIds: string[];
+}): Promise<{ ok: boolean }> {
+  return postInternal<{ ok: boolean }>('/v1/internal/recording/share', input);
+}
+
+export type RecordingShareRecipient = {
+  /** D1 user id (matches `WorkspaceTeamMember.userId`). */
+  userId: string;
+  email: string;
+  name: string | null;
+};
+
+export async function listRecordingShareRecipients(input: {
+  webUserId: string;
+  workspaceId: string;
+  recordingId: string;
+}): Promise<RecordingShareRecipient[]> {
+  const data = await postInternal<{ sharedWith: RecordingShareRecipient[] }>(
+    '/v1/internal/recording/list-shares',
+    input
+  );
+  return data.sharedWith;
 }

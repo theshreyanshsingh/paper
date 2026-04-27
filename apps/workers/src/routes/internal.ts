@@ -1,14 +1,46 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { parseDomainEvent } from '@paper/shared';
+import { parseDomainEvent, recordingTranscriptionRequestedSchema } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
 import { sendAuthEmail } from '../lib/auth-email';
+import { sendWorkspaceInviteEmail, workspaceInviteAcceptUrl } from '../lib/workspace-email';
+import { sendRecordingSummaryReadyEmail } from '../lib/recording-ready-email';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
-import { putR2Object } from '../lib/r2-put';
+import { deleteR2Object, getR2Object, hasWritableR2Storage, putR2Object } from '../lib/r2-put';
 import type { PaperBindings } from '../types';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
+
+function recordingWallDurationSec(
+  startedAt: number | null,
+  endedAt: number | null
+): number | null {
+  if (startedAt == null || endedAt == null || endedAt < startedAt) {
+    return null;
+  }
+  return endedAt - startedAt;
+}
+
+/** Recorder, or a teammate with an explicit row in `recording_shares`. */
+async function viewerCanAccessWorkspaceRecording(
+  db: NonNullable<PaperBindings['DB']>,
+  workspaceId: string,
+  recordingId: string,
+  recordingOwnerD1UserId: string,
+  viewerD1UserId: string
+): Promise<boolean> {
+  if (recordingOwnerD1UserId === viewerD1UserId) return true;
+  const row = await db
+    .prepare(
+      `SELECT 1 AS ok FROM recording_shares
+       WHERE recording_id = ?1 AND shared_with_user_id = ?2 AND workspace_id = ?3
+       LIMIT 1`
+    )
+    .bind(recordingId, viewerD1UserId, workspaceId)
+    .first<{ ok: number }>();
+  return row != null;
+}
 
 const ensureUserBodySchema = z.object({
   webUserId: z.string().min(1).max(128),
@@ -187,6 +219,12 @@ app.put('/r2/:key{.+}', requireInternal, async (c) => {
 const completeSttBody = z.object({
   recordingId: z.string().min(1),
   at: z.number().int().optional(),
+  /** When the row has no user-provided title, set from the start of the transcript. */
+  suggestedTitle: z.string().max(512).optional(),
+  /** Raw markdown: full transcript from STT (jobs). */
+  transcriptMarkdown: z.string().max(2_000_000).optional(),
+  /** Raw markdown: Fireflies-style AI meeting notes (jobs). */
+  aiSummaryMarkdown: z.string().max(2_000_000).optional(),
 });
 
 /** Jobs: mark recording as ready after STT has written segments. */
@@ -200,10 +238,58 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
     return c.json({ error: p.error.flatten() }, 400);
   }
   const at = p.data.at ?? Math.floor(Date.now() / 1000);
-  await c.env.DB.prepare('UPDATE recordings SET status = ?1, updated_at = ?2 WHERE id = ?3')
-    .bind('ready', at, p.data.recordingId)
+  const t = p.data.suggestedTitle?.trim();
+  const cur = await c.env.DB.prepare(
+    'SELECT transcript_markdown, ai_summary_markdown FROM recordings WHERE id = ?1'
+  )
+    .bind(p.data.recordingId)
+    .first<{ transcript_markdown: string | null; ai_summary_markdown: string | null }>();
+  const nextTranscript =
+    p.data.transcriptMarkdown !== undefined ? p.data.transcriptMarkdown : cur?.transcript_markdown ?? null;
+  const nextAi =
+    p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
+  await c.env.DB.prepare(
+    `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4 WHERE id = ?5`
+  )
+    .bind('ready', at, nextTranscript, nextAi, p.data.recordingId)
     .run();
+  if (t && t.length > 0) {
+    await c.env.DB.prepare(
+      'UPDATE recordings SET title = ?1, updated_at = ?2 WHERE id = ?3 AND (title IS NULL OR TRIM(COALESCE(title, \'\')) = \'\')'
+    )
+      .bind(t.slice(0, 512), at, p.data.recordingId)
+      .run();
+  }
   return c.json({ ok: true });
+});
+
+const recordingReadyEmailBody = z.object({
+  recordingId: z.string().min(1).max(128),
+});
+
+/** Jobs: email the host once that transcript + AI summary are ready (idempotent in DB). */
+app.post('/recording/ready-email', requireInternal, async (c) => {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingReadyEmailBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const r = await sendRecordingSummaryReadyEmail(c.env, { recordingId: p.data.recordingId });
+  if (!r.ok) {
+    if (r.error === 'Not found') {
+      return c.json({ error: r.error }, 404);
+    }
+    if (r.error === 'Recording is not ready') {
+      return c.json({ error: r.error }, 400);
+    }
+    return c.json({ error: r.error }, 502);
+  }
+  return c.json(r);
 });
 
 const recordingLookupBody = z.object({
@@ -216,6 +302,7 @@ const recordingListBody = z.object({
   webUserId: z.string().min(1),
   workspaceId: z.string().min(1),
   limit: z.number().int().min(1).max(100).optional(),
+  scope: z.enum(['mine', 'shared']).optional().default('mine'),
 });
 
 /** Next.js: list recordings for the logged-in web user. */
@@ -240,21 +327,138 @@ app.post('/recording/list', requireInternal, async (c) => {
   if (!map) {
     return c.json({ error: 'User not linked' }, 404);
   }
-  const rows = await c.env.DB.prepare(
-    `SELECT
-       r.id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
+  const d1UserId = map.d1_user_id;
+  const limit = b.limit ?? 50;
+
+  if (b.scope === 'shared') {
+    const member = await c.env.DB.prepare(
+      'SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 LIMIT 1'
+    )
+      .bind(b.workspaceId, d1UserId)
+      .first<{ ok: number }>();
+    if (!member) {
+      return c.json({ error: 'Not a workspace member' }, 403);
+    }
+  }
+
+  const sep = '\u001f';
+  const speakerLabelsFromSubqueryCsv = (csv: string | null): string[] => {
+    const raw = csv?.trim();
+    if (!raw) return [];
+    return raw
+      .split(sep)
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0);
+  };
+
+  if (b.scope === 'shared') {
+    /**
+     * Shared recordings can live in any workspace where the viewer is a member (e.g. team),
+     * while the web shell often opens `/w/{firstMembership}` (personal). Filtering only
+     * `r.workspace_id = URL` hid shares made in other workspaces the same user belongs to.
+     */
+    const sharedRows = await c.env.DB.prepare(
+      `SELECT
+       r.id, r.workspace_id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
        r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.created_at,
-       COUNT(s.id) as transcript_segment_count
+       r.merged_r2_key, r.merged_at,
+       u.name AS owner_name,
+       u.email AS owner_email,
+       COUNT(s.id) as transcript_segment_count,
+       MAX(s.end_ms) as transcript_end_ms,
+       (SELECT group_concat(lbl, char(31)) FROM (
+         SELECT DISTINCT trim(speaker_label) AS lbl
+         FROM recording_transcript_segments s3
+         WHERE s3.recording_id = r.id AND length(trim(coalesce(s3.speaker_label, ''))) > 0
+       )) as speaker_labels_csv
+     FROM recordings r
+     INNER JOIN recording_shares sh ON sh.recording_id = r.id
+       AND sh.shared_with_user_id = ?1
+       AND sh.workspace_id = r.workspace_id
+     LEFT JOIN users u ON u.id = r.user_id
+     LEFT JOIN recording_transcript_segments s ON s.recording_id = r.id
+     WHERE EXISTS (
+       SELECT 1 FROM workspace_members wm
+       WHERE wm.workspace_id = r.workspace_id AND wm.user_id = ?1
+     )
+     GROUP BY r.id, r.workspace_id, r.user_id, u.name, u.email
+     ORDER BY COALESCE(r.started_at, r.created_at) DESC
+     LIMIT ?2`
+    )
+      .bind(d1UserId, limit)
+      .all<{
+        id: string;
+        workspace_id: string;
+        title: string | null;
+        source_tab_title: string | null;
+        source_url: string | null;
+        status: string;
+        capture_mode: string;
+        expected_parts: number | null;
+        uploaded_parts: number;
+        started_at: number | null;
+        ended_at: number | null;
+        created_at: number;
+        merged_r2_key: string | null;
+        merged_at: number | null;
+        owner_name: string | null;
+        owner_email: string | null;
+        transcript_segment_count: number;
+        transcript_end_ms: number | null;
+        speaker_labels_csv: string | null;
+      }>();
+    return c.json({
+      recordings: (sharedRows.results ?? []).map((r) => ({
+        id: r.id,
+        workspaceId: r.workspace_id,
+        title: r.title,
+        sourceTabTitle: r.source_tab_title,
+        sourceUrl: r.source_url,
+        status: r.status,
+        captureMode: r.capture_mode,
+        expectedParts: r.expected_parts,
+        uploadedParts: r.uploaded_parts,
+        startedAt: r.started_at,
+        endedAt: r.ended_at,
+        durationSec: recordingWallDurationSec(r.started_at, r.ended_at),
+        createdAt: r.created_at,
+        mergedR2Key: r.merged_r2_key,
+        mergedAt: r.merged_at,
+        transcriptSegmentCount: r.transcript_segment_count,
+        transcriptEndMs:
+          r.transcript_segment_count > 0 && r.transcript_end_ms != null && r.transcript_end_ms > 0
+            ? r.transcript_end_ms
+            : null,
+        speakerLabels: speakerLabelsFromSubqueryCsv(r.speaker_labels_csv),
+        recordedByName: r.owner_name,
+        recordedByEmail: r.owner_email,
+      })),
+    });
+  }
+
+  const mineRows = await c.env.DB.prepare(
+    `SELECT
+       r.id, r.workspace_id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
+       r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.created_at,
+       r.merged_r2_key, r.merged_at,
+       COUNT(s.id) as transcript_segment_count,
+       MAX(s.end_ms) as transcript_end_ms,
+       (SELECT group_concat(lbl, char(31)) FROM (
+         SELECT DISTINCT trim(speaker_label) AS lbl
+         FROM recording_transcript_segments s3
+         WHERE s3.recording_id = r.id AND length(trim(coalesce(s3.speaker_label, ''))) > 0
+       )) as speaker_labels_csv
      FROM recordings r
      LEFT JOIN recording_transcript_segments s ON s.recording_id = r.id
      WHERE r.workspace_id = ?1 AND r.user_id = ?2
-     GROUP BY r.id
+     GROUP BY r.id, r.workspace_id
      ORDER BY COALESCE(r.started_at, r.created_at) DESC
      LIMIT ?3`
   )
-    .bind(b.workspaceId, map.d1_user_id, b.limit ?? 50)
+    .bind(b.workspaceId, d1UserId, limit)
     .all<{
       id: string;
+      workspace_id: string;
       title: string | null;
       source_tab_title: string | null;
       source_url: string | null;
@@ -265,11 +469,16 @@ app.post('/recording/list', requireInternal, async (c) => {
       started_at: number | null;
       ended_at: number | null;
       created_at: number;
+      merged_r2_key: string | null;
+      merged_at: number | null;
       transcript_segment_count: number;
+      transcript_end_ms: number | null;
+      speaker_labels_csv: string | null;
     }>();
   return c.json({
-    recordings: (rows.results ?? []).map((r) => ({
+    recordings: (mineRows.results ?? []).map((r) => ({
       id: r.id,
+      workspaceId: r.workspace_id,
       title: r.title,
       sourceTabTitle: r.source_tab_title,
       sourceUrl: r.source_url,
@@ -279,8 +488,18 @@ app.post('/recording/list', requireInternal, async (c) => {
       uploadedParts: r.uploaded_parts,
       startedAt: r.started_at,
       endedAt: r.ended_at,
+      durationSec: recordingWallDurationSec(r.started_at, r.ended_at),
       createdAt: r.created_at,
+      mergedR2Key: r.merged_r2_key,
+      mergedAt: r.merged_at,
       transcriptSegmentCount: r.transcript_segment_count,
+      transcriptEndMs:
+        r.transcript_segment_count > 0 && r.transcript_end_ms != null && r.transcript_end_ms > 0
+          ? r.transcript_end_ms
+          : null,
+      speakerLabels: speakerLabelsFromSubqueryCsv(r.speaker_labels_csv),
+      recordedByName: null,
+      recordedByEmail: null,
     })),
   });
 });
@@ -308,7 +527,11 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const r = await c.env.DB.prepare(
-    'SELECT id, user_id, title, source_tab_title, source_url, status, r2_prefix, expected_parts, uploaded_parts, started_at, ended_at, capture_mode, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    `SELECT r.id, r.user_id, r.title, r.source_tab_title, r.source_url, r.status, r.r2_prefix, r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.capture_mode, r.created_at, r.summary_markdown, r.transcript_markdown, r.ai_summary_markdown, r.merged_r2_key, r.merged_at, r.merge_error,
+            u.name AS owner_name, u.email AS owner_email
+     FROM recordings r
+     LEFT JOIN users u ON u.id = r.user_id
+     WHERE r.id = ?1 AND r.workspace_id = ?2`
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{
@@ -325,10 +548,29 @@ app.post('/recording/lookup', requireInternal, async (c) => {
       ended_at: number | null;
       capture_mode: string;
       created_at: number;
+      summary_markdown: string | null;
+      transcript_markdown: string | null;
+      ai_summary_markdown: string | null;
+      merged_r2_key: string | null;
+      merged_at: number | null;
+      merge_error: string | null;
+      owner_name: string | null;
+      owner_email: string | null;
     }>();
-  if (!r || r.user_id !== map.d1_user_id) {
+  if (!r) {
     return c.json({ error: 'Not found' }, 404);
   }
+  const allowed = await viewerCanAccessWorkspaceRecording(
+    c.env.DB,
+    b.workspaceId,
+    r.id,
+    r.user_id,
+    map.d1_user_id
+  );
+  if (!allowed) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const canMutateRecording = r.user_id === map.d1_user_id;
   const segments = await c.env.DB.prepare(
     `SELECT id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at
      FROM recording_transcript_segments
@@ -358,8 +600,18 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     uploadedParts: r.uploaded_parts,
     startedAt: r.started_at,
     endedAt: r.ended_at,
+    durationSec: recordingWallDurationSec(r.started_at, r.ended_at),
     captureMode: r.capture_mode,
     createdAt: r.created_at,
+    summaryMarkdown: r.summary_markdown,
+    transcriptMarkdown: r.transcript_markdown,
+    aiSummaryMarkdown: r.ai_summary_markdown,
+    mergedR2Key: r.merged_r2_key,
+    mergedAt: r.merged_at,
+    mergeError: r.merge_error,
+    canMutateRecording,
+    recordedByName: r.owner_name,
+    recordedByEmail: r.owner_email,
     transcriptSegments: (segments.results ?? []).map((s) => ({
       id: s.id,
       sequence: s.sequence,
@@ -371,6 +623,1178 @@ app.post('/recording/lookup', requireInternal, async (c) => {
       createdAt: s.created_at,
     })),
   });
+});
+
+const recordingUpdateSummaryBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+  summaryMarkdown: z.string().max(200_000),
+});
+
+/** Web: persist user-edited summary markdown on a recording. */
+app.post('/recording/update-summary', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingUpdateSummaryBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{ id: string; user_id: string; status: string }>();
+  if (!rec || rec.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (rec.status === 'uploading') {
+    return c.json({ error: 'Recording is still uploading' }, 409);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    'UPDATE recordings SET summary_markdown = ?1, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+  )
+    .bind(b.summaryMarkdown, now, b.recordingId, b.workspaceId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const recordingUpdateTitleBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+  title: z.string().min(1).max(512),
+});
+
+/** Web: set display title on a recording. */
+app.post('/recording/update-title', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingUpdateTitleBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{ id: string; user_id: string }>();
+  if (!rec || rec.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const title = b.title.trim();
+  await c.env.DB.prepare(
+    'UPDATE recordings SET title = ?1, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+  )
+    .bind(title, now, b.recordingId, b.workspaceId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const recordingDeleteBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingIds: z.array(z.string().min(1)).min(1).max(50),
+});
+
+/** Web: delete recordings (D1 cascade + R2 parts). */
+app.post('/recording/delete', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingDeleteBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const d1UserId = map.d1_user_id;
+  for (const recordingId of b.recordingIds) {
+    const rec = await c.env.DB.prepare(
+      'SELECT id, merged_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2 AND user_id = ?3'
+    )
+      .bind(recordingId, b.workspaceId, d1UserId)
+      .first<{ id: string; merged_r2_key: string | null }>();
+    if (!rec) continue;
+    const parts = await c.env.DB.prepare('SELECT r2_key FROM recording_parts WHERE recording_id = ?1')
+      .bind(recordingId)
+      .all<{ r2_key: string }>();
+    for (const row of parts.results ?? []) {
+      try {
+        await deleteR2Object(c.env, row.r2_key);
+      } catch {
+        /* best-effort */
+      }
+    }
+    if (rec.merged_r2_key) {
+      try {
+        await deleteR2Object(c.env, rec.merged_r2_key);
+      } catch {
+        /* best-effort */
+      }
+    }
+    await c.env.DB.prepare('DELETE FROM recordings WHERE id = ?1').bind(recordingId).run();
+  }
+  return c.json({ ok: true });
+});
+
+const recordingShareBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+  sharedWithUserIds: z.array(z.string().min(1)).max(50),
+});
+
+/** Web: grant workspace teammates access to a recording (appears in their "Shared with me"). */
+app.post('/recording/share', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingShareBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{ id: string; user_id: string }>();
+  if (!rec || rec.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const seen = new Set<string>();
+  for (const targetId of b.sharedWithUserIds) {
+    if (seen.has(targetId)) continue;
+    seen.add(targetId);
+    /** Team snapshot uses D1 `user_id`; clients may also send NextAuth `web_user_id`. */
+    const targetRow = await c.env.DB.prepare(
+      'SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1 OR d1_user_id = ?1 LIMIT 1'
+    )
+      .bind(targetId)
+      .first<{ d1_user_id: string }>();
+    if (!targetRow) continue;
+    const targetD1 = targetRow.d1_user_id;
+    if (targetD1 === rec.user_id) continue;
+    const member = await c.env.DB.prepare(
+      'SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 LIMIT 1'
+    )
+      .bind(b.workspaceId, targetD1)
+      .first<{ ok: number }>();
+    if (!member) continue;
+    const id = crypto.randomUUID();
+    await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO recording_shares (id, recording_id, workspace_id, shared_with_user_id, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5)`
+    )
+      .bind(id, rec.id, b.workspaceId, targetD1, now)
+      .run();
+  }
+  return c.json({ ok: true });
+});
+
+const recordingListSharesBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+});
+
+/** Web: who can already open this recording (recorder only). `userId` is D1 id (same as team snapshot members). */
+app.post('/recording/list-shares', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingListSharesBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{ id: string; user_id: string }>();
+  if (!rec || rec.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const rows = await c.env.DB.prepare(
+    `SELECT sh.shared_with_user_id AS userId, u.email, u.name
+     FROM recording_shares sh
+     JOIN users u ON u.id = sh.shared_with_user_id
+     WHERE sh.recording_id = ?1 AND sh.workspace_id = ?2
+     ORDER BY lower(u.email) ASC`
+  )
+    .bind(rec.id, b.workspaceId)
+    .all<{ userId: string; email: string; name: string | null }>();
+  return c.json({ sharedWith: rows.results ?? [] });
+});
+
+const recordingRequeueSttBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+  openRouterSttModel: z.string().min(1).max(160).optional(),
+});
+
+/** Web: clear transcript, set processing, enqueue STT again (optional model override). */
+app.post('/recording/requeue-stt', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingRequeueSttBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id, r2_prefix, started_at, ended_at, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{
+      id: string;
+      user_id: string;
+      r2_prefix: string | null;
+      started_at: number | null;
+      ended_at: number | null;
+      status: string;
+    }>();
+  if (!rec) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const allowed = await viewerCanAccessWorkspaceRecording(
+    c.env.DB,
+    b.workspaceId,
+    rec.id,
+    rec.user_id,
+    map.d1_user_id
+  );
+  if (!allowed || rec.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (!rec.r2_prefix) {
+    return c.json({ error: 'Recording has no media prefix' }, 400);
+  }
+  if (rec.status === 'uploading') {
+    return c.json({ error: 'Recording is still uploading' }, 409);
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare('DELETE FROM recording_transcript_segments WHERE recording_id = ?1')
+    .bind(rec.id)
+    .run();
+  await c.env.DB.prepare(
+    'UPDATE recordings SET status = ?1, updated_at = ?2, summary_markdown = NULL, transcript_markdown = NULL, ai_summary_markdown = NULL, summary_email_sent_at = NULL WHERE id = ?3'
+  )
+    .bind('processing', now, rec.id)
+    .run();
+
+  const wallClockSec =
+    rec.started_at != null && rec.ended_at != null && rec.ended_at > rec.started_at
+      ? rec.ended_at - rec.started_at
+      : undefined;
+
+  const ev = recordingTranscriptionRequestedSchema.safeParse({
+    type: 'recording.transcription.requested',
+    workspaceId: b.workspaceId,
+    recordingId: b.recordingId,
+    r2Prefix: rec.r2_prefix,
+    idempotencyKey: `rec-tx-${b.recordingId}-re-${now}`,
+    occurredAt: new Date().toISOString(),
+    ...(wallClockSec != null ? { recordingWallClockSec: wallClockSec } : {}),
+    ...(b.openRouterSttModel != null ? { openRouterSttModel: b.openRouterSttModel } : {}),
+  });
+  if (!ev.success) {
+    return c.json({ error: 'Invalid event', details: ev.error.flatten() }, 500);
+  }
+  const q = await lpushDomainEvent(c.env, ev.data);
+  if (!q.configured) {
+    await c.env.DB.prepare('UPDATE recordings SET status = ?1, updated_at = ?2 WHERE id = ?3')
+      .bind('failed', now, rec.id)
+      .run();
+    return c.json(
+      {
+        ok: false,
+        error: q.error ?? 'Enqueue not configured (set PAPER_ENQUEUE_BASE_URL + jobs sidecar)',
+      },
+      503
+    );
+  }
+  if (!q.ok) {
+    await c.env.DB.prepare('UPDATE recordings SET status = ?1, updated_at = ?2 WHERE id = ?3')
+      .bind('failed', now, rec.id)
+      .run();
+    return c.json({ ok: false, error: q.error ?? 'Enqueue failed' }, 502);
+  }
+  return c.json({ ok: true });
+});
+
+const recordingPartBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+  partIndex: z.number().int().min(0),
+});
+
+/** Next.js: stream one uploaded recording part from R2 for in-browser playback. */
+app.post('/recording/part', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  if (!hasWritableR2Storage(c.env)) {
+    return c.json({ error: 'R2 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingPartBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare('SELECT id, user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.recordingId, b.workspaceId)
+    .first<{ id: string; user_id: string }>();
+  if (!rec) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const allowed = await viewerCanAccessWorkspaceRecording(
+    c.env.DB,
+    b.workspaceId,
+    rec.id,
+    rec.user_id,
+    map.d1_user_id
+  );
+  if (!allowed) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const row = await c.env.DB.prepare(
+    `SELECT r2_key FROM recording_parts WHERE recording_id = ?1 AND part_index = ?2 AND upload_status = 'uploaded'`
+  )
+    .bind(rec.id, b.partIndex)
+    .first<{ r2_key: string }>();
+  if (!row) {
+    return c.json({ error: 'Part not found' }, 404);
+  }
+  const obj = await getR2Object(c.env, row.r2_key);
+  if (!obj) {
+    return c.json({ error: 'Object missing' }, 404);
+  }
+  const ct = obj.contentType ?? 'video/webm';
+  return new Response(obj.body, {
+    headers: {
+      'Content-Type': ct,
+      'Cache-Control': 'private, max-age=300',
+    },
+  });
+});
+
+const recordingFullBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+});
+
+/** Next.js: stream the merged full WebM (`merged_r2_key`) for continuous playback. */
+app.post('/recording/full', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  if (!hasWritableR2Storage(c.env)) {
+    return c.json({ error: 'R2 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingFullBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare('SELECT id, user_id, merged_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.recordingId, b.workspaceId)
+    .first<{ id: string; user_id: string; merged_r2_key: string | null }>();
+  if (!rec) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const allowed = await viewerCanAccessWorkspaceRecording(
+    c.env.DB,
+    b.workspaceId,
+    rec.id,
+    rec.user_id,
+    map.d1_user_id
+  );
+  if (!allowed) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (!rec.merged_r2_key) {
+    return c.json({ error: 'Merged recording not ready yet' }, 404);
+  }
+  const obj = await getR2Object(c.env, rec.merged_r2_key);
+  if (!obj) {
+    return c.json({ error: 'Object missing' }, 404);
+  }
+  const ct = obj.contentType ?? 'video/webm';
+  return new Response(obj.body, {
+    headers: {
+      'Content-Type': ct,
+      'Cache-Control': 'private, max-age=300',
+    },
+  });
+});
+
+const workspaceTeamSnapshotBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+});
+
+async function d1UserForWeb(db: NonNullable<PaperBindings['DB']>, webUserId: string) {
+  return db
+    .prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(webUserId)
+    .first<{ d1_user_id: string }>();
+}
+
+async function workspaceRole(
+  db: NonNullable<PaperBindings['DB']>,
+  workspaceId: string,
+  d1UserId: string
+) {
+  return db
+    .prepare('SELECT role FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2')
+    .bind(workspaceId, d1UserId)
+    .first<{ role: string }>();
+}
+
+function isWorkspaceAdminRole(role: string): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
+function canInviteToWorkspace(callerRole: string, membersCanInvite: boolean): boolean {
+  if (isWorkspaceAdminRole(callerRole)) return true;
+  return membersCanInvite && callerRole === 'member';
+}
+
+app.post('/workspace/team-snapshot', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceTeamSnapshotBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Not a workspace member' }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    `INSERT OR IGNORE INTO workspace_settings (workspace_id, members_can_invite, updated_at) VALUES (?1, 0, ?2)`
+  )
+    .bind(b.workspaceId, now)
+    .run();
+  const settings = await c.env.DB.prepare(
+    'SELECT members_can_invite FROM workspace_settings WHERE workspace_id = ?1'
+  )
+    .bind(b.workspaceId)
+    .first<{ members_can_invite: number }>();
+  const members = await c.env.DB.prepare(
+    `SELECT wm.user_id as userId, wm.role, u.email, u.name
+     FROM workspace_members wm
+     JOIN users u ON u.id = wm.user_id
+     WHERE wm.workspace_id = ?1
+     ORDER BY wm.created_at ASC`
+  )
+    .bind(b.workspaceId)
+    .all<{ userId: string; role: string; email: string; name: string | null }>();
+  const invites = await c.env.DB.prepare(
+    `SELECT id, email, role, created_at as createdAt
+     FROM workspace_invites
+     WHERE workspace_id = ?1 AND accepted_at IS NULL
+     ORDER BY created_at DESC`
+  )
+    .bind(b.workspaceId)
+    .all<{ id: string; email: string; role: string; createdAt: number }>();
+  return c.json({
+    currentUserId: map.d1_user_id,
+    currentUserRole: mem.role,
+    membersCanInvite: (settings?.members_can_invite ?? 0) === 1,
+    members: (members.results ?? []).map((m) => ({
+      userId: m.userId,
+      role: m.role,
+      email: m.email,
+      name: m.name,
+    })),
+    pendingInvites: invites.results ?? [],
+  });
+});
+
+const workspaceInviteBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  email: z.string().email(),
+  role: z.enum(['admin', 'member', 'viewer']).optional().default('member'),
+});
+
+app.post('/workspace/invite-member', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceInviteBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const email = b.email.trim().toLowerCase();
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Not a workspace member' }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    `INSERT OR IGNORE INTO workspace_settings (workspace_id, members_can_invite, updated_at) VALUES (?1, 0, ?2)`
+  )
+    .bind(b.workspaceId, now)
+    .run();
+  const settings = await c.env.DB.prepare(
+    'SELECT members_can_invite FROM workspace_settings WHERE workspace_id = ?1'
+  )
+    .bind(b.workspaceId)
+    .first<{ members_can_invite: number }>();
+  const membersCanInvite = (settings?.members_can_invite ?? 0) === 1;
+  if (!canInviteToWorkspace(mem.role, membersCanInvite)) {
+    return c.json({ error: 'Not allowed to invite' }, 403);
+  }
+  if (!isWorkspaceAdminRole(mem.role) && b.role !== 'member') {
+    return c.json({ error: 'Only admins can assign non-member roles' }, 403);
+  }
+  const target = await c.env.DB.prepare('SELECT id FROM users WHERE email = ?1')
+    .bind(email)
+    .first<{ id: string }>();
+  if (target) {
+    const existing = await c.env.DB.prepare(
+      'SELECT 1 as ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2'
+    )
+      .bind(b.workspaceId, target.id)
+      .first<{ ok: number }>();
+    if (existing) {
+      return c.json({ ok: true, kind: 'already_member' as const });
+    }
+    const mid = crypto.randomUUID();
+    await c.env.DB.prepare(
+      `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`
+    )
+      .bind(mid, b.workspaceId, target.id, b.role, now)
+      .run();
+    return c.json({ ok: true, kind: 'added_existing_user' as const });
+  }
+  const dup = await c.env.DB.prepare(
+    `SELECT id FROM workspace_invites WHERE workspace_id = ?1 AND lower(email) = ?2 AND accepted_at IS NULL`
+  )
+    .bind(b.workspaceId, email)
+    .first<{ id: string }>();
+  if (dup) {
+    return c.json({ ok: true, kind: 'invite_pending' as const });
+  }
+  const iid = crypto.randomUUID();
+  const token = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+  await c.env.DB.prepare(
+    `INSERT INTO workspace_invites (id, workspace_id, email, role, invited_by_user_id, token, created_at, expires_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
+  )
+    .bind(iid, b.workspaceId, email, b.role, map.d1_user_id, token, now, now + 30 * 86400)
+    .run();
+
+  const ws = await c.env.DB.prepare('SELECT name FROM workspaces WHERE id = ?1')
+    .bind(b.workspaceId)
+    .first<{ name: string }>();
+  const inviterRow = await c.env.DB.prepare('SELECT name, email FROM users WHERE id = ?1')
+    .bind(map.d1_user_id)
+    .first<{ name: string | null; email: string }>();
+  const inviterName = inviterRow?.name?.trim() || inviterRow?.email || 'A teammate';
+  const roleLabel =
+    b.role === 'admin' ? 'an admin' : b.role === 'viewer' ? 'a viewer' : 'a member';
+  const acceptUrl = workspaceInviteAcceptUrl(c.env, token);
+  try {
+    await sendWorkspaceInviteEmail(c.env, {
+      to: email,
+      workspaceName: ws?.name ?? 'Workspace',
+      inviterName,
+      acceptUrl,
+      roleLabel,
+    });
+  } catch (err) {
+    console.error('[workspace/invite-member] invite email failed', err);
+  }
+
+  return c.json({ ok: true, kind: 'invite_created' as const, token });
+});
+
+const inviteMetaBody = z.object({ token: z.string().min(16) });
+
+app.post('/workspace/invite-meta', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = inviteMetaBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const row = await c.env.DB.prepare(
+    `SELECT wi.email, wi.workspace_id, wi.expires_at, w.name as workspaceName
+     FROM workspace_invites wi
+     JOIN workspaces w ON w.id = wi.workspace_id
+     WHERE wi.token = ?1 AND wi.accepted_at IS NULL AND (wi.expires_at IS NULL OR wi.expires_at > ?2)`
+  )
+    .bind(p.data.token, now)
+    .first<{ email: string; workspace_id: string; expires_at: number | null; workspaceName: string }>();
+  if (!row) {
+    return c.json({ error: 'Invalid or expired invite' }, 404);
+  }
+  return c.json({
+    email: row.email,
+    workspaceId: row.workspace_id,
+    workspaceName: row.workspaceName,
+    expiresAt: row.expires_at,
+  });
+});
+
+const acceptInviteBody = z.object({
+  webUserId: z.string().min(1),
+  token: z.string().min(16),
+});
+
+app.post('/workspace/accept-invite', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = acceptInviteBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const userRow = await c.env.DB.prepare('SELECT email FROM users WHERE id = ?1')
+    .bind(map.d1_user_id)
+    .first<{ email: string }>();
+  if (!userRow) {
+    return c.json({ error: 'User not found' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const inv = await c.env.DB.prepare(
+    `SELECT id, workspace_id, email, role FROM workspace_invites
+     WHERE token = ?1 AND accepted_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)`
+  )
+    .bind(b.token, now)
+    .first<{ id: string; workspace_id: string; email: string; role: string }>();
+  if (!inv) {
+    return c.json({ error: 'Invalid or expired invite' }, 404);
+  }
+  if (userRow.email.trim().toLowerCase() !== inv.email.trim().toLowerCase()) {
+    return c.json({ error: 'Sign in with the invited email address to accept.' }, 403);
+  }
+  const existing = await c.env.DB.prepare(
+    'SELECT 1 as ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2'
+  )
+    .bind(inv.workspace_id, map.d1_user_id)
+    .first<{ ok: number }>();
+  if (existing) {
+    await c.env.DB.prepare('UPDATE workspace_invites SET accepted_at = ?1 WHERE id = ?2')
+      .bind(now, inv.id)
+      .run();
+    return c.json({ ok: true, workspaceId: inv.workspace_id, alreadyMember: true });
+  }
+  const mid = crypto.randomUUID();
+  await c.env.DB.prepare(
+    `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`
+  )
+    .bind(mid, inv.workspace_id, map.d1_user_id, inv.role, now)
+    .run();
+  await c.env.DB.prepare('UPDATE workspace_invites SET accepted_at = ?1 WHERE id = ?2')
+    .bind(now, inv.id)
+    .run();
+  return c.json({ ok: true, workspaceId: inv.workspace_id, alreadyMember: false });
+});
+
+const revokeInviteBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  inviteId: z.string().min(1),
+});
+
+app.post('/workspace/revoke-invite', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = revokeInviteBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem || !isWorkspaceAdminRole(mem.role)) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  await c.env.DB.prepare('DELETE FROM workspace_invites WHERE id = ?1 AND workspace_id = ?2')
+    .bind(b.inviteId, b.workspaceId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const removeMemberBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  targetUserId: z.string().min(1),
+});
+
+app.post('/workspace/remove-member', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = removeMemberBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const callerMem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!callerMem || !isWorkspaceAdminRole(callerMem.role)) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (b.targetUserId === map.d1_user_id) {
+    return c.json({ error: 'You cannot remove yourself this way.' }, 400);
+  }
+  const target = await c.env.DB.prepare(
+    'SELECT role FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2'
+  )
+    .bind(b.workspaceId, b.targetUserId)
+    .first<{ role: string }>();
+  if (!target) {
+    return c.json({ error: 'Member not found' }, 404);
+  }
+  if (target.role === 'owner') {
+    return c.json({ error: 'Cannot remove the workspace owner.' }, 403);
+  }
+  await c.env.DB.prepare('DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2')
+    .bind(b.workspaceId, b.targetUserId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const updateMemberRoleBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  targetUserId: z.string().min(1),
+  role: z.enum(['admin', 'member', 'viewer']),
+});
+
+app.post('/workspace/update-member-role', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = updateMemberRoleBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const callerMem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!callerMem || !isWorkspaceAdminRole(callerMem.role)) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (b.targetUserId === map.d1_user_id) {
+    return c.json({ error: 'You cannot change your own role here.' }, 400);
+  }
+  const target = await c.env.DB.prepare(
+    'SELECT role FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2'
+  )
+    .bind(b.workspaceId, b.targetUserId)
+    .first<{ role: string }>();
+  if (!target) {
+    return c.json({ error: 'Member not found' }, 404);
+  }
+  if (target.role === 'owner') {
+    return c.json({ error: 'Cannot change the workspace owner role.' }, 403);
+  }
+  await c.env.DB.prepare(
+    'UPDATE workspace_members SET role = ?1 WHERE workspace_id = ?2 AND user_id = ?3'
+  )
+    .bind(b.role, b.workspaceId, b.targetUserId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const workspaceSettingsUpdateBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  membersCanInvite: z.boolean(),
+});
+
+app.post('/workspace/update-settings', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = workspaceSettingsUpdateBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem || !isWorkspaceAdminRole(mem.role)) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    `INSERT INTO workspace_settings (workspace_id, members_can_invite, updated_at) VALUES (?1, ?2, ?3)
+     ON CONFLICT(workspace_id) DO UPDATE SET members_can_invite = excluded.members_can_invite, updated_at = excluded.updated_at`
+  )
+    .bind(b.workspaceId, b.membersCanInvite ? 1 : 0, now)
+    .run();
+  return c.json({ ok: true });
+});
+
+const userPrefsGetBody = z.object({
+  webUserId: z.string().min(1),
+});
+
+app.post('/user/preferences-get', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = userPrefsGetBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const map = await d1UserForWeb(c.env.DB, p.data.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const row = await c.env.DB.prepare('SELECT popup_ai_model_id FROM user_preferences WHERE user_id = ?1')
+    .bind(map.d1_user_id)
+    .first<{ popup_ai_model_id: string | null }>();
+  return c.json({ popupAiModelId: row?.popup_ai_model_id ?? null });
+});
+
+const userPrefsSetBody = z.object({
+  webUserId: z.string().min(1),
+  popupAiModelId: z.string().max(256).nullable(),
+});
+
+app.post('/user/preferences-set', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = userPrefsSetBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    `INSERT INTO user_preferences (user_id, popup_ai_model_id, updated_at) VALUES (?1, ?2, ?3)
+     ON CONFLICT(user_id) DO UPDATE SET popup_ai_model_id = excluded.popup_ai_model_id, updated_at = excluded.updated_at`
+  )
+    .bind(map.d1_user_id, b.popupAiModelId, now)
+    .run();
+  return c.json({ ok: true });
+});
+
+const knowledgeListBody = workspaceTeamSnapshotBody;
+
+app.post('/workspace/knowledge-list', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = knowledgeListBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const rows = await c.env.DB.prepare(
+    `SELECT id, filename, content_type as contentType, size_bytes as sizeBytes, created_at as createdAt
+     FROM knowledge_documents WHERE workspace_id = ?1 ORDER BY created_at DESC`
+  )
+    .bind(b.workspaceId)
+    .all<{ id: string; filename: string; contentType: string; sizeBytes: number; createdAt: number }>();
+  return c.json({ documents: rows.results ?? [] });
+});
+
+const knowledgeUploadBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  filename: z.string().min(1).max(512),
+  contentType: z.string().min(1).max(256),
+  dataBase64: z.string().min(1).max(25_000_000),
+});
+
+app.post('/workspace/knowledge-upload', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  if (!hasWritableR2Storage(c.env)) {
+    return c.json({ error: 'R2 not configured' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = knowledgeUploadBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const map = await d1UserForWeb(c.env.DB, b.webUserId);
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
+  if (!mem) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  const allowed =
+    /^application\/pdf$/i.test(b.contentType) ||
+    /^application\/vnd\.openxmlformats-officedocument\./i.test(b.contentType) ||
+    /^application\/msword$/i.test(b.contentType) ||
+    /^application\/vnd\.ms-excel$/i.test(b.contentType) ||
+    /^application\/vnd\.openxmlformats-officedocument\.spreadsheetml\./i.test(b.contentType) ||
+    /^text\/plain$/i.test(b.contentType);
+  if (!allowed) {
+    return c.json({ error: 'Unsupported file type' }, 400);
+  }
+  let bytes: ArrayBuffer;
+  try {
+    const bin = atob(b.dataBase64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    bytes = u8.buffer;
+  } catch {
+    return c.json({ error: 'Invalid base64' }, 400);
+  }
+  const maxBytes = 12 * 1024 * 1024;
+  if (bytes.byteLength > maxBytes) {
+    return c.json({ error: 'File too large (max 12MB)' }, 400);
+  }
+  const docId = crypto.randomUUID();
+  const safeName = b.filename.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 200);
+  const r2Key = `knowledge/${b.workspaceId}/${docId}/${safeName}`;
+  try {
+    await putR2Object(c.env, r2Key, bytes, { contentType: b.contentType });
+  } catch (e) {
+    return c.json(
+      { error: 'Upload failed', details: e instanceof Error ? e.message : String(e) },
+      502
+    );
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    `INSERT INTO knowledge_documents (id, workspace_id, uploaded_by_user_id, filename, content_type, r2_key, size_bytes, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
+  )
+    .bind(docId, b.workspaceId, map.d1_user_id, b.filename, b.contentType, r2Key, bytes.byteLength, now)
+    .run();
+  return c.json({ ok: true, id: docId });
 });
 
 export { app as internalRoutes };

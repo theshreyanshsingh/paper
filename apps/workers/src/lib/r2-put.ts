@@ -20,7 +20,8 @@ export function r2S3ApiConfigured(env: PaperBindings): boolean {
  * R2 S3-compatible HTTP API (real bucket) so local `wrangler dev` is not limited to the Miniflare
  * R2 sim. Otherwise uses the `AUDIO_BUCKET` binding.
  */
-export type R2PutBody = ArrayBuffer | ReadableStream<Uint8Array> | string;
+/** S3 API PUT must send `Content-Length`; streams are fully buffered in this path. */
+export type R2PutBody = ArrayBuffer | Uint8Array | ReadableStream<Uint8Array> | string;
 
 export async function putR2Object(
   env: PaperBindings,
@@ -32,6 +33,8 @@ export async function putR2Object(
     if (!env.R2_ACCESS_KEY_ID?.trim() || !env.R2_SECRET_ACCESS_KEY?.trim()) {
       throw new Error('R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are required for S3 API storage');
     }
+    const body: ArrayBuffer | Uint8Array | string =
+      data instanceof ReadableStream ? await new Response(data).arrayBuffer() : data;
     const accountId = env.R2_ACCOUNT_ID!.trim();
     const bucket = (env.R2_BUCKET ?? 'paper').trim();
     const pathKey = key
@@ -51,7 +54,7 @@ export async function putR2Object(
     }
     const res = await client.fetch(url, {
       method: 'PUT',
-      body: data,
+      body,
       headers,
     });
     if (!res.ok) {
@@ -68,6 +71,95 @@ export async function putR2Object(
   });
 }
 
+/** Stream + content-type for one object; mirrors {@link putR2Object} (S3 API vs binding). */
+export type R2GetObjectResult = {
+  body: ReadableStream;
+  contentType: string | undefined;
+};
+
+/**
+ * Reads an object from R2. When `PAPER_R2_USE_S3_API=1`, uses the same S3 endpoint as uploads so
+ * local dev can play back parts stored in the real bucket (Miniflare `AUDIO_BUCKET` would be empty).
+ */
+export async function getR2Object(env: PaperBindings, key: string): Promise<R2GetObjectResult | null> {
+  if (r2S3ApiConfigured(env)) {
+    const accountId = env.R2_ACCOUNT_ID!.trim();
+    const bucket = (env.R2_BUCKET ?? 'paper').trim();
+    const pathKey = key
+      .split('/')
+      .map((segment) => encodeURIComponent(segment))
+      .join('/');
+    const url = `${r2S3Endpoint(accountId)}/${encodeURIComponent(bucket)}/${pathKey}`;
+    const client = new AwsClient({
+      accessKeyId: env.R2_ACCESS_KEY_ID!.trim(),
+      secretAccessKey: env.R2_SECRET_ACCESS_KEY!.trim(),
+      service: 's3',
+      region: 'auto',
+    });
+    const res = await client.fetch(url, { method: 'GET' });
+    if (res.status === 404) {
+      return null;
+    }
+    if (!res.ok) {
+      const errBody = await res.text();
+      throw new Error(`R2 S3 API GET ${res.status}: ${errBody || res.statusText}`);
+    }
+    if (!res.body) {
+      return null;
+    }
+    return {
+      body: res.body,
+      contentType: res.headers.get('Content-Type') ?? undefined,
+    };
+  }
+  if (!env.AUDIO_BUCKET) {
+    return null;
+  }
+  const obj = await env.AUDIO_BUCKET.get(key);
+  if (!obj?.body) {
+    return null;
+  }
+  return {
+    body: obj.body,
+    contentType: obj.httpMetadata?.contentType,
+  };
+}
+
 export function hasWritableR2Storage(env: PaperBindings): boolean {
   return r2S3ApiConfigured(env) || !!env.AUDIO_BUCKET;
+}
+
+/** Best-effort delete: ignores 404. */
+export async function deleteR2Object(env: PaperBindings, key: string): Promise<void> {
+  if (r2S3ApiConfigured(env)) {
+    if (!env.R2_ACCESS_KEY_ID?.trim() || !env.R2_SECRET_ACCESS_KEY?.trim()) {
+      throw new Error('R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are required for S3 API storage');
+    }
+    const accountId = env.R2_ACCOUNT_ID!.trim();
+    const bucket = (env.R2_BUCKET ?? 'paper').trim();
+    const pathKey = key
+      .split('/')
+      .map((segment) => encodeURIComponent(segment))
+      .join('/');
+    const url = `${r2S3Endpoint(accountId)}/${encodeURIComponent(bucket)}/${pathKey}`;
+    const client = new AwsClient({
+      accessKeyId: env.R2_ACCESS_KEY_ID.trim(),
+      secretAccessKey: env.R2_SECRET_ACCESS_KEY.trim(),
+      service: 's3',
+      region: 'auto',
+    });
+    const res = await client.fetch(url, { method: 'DELETE' });
+    if (res.status === 404) {
+      return;
+    }
+    if (!res.ok) {
+      const errBody = await res.text();
+      throw new Error(`R2 S3 API DELETE ${res.status}: ${errBody || res.statusText}`);
+    }
+    return;
+  }
+  if (!env.AUDIO_BUCKET) {
+    throw new Error('AUDIO_BUCKET binding is not available');
+  }
+  await env.AUDIO_BUCKET.delete(key);
 }

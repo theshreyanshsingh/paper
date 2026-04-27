@@ -1,6 +1,12 @@
 import type { RecordingMode } from '@paper/shared';
 
 const CHUNK_MS = 4_000;
+
+/** Device mic: match `app/mic-grant/embed.ts` (same gUM + primer key). */
+const MIC_GUM: MediaStreamConstraints = {
+  audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  video: false,
+};
 const MAX_IN_FLIGHT_UPLOADS = 3;
 const MAX_UPLOAD_ATTEMPTS = 3;
 
@@ -10,6 +16,8 @@ type StartRecordingMessage = {
   streamId: string;
   sourceKind: 'tab' | 'desktop';
   mode: RecordingMode;
+  /** When not false, mix the device mic with tab/system audio (default true). */
+  includeMicrophone?: boolean;
   apiBase: string;
   accessToken: string;
   workspaceId: string;
@@ -18,6 +26,7 @@ type StartRecordingMessage = {
 
 type RecordingHandle = {
   media: MediaStream;
+  releaseCapture: () => void;
   recorder: MediaRecorder;
   uploadPromises: Promise<void>[];
   inFlightUploads: number;
@@ -25,6 +34,8 @@ type RecordingHandle = {
   accessToken: string;
   workspaceId: string;
   recordingId: string;
+  /** `Date.now()` right after `MediaRecorder.start` (ms since epoch) — for accurate server `started_at` on finalize. */
+  mediaStartedAtMs: number;
   /** Fulfilled in `onstop` after in-flight R2 part PUTs and `/finalize` succeed. */
   awaitStop: { resolve: () => void; reject: (e: Error) => void } | null;
   pipelineSettled: boolean;
@@ -33,7 +44,9 @@ type RecordingHandle = {
 let current: RecordingHandle | null = null;
 
 function stopActiveMedia(): void {
-  current?.media.getTracks().forEach((t) => t.stop());
+  if (current) {
+    current.releaseCapture();
+  }
   current = null;
 }
 
@@ -54,8 +67,29 @@ function settleStopPromise(h: RecordingHandle, err?: Error): void {
   }
 }
 
-function captureConstraints(streamId: string, mode: RecordingMode, sourceKind: 'tab' | 'desktop'): MediaStreamConstraints {
+/**
+ * For tab/screen capture, a single getUserMedia with both `video` and `audio` often yields
+ * video with **no** audio track in extension/offscreen contexts. Requesting the same
+ * `chromeMediaSourceId` in separate calls, then merging, matches reliable capture patterns
+ * and fixes silent WebM → STT (Google) INVALID_ARGUMENT on video-only input.
+ */
+function captureSplitConstraints(
+  streamId: string,
+  kind: 'video' | 'audio',
+  sourceKind: 'tab' | 'desktop'
+): MediaStreamConstraints {
   const chromeMediaSource = sourceKind === 'tab' ? 'tab' : 'desktop';
+  if (kind === 'video') {
+    return {
+      audio: false,
+      video: {
+        mandatory: {
+          chromeMediaSource,
+          chromeMediaSourceId: streamId,
+        },
+      } as MediaTrackConstraints,
+    };
+  }
   return {
     audio: {
       mandatory: {
@@ -63,16 +97,136 @@ function captureConstraints(streamId: string, mode: RecordingMode, sourceKind: '
         chromeMediaSourceId: streamId,
       },
     } as MediaTrackConstraints,
-    video:
-      mode === 'video'
-        ? ({
-            mandatory: {
-              chromeMediaSource,
-              chromeMediaSourceId: streamId,
-            },
-          } as MediaTrackConstraints)
-        : false,
+    video: false,
   };
+}
+
+async function mixSystemAndMic(
+  systemAudio: MediaStream,
+  micStream: MediaStream
+): Promise<{ out: MediaStream; context: AudioContext }> {
+  const ctx = new AudioContext();
+  const dest = ctx.createMediaStreamDestination();
+  for (const t of systemAudio.getAudioTracks()) {
+    const s = new MediaStream([t]);
+    ctx.createMediaStreamSource(s).connect(dest);
+  }
+  for (const t of micStream.getAudioTracks()) {
+    const s = new MediaStream([t]);
+    ctx.createMediaStreamSource(s).connect(dest);
+  }
+  try {
+    await ctx.resume();
+  } catch {
+    // ignore
+  }
+  return { out: dest.stream, context: ctx };
+}
+
+type Acquired = { stream: MediaStream; release: () => void };
+
+/**
+ * Tab/system capture uses split GUM for reliable tracks. Optionally mix a device **microphone** with
+ * system audio so STT can hear the room (see `PAPER_INCLUDE_MIC` in the popup).
+ */
+async function acquireCaptureStream(
+  streamId: string,
+  mode: RecordingMode,
+  sourceKind: 'tab' | 'desktop',
+  includeMicrophone: boolean
+): Promise<Acquired> {
+  const toStop: MediaStream[] = [];
+  let mixCtx: AudioContext | null = null;
+  const release = (): void => {
+    if (mixCtx) {
+      void mixCtx.close();
+      mixCtx = null;
+    }
+    for (const s of toStop) {
+      s.getTracks().forEach((t) => t.stop());
+    }
+    toStop.length = 0;
+  };
+
+  try {
+    if (mode === 'audio') {
+      const aStream = await navigator.mediaDevices.getUserMedia(
+        captureSplitConstraints(streamId, 'audio', sourceKind)
+      );
+      toStop.push(aStream);
+      const tabAT = aStream.getAudioTracks();
+      if (tabAT.length < 1) {
+        if (!includeMicrophone) {
+          throw new Error(
+            'No tab or system audio. Turn the microphone on in the header, or pick a source with sound. For desktop, enable “Share system audio” in the picker.'
+          );
+        }
+        const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+        toStop.push(mic);
+        if (mic.getAudioTracks().length < 1) {
+          throw new Error('The microphone is unavailable. Check browser permissions and try again.');
+        }
+        return { stream: new MediaStream(mic.getAudioTracks()), release };
+      }
+      const tabOnly = new MediaStream(tabAT);
+      if (!includeMicrophone) {
+        return { stream: new MediaStream([...tabAT]), release };
+      }
+      const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+      toStop.push(mic);
+      const { out, context } = await mixSystemAndMic(tabOnly, mic);
+      mixCtx = context;
+      return { stream: out, release };
+    }
+
+    const vStream = await navigator.mediaDevices.getUserMedia(captureSplitConstraints(streamId, 'video', sourceKind));
+    toStop.push(vStream);
+    const vTracks = vStream.getVideoTracks();
+    if (vTracks.length < 1) {
+      throw new Error('No video in the shared source. Try another tab or pick a window that includes the meeting.');
+    }
+
+    let aStream: MediaStream | null = null;
+    try {
+      aStream = await navigator.mediaDevices.getUserMedia(captureSplitConstraints(streamId, 'audio', sourceKind));
+      toStop.push(aStream);
+    } catch {
+      aStream = null;
+    }
+    const tabAT = aStream ? aStream.getAudioTracks() : [];
+
+    if (tabAT.length < 1) {
+      if (!includeMicrophone) {
+        throw new Error(
+          'No tab or system audio. Turn the microphone on in the header, or for desktop enable “Share system audio” in the picker.'
+        );
+      }
+      const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+      toStop.push(mic);
+      if (mic.getAudioTracks().length < 1) {
+        throw new Error('The microphone is unavailable. Check permissions and try again.');
+      }
+      return { stream: new MediaStream([...vTracks, ...mic.getAudioTracks()]), release };
+    }
+
+    if (!includeMicrophone) {
+      return { stream: new MediaStream([...vTracks, ...tabAT]), release };
+    }
+
+    const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+    toStop.push(mic);
+    const tabOnly = new MediaStream(tabAT);
+    const { out, context } = await mixSystemAndMic(tabOnly, mic);
+    mixCtx = context;
+    const mixedOut = out.getAudioTracks();
+    if (mixedOut.length < 1) {
+      throw new Error('Could not mix system and microphone audio.');
+    }
+    return { stream: new MediaStream([...vTracks, mixedOut[0]!]), release };
+  } catch (e) {
+    release();
+    throw e;
+  }
 }
 
 function streamForRecorder(base: MediaStream, mode: RecordingMode): MediaStream {
@@ -151,7 +305,8 @@ async function postFinalize(
   accessToken: string,
   workspaceId: string,
   recordingId: string,
-  expectedParts: number
+  expectedParts: number,
+  capture: { startSec: number; endSec: number }
 ): Promise<void> {
   const url = `${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/${encodeURIComponent(
     recordingId
@@ -159,7 +314,11 @@ async function postFinalize(
   const r = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-    body: JSON.stringify({ expectedParts }),
+    body: JSON.stringify({
+      expectedParts,
+      captureStartedAtSec: capture.startSec,
+      captureEndedAtSec: capture.endSec,
+    }),
   });
   if (!r.ok) {
     const t = await r.text();
@@ -169,17 +328,23 @@ async function postFinalize(
 
 async function startRecording(m: StartRecordingMessage): Promise<void> {
   stopActiveMedia();
-  const raw = await navigator.mediaDevices.getUserMedia(captureConstraints(m.streamId, m.mode, m.sourceKind));
+  const includeMicrophone = m.includeMicrophone !== false;
+  const { stream: raw, release: releaseCapture } = await acquireCaptureStream(
+    m.streamId,
+    m.mode,
+    m.sourceKind,
+    includeMicrophone
+  );
   let media: MediaStream;
   try {
     media = streamForRecorder(raw, m.mode);
   } catch (error) {
-    raw.getTracks().forEach((track) => track.stop());
+    releaseCapture();
     throw error;
   }
   const mimeType = pickMime(m.mode);
   const rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
-  raw.getTracks().forEach((track) => {
+  media.getTracks().forEach((track) => {
     track.onended = () => {
       if (rec.state !== 'inactive') {
         rec.stop();
@@ -190,7 +355,8 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   const uploadPromises: Promise<void>[] = [];
 
   const handle: RecordingHandle = {
-    media: raw,
+    media,
+    releaseCapture,
     recorder: rec,
     uploadPromises,
     inFlightUploads: 0,
@@ -198,6 +364,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     accessToken: m.accessToken,
     workspaceId: m.workspaceId,
     recordingId: m.recordingId,
+    mediaStartedAtMs: 0,
     awaitStop: null,
     pipelineSettled: false,
   };
@@ -239,17 +406,21 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   };
 
   rec.onstop = () => {
+    const mediaEndedAtMs = Date.now();
     void (async () => {
       let err: Error | undefined;
       try {
         await Promise.all(handle.uploadPromises);
         const n = partIndex.n;
+        const startSec = Math.max(0, Math.floor(handle.mediaStartedAtMs / 1000));
+        const endSec = Math.max(startSec, Math.floor(mediaEndedAtMs / 1000));
         await postFinalize(
           handle.apiBase,
           handle.accessToken,
           handle.workspaceId,
           handle.recordingId,
-          n
+          n,
+          { startSec, endSec }
         );
       } catch (e) {
         err = e instanceof Error ? e : new Error(String(e));
@@ -262,6 +433,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   };
 
   rec.start(CHUNK_MS);
+  handle.mediaStartedAtMs = Date.now();
 }
 
 /**
@@ -319,7 +491,10 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
           sendResponse({ ok: false, error: 'Missing recording context' });
           return;
         }
-        await startRecording(msg);
+        await startRecording({
+          ...(msg as StartRecordingMessage),
+          includeMicrophone: (msg as { includeMicrophone?: boolean }).includeMicrophone !== false,
+        });
         sendResponse({ ok: true });
       } catch (error) {
         sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });

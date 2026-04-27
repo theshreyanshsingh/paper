@@ -1,0 +1,1052 @@
+'use client';
+
+import { AiSummaryMarkdown } from '@/components/dashboard/ai-summary-markdown';
+import { CopyIcon, type CopyIconHandle } from '@/components/dashboard/icons/copy-icon';
+import { PencilIcon, type PencilIconHandle } from '@/components/dashboard/icons/pencil-icon';
+import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
+import { AnimatePresence, motion } from 'framer-motion';
+import { useSession } from 'next-auth/react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { buildRecordingAttendeeLists } from '@/lib/recording-attendees';
+import { formatRecordingDurationLabel, resolveRecordingDurationSeconds } from '@/lib/recording-duration-label';
+import {
+  normalizeSavedSummaryMarkdown,
+  summaryHtmlToMarkdown,
+  summaryMarkdownToHtml,
+} from '@/lib/meeting-summary-editor';
+import {
+  DEFAULT_MEETING_LANGUAGE_ID,
+  MEETING_LANGUAGE_OPTIONS,
+  MEETING_LANGUAGE_STORAGE_KEY,
+} from '@/lib/meeting-language-options';
+import {
+  DEFAULT_STT_MODEL_ID,
+  STT_MODEL_OPTIONS,
+  STT_MODEL_STORAGE_KEY,
+} from '@/lib/stt-model-options';
+import { RecordingAttendeesModal } from './recording-attendees-modal';
+import { RecordingPlaybackBar, type RecordingPlaybackBarHandle } from './recording-playback-bar';
+import { RecordingReprocessModal } from './recording-reprocess-modal';
+
+type Row = {
+  id: string;
+  title: string | null;
+  sourceTabTitle: string | null;
+  sourceUrl: string | null;
+  status: string;
+  r2Prefix: string | null;
+  expectedParts: number | null;
+  uploadedParts: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  captureMode: string;
+  createdAt: number;
+  /** When false, viewer may read media/transcript but must not edit or re-run STT. */
+  canMutateRecording?: boolean;
+  recordedByName?: string | null;
+  recordedByEmail?: string | null;
+  /** R2 key for `…/full.webm` when worker merge has finished. */
+  mergedR2Key: string | null;
+  mergedAt: number | null;
+  mergeError: string | null;
+  summaryMarkdown?: string | null;
+  /** Jobs: full transcript as raw markdown. */
+  transcriptMarkdown?: string | null;
+  /** Jobs: Fireflies-style AI meeting notes (raw markdown). */
+  aiSummaryMarkdown?: string | null;
+  transcriptSegments: Array<{
+    id: string;
+    sequence: number;
+    startMs: number;
+    endMs: number;
+    text: string;
+    speakerLabel: string | null;
+  }>;
+};
+
+function titleForRow(row: Row): string {
+  return row.title?.trim() || row.sourceTabTitle?.trim() || 'Untitled meeting';
+}
+
+function formatDetailTime(seconds: number | null): string {
+  if (!seconds) return 'Time unavailable';
+  return new Intl.DateTimeFormat('en', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(seconds * 1000));
+}
+
+/** Otter-style metadata line: "Apr 26 at 7:35 pm" */
+function formatShortSessionTime(seconds: number | null): string {
+  if (!seconds) return '';
+  return new Intl.DateTimeFormat('en', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(seconds * 1000));
+}
+
+/** Transcript time span: for a single segment, STT often sets endMs to container length while speech is shorter. */
+function transcriptDurationSeconds(row: Row): number | null {
+  const segs = row.transcriptSegments;
+  if (segs.length === 0) return null;
+  const last = segs[segs.length - 1]!;
+  if (!Number.isFinite(last.endMs)) return null;
+  const endSec = Math.max(0, last.endMs / 1000);
+  if (segs.length === 1) {
+    const first = segs[0]!;
+    const startMs = Number.isFinite(first.startMs) ? first.startMs : 0;
+    const spanSec = Math.max(0, (last.endMs - startMs) / 1000);
+    if (spanSec > 0.35 && spanSec < endSec * 0.82) {
+      return spanSec;
+    }
+  }
+  return endSec;
+}
+
+function wallClockDurationSeconds(startedAt: number | null, endedAt: number | null): number | null {
+  if (startedAt == null || endedAt == null || endedAt <= startedAt) return null;
+  return endedAt - startedAt;
+}
+
+function transcriptBullets(row: Row): string {
+  if (row.transcriptSegments.length === 0) {
+    if (row.status === 'processing') {
+      return '*Paper is re-running transcription. This page refreshes automatically.*';
+    }
+    if (row.status === 'ready') {
+      return '*No transcript text was produced for this recording.*';
+    }
+    return '*Paper is still preparing the transcript. This page refreshes automatically while processing continues.*';
+  }
+  return row.transcriptSegments.map((s) => `- ${s.text.replace(/\n+/g, ' ').trim()}`).join('\n');
+}
+
+/** Default summary markdown from transcript only; the "AI Summary" label is the tab, not an in-body heading. */
+function buildSummaryMarkdown(row: Row): string {
+  const bullets = transcriptBullets(row);
+  if (row.transcriptSegments.length === 0) return bullets;
+  return `${bullets}\n`;
+}
+
+function buildSummaryFromRow(row: Row): string {
+  const saved = row.summaryMarkdown?.trim();
+  const fromAi = row.aiSummaryMarkdown?.trim();
+  const raw = saved
+    ? saved
+    : fromAi
+      ? fromAi
+      : buildSummaryMarkdown(row);
+  /** Same normalization as Save so read/sync never shows duplicate summary heading blocks. */
+  return normalizeSavedSummaryMarkdown(raw);
+}
+
+function formatTranscriptClock(ms: number): string {
+  const s = Math.max(0, ms / 1000);
+  const m = Math.floor(s / 60);
+  const sec = Math.floor(s % 60);
+  return `${m}:${sec.toString().padStart(2, '0')}`;
+}
+
+function formatTranscriptRange(startMs: number, endMs: number): string {
+  return `${formatTranscriptClock(startMs)} - ${formatTranscriptClock(endMs)}`;
+}
+
+function transcriptPlaceholderText(row: Row): string {
+  if (row.transcriptSegments.length > 0) return '';
+  if (row.status === 'processing') {
+    return 'Paper is re-running transcription. This page refreshes automatically.';
+  }
+  if (row.status === 'ready') {
+    return 'No transcript text was produced for this recording.';
+  }
+  return 'Paper is still preparing the transcript. This page refreshes automatically while processing continues.';
+}
+
+function isTerminalRecordingStatus(status: string): boolean {
+  return status === 'ready' || status === 'failed' || status === 'aborted';
+}
+
+/** FNV-1a-ish hash so snapshot changes when any segment text changes (not only ids). */
+function transcriptContentHash(segments: Row['transcriptSegments']): string {
+  let h = 2166136261;
+  for (let i = 0; i < segments.length; i++) {
+    const t = segments[i]!.text;
+    for (let j = 0; j < t.length; j++) {
+      h ^= t.charCodeAt(j);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= 0x7f; // separator between segments
+  }
+  return (h >>> 0).toString(16);
+}
+
+/** Stable snapshot for polling: skip setRow + rerenders when nothing material changed. */
+function recordingPollSnapshot(r: Row): string {
+  const seg = r.transcriptSegments;
+  let segIds = '';
+  for (let i = 0; i < seg.length; i++) {
+    const s = seg[i]!;
+    segIds += `${s.id}\x1f${s.endMs}\x1e`;
+  }
+  return [
+    r.status,
+    String(r.uploadedParts),
+    String(r.expectedParts ?? ''),
+    String(r.startedAt ?? ''),
+    String(r.endedAt ?? ''),
+    String(r.mergedR2Key ?? ''),
+    String(r.mergedAt ?? ''),
+    String(seg.length),
+    segIds,
+    transcriptContentHash(seg),
+    r.summaryMarkdown ?? '',
+    r.transcriptMarkdown ?? '',
+    r.aiSummaryMarkdown ?? '',
+    String(r.canMutateRecording !== false),
+    r.recordedByName ?? '',
+    r.recordedByEmail ?? '',
+  ].join('\x00');
+}
+
+export function RecordingStatusClient(props: { workspaceId: string; recordingId: string }) {
+  const { workspaceId, recordingId } = props;
+  const { data: session } = useSession();
+  const [row, setRow] = useState<Row | null | false>(null);
+  const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [attendeesOpen, setAttendeesOpen] = useState(false);
+  const [reprocessOpen, setReprocessOpen] = useState(false);
+  const [reprocessBusy, setReprocessBusy] = useState(false);
+  const [preferredSttModel, setPreferredSttModel] = useState(DEFAULT_STT_MODEL_ID);
+  const [preferredMeetingLanguage, setPreferredMeetingLanguage] = useState(DEFAULT_MEETING_LANGUAGE_ID);
+  const [summaryEditing, setSummaryEditing] = useState(false);
+  const [editorMountKey, setEditorMountKey] = useState(0);
+  const [readSelection, setReadSelection] = useState<{ text: string; left: number; top: number } | null>(null);
+  const [pollKick, setPollKick] = useState(0);
+  const [recordingContentTab, setRecordingContentTab] = useState<'summary' | 'transcript'>('summary');
+  const [editedSummary, setEditedSummary] = useState('');
+  const summaryReadRef = useRef<HTMLDivElement>(null);
+  const selectionPopoverRef = useRef<HTMLDivElement>(null);
+  const summaryEditorRef = useRef<HTMLDivElement>(null);
+  const openEditMarkdownRef = useRef('');
+  /** Markdown shown before the current edit session; restored on Cancel. */
+  const editSessionBaselineRef = useRef('');
+  /**
+   * After Cancel, block `row → setEditedSummary(buildSummaryFromRow)` while `row` is unchanged.
+   * Root cause: the sync effect re-runs when `summaryEditing` flips to false; in React 18 Strict
+   * Development that can run twice, and a second `setEditedSummary(buildSummaryFromRow(row)))`
+   * can overwrite the baseline restored in the same tick — or re-merge markdown differently
+   * than a single `normalize` pass, which looked like a duplicated summary. A time-based
+   * suppress was brittle; gating on `recordingPollSnapshot` is correct: only re-sync from `row`
+   * when the server snapshot actually changes.
+   */
+  const blockRowToEditedSummaryUntilSnapshotChangesRef = useRef(false);
+  const rowSnapshotAtEditCloseRef = useRef('');
+  const pencilIconRef = useRef<PencilIconHandle | null>(null);
+  const copyIconRef = useRef<CopyIconHandle | null>(null);
+  const playbackBarRef = useRef<RecordingPlaybackBarHandle>(null);
+  const [playbackDurationSec, setPlaybackDurationSec] = useState<number | null>(null);
+  const [hasRecordingVideo, setHasRecordingVideo] = useState(false);
+  const summaryDirty = useRef(false);
+
+  useEffect(() => {
+    try {
+      const s = localStorage.getItem(STT_MODEL_STORAGE_KEY);
+      if (s && STT_MODEL_OPTIONS.some((m) => m.id === s)) {
+        setPreferredSttModel(s);
+      }
+      const lang = localStorage.getItem(MEETING_LANGUAGE_STORAGE_KEY);
+      if (lang && MEETING_LANGUAGE_OPTIONS.some((m) => m.id === lang)) {
+        setPreferredMeetingLanguage(lang);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const persistMeetingLanguage = useCallback((id: string) => {
+    setPreferredMeetingLanguage(id);
+    try {
+      localStorage.setItem(MEETING_LANGUAGE_STORAGE_KEY, id);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const meetingLanguageLabel = useMemo(
+    () =>
+      MEETING_LANGUAGE_OPTIONS.find((m) => m.id === preferredMeetingLanguage)?.label ??
+      preferredMeetingLanguage,
+    [preferredMeetingLanguage]
+  );
+
+  const focusSummaryEditor = useCallback(() => {
+    summaryEditorRef.current?.focus();
+  }, []);
+
+  const execInEditor = useCallback(
+    (command: string, value?: string) => {
+      focusSummaryEditor();
+      try {
+        document.execCommand(command, false, value);
+      } catch {
+        /* ignore */
+      }
+    },
+    [focusSummaryEditor]
+  );
+
+  const insertSnippetInEditor = useCallback(
+    (text: string) => {
+      focusSummaryEditor();
+      try {
+        document.execCommand('insertText', false, text);
+      } catch {
+        /* ignore */
+      }
+    },
+    [focusSummaryEditor]
+  );
+
+  useLayoutEffect(() => {
+    if (!summaryEditing) return;
+    const el = summaryEditorRef.current;
+    if (!el) return;
+    el.innerHTML = summaryMarkdownToHtml(openEditMarkdownRef.current);
+  }, [summaryEditing, editorMountKey]);
+
+  const onReadMouseUp = useCallback(() => {
+    if (summaryEditing) return;
+    const sel = window.getSelection();
+    const text = sel?.toString().trim() ?? '';
+    if (!text || !summaryReadRef.current?.contains(sel?.anchorNode ?? null)) {
+      setReadSelection(null);
+      return;
+    }
+    try {
+      const r = sel!.getRangeAt(0).getBoundingClientRect();
+      setReadSelection({ text, left: r.left + r.width / 2, top: r.top });
+    } catch {
+      setReadSelection(null);
+    }
+  }, [summaryEditing]);
+
+  useEffect(() => {
+    const clear = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (summaryReadRef.current?.contains(t) || selectionPopoverRef.current?.contains(t)) return;
+      setReadSelection(null);
+    };
+    document.addEventListener('mousedown', clear);
+    return () => document.removeEventListener('mousedown', clear);
+  }, []);
+
+  const transcriptFingerprint = useMemo(() => {
+    if (row == null || row === false) return '';
+    return row.transcriptSegments.map((s) => s.id).join('|');
+  }, [row]);
+
+  const prevTranscriptFingerprintRef = useRef('');
+
+  useEffect(() => {
+    summaryDirty.current = false;
+    setAttendeesOpen(false);
+    prevTranscriptFingerprintRef.current = '';
+    blockRowToEditedSummaryUntilSnapshotChangesRef.current = false;
+    rowSnapshotAtEditCloseRef.current = '';
+  }, [workspaceId, recordingId]);
+
+  useEffect(() => {
+    if (row == null || row === false) return;
+    if (summaryEditing) return;
+    const snap = recordingPollSnapshot(row);
+    if (blockRowToEditedSummaryUntilSnapshotChangesRef.current) {
+      if (snap === rowSnapshotAtEditCloseRef.current) {
+        if (!summaryDirty.current) {
+          return;
+        }
+        blockRowToEditedSummaryUntilSnapshotChangesRef.current = false;
+      } else {
+        blockRowToEditedSummaryUntilSnapshotChangesRef.current = false;
+      }
+    }
+    if (transcriptFingerprint !== prevTranscriptFingerprintRef.current) {
+      prevTranscriptFingerprintRef.current = transcriptFingerprint;
+      summaryDirty.current = false;
+    }
+    if (summaryDirty.current) return;
+    setEditedSummary(buildSummaryFromRow(row));
+  }, [row, transcriptFingerprint, summaryEditing]);
+
+  const onHasVideoTrack = useCallback((v: boolean) => {
+    setHasRecordingVideo((prev) => prev || v);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    const lastSnapRef = { current: '' as string };
+    lastSnapRef.current = '';
+
+    const stopPolling = () => {
+      if (intervalId != null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const url = `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}`;
+
+    async function fetchOnce() {
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (cancelled) return;
+
+      if (res.status === 401) {
+        setRow(false);
+        stopPolling();
+        return;
+      }
+      if (!res.ok) {
+        setRow(null);
+        stopPolling();
+        return;
+      }
+
+      const data = (await res.json()) as Row;
+      if (cancelled) return;
+
+      const snap = recordingPollSnapshot(data);
+      if (snap === lastSnapRef.current) {
+        if (isTerminalRecordingStatus(data.status)) {
+          stopPolling();
+        }
+        return;
+      }
+      lastSnapRef.current = snap;
+      setRow(data);
+
+      if (isTerminalRecordingStatus(data.status)) {
+        stopPolling();
+      }
+    }
+
+    void fetchOnce();
+    intervalId = setInterval(() => {
+      void fetchOnce();
+    }, 8_000);
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+    };
+  }, [workspaceId, recordingId, pollKick]);
+
+  useEffect(() => {
+    setPlaybackDurationSec(null);
+    setHasRecordingVideo(false);
+    setRecordingContentTab('summary');
+  }, [workspaceId, recordingId]);
+
+  const onPlaybackDurationResolved = useCallback((total: number, _complete: boolean) => {
+    setPlaybackDurationSec((prev) => (Object.is(prev, total) ? prev : total));
+  }, []);
+
+  const resolvedDurationSeconds = useMemo(() => {
+    if (row == null || row === false) return null;
+    const transcriptEndSec =
+      row.transcriptSegments.length > 0 ? transcriptDurationSeconds(row) : null;
+    const wallClockSec = wallClockDurationSeconds(row.startedAt, row.endedAt);
+    const mediaSec = playbackDurationSec;
+    return resolveRecordingDurationSeconds({
+      transcriptEndSec,
+      wallClockSec,
+      mediaSec,
+    });
+  }, [row, playbackDurationSec]);
+
+  const durationLabel = useMemo(() => {
+    if (row == null || row === false) return null;
+    if (resolvedDurationSeconds != null && resolvedDurationSeconds > 0) {
+      return formatRecordingDurationLabel(resolvedDurationSeconds);
+    }
+    if (!isTerminalRecordingStatus(row.status)) return 'In progress';
+    return null;
+  }, [row, resolvedDurationSeconds]);
+
+  const attendeeModel = useMemo(() => {
+    if (row == null || row === false) return null;
+    const canMutate = row.canMutateRecording !== false;
+    const hostName = canMutate
+      ? (session?.user?.name ?? session?.user?.email ?? 'You')
+      : (row.recordedByName?.trim() || row.recordedByEmail || 'Teammate');
+    return buildRecordingAttendeeLists({
+      hostName,
+      segments: row.transcriptSegments,
+      startedAt: row.startedAt,
+      endedAt: row.endedAt,
+    });
+  }, [row, session?.user?.name, session?.user?.email]);
+
+  if (row === false) {
+    return (
+      <div className="mx-auto w-full max-w-6xl px-4 py-6 text-xs text-neutral-900 sm:px-6 lg:px-8">
+        <p>Sign in to view this recording.</p>
+      </div>
+    );
+  }
+  if (row == null) {
+    return (
+      <div
+        className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8"
+        role="status"
+        aria-label="Loading recording"
+      >
+        <div className="shrink-0 space-y-3 border-b border-neutral-200 pb-4">
+          <div className="h-5 w-2/3 max-w-md rounded-md paper-skeleton-shimmer" />
+          <div className="h-3 w-1/2 max-w-sm rounded paper-skeleton-shimmer" />
+        </div>
+        <div className="pt-6">
+          <div className="h-3 w-32 rounded paper-skeleton-shimmer" />
+          <div className="mt-3 space-y-2">
+            <div className="h-3 w-full max-w-2xl rounded paper-skeleton-shimmer" />
+            <div className="h-3 w-5/6 max-w-xl rounded paper-skeleton-shimmer" />
+            <div className="h-3 w-4/5 max-w-lg rounded paper-skeleton-shimmer" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const canMutateRecording = row.canMutateRecording !== false;
+  const ownerName = canMutateRecording
+    ? (session?.user?.name ?? session?.user?.email ?? 'You')
+    : (row.recordedByName?.trim() || row.recordedByEmail || 'Teammate');
+  const shortWhen = formatShortSessionTime(row.startedAt ?? row.createdAt);
+  const metaLine = [formatDetailTime(row.startedAt ?? row.createdAt), durationLabel].filter(Boolean).join(' · ');
+
+  return (
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-7xl flex-col px-4 py-6 sm:px-6 lg:px-8">
+      <header className="shrink-0 border-b border-neutral-200 pb-5">
+        <div className="min-w-0 space-y-2">
+          <h1
+            className="truncate font-sans text-2xl font-semibold tracking-tight text-neutral-900 sm:text-[1.75rem] sm:leading-snug"
+            title={`${titleForRow(row)} · ${metaLine}`}
+          >
+            {titleForRow(row)}
+          </h1>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs leading-snug text-neutral-500">
+              <span className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+                {attendeeModel != null ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setAttendeesOpen(true)}
+                      className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 py-1 text-left text-xs text-neutral-600 shadow-none outline-none ring-0 transition hover:bg-neutral-100 hover:text-neutral-900 focus-visible:outline-none active:shadow-none"
+                      aria-label="View participants"
+                      aria-expanded={attendeesOpen}
+                    >
+                      <span
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-800 text-[9px] font-semibold text-white"
+                        aria-hidden
+                      >
+                        {ownerName.charAt(0).toUpperCase()}
+                      </span>
+                      <span className="min-w-0 truncate font-medium">{ownerName}</span>
+                      <svg
+                        className="h-3 w-3 shrink-0 text-neutral-400"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                        aria-hidden
+                      >
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
+                      </svg>
+                    </button>
+                    {attendeeModel.additionalCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setAttendeesOpen(true)}
+                        className="cursor-pointer border-0 bg-transparent p-0 text-xs font-medium text-neutral-500 underline decoration-neutral-300 underline-offset-2 hover:text-neutral-800"
+                      >
+                        +{attendeeModel.additionalCount}
+                      </button>
+                    ) : null}
+                  </>
+                ) : (
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <span
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-800 text-[9px] font-semibold text-white"
+                      aria-hidden
+                    >
+                      {ownerName.charAt(0).toUpperCase()}
+                    </span>
+                    <span className="text-xs font-medium text-neutral-600">{ownerName}</span>
+                  </span>
+                )}
+              </span>
+              {canMutateRecording ? (
+                <button
+                  type="button"
+                  onClick={() => setReprocessOpen(true)}
+                  className="inline-flex max-w-[min(100%,14rem)] cursor-pointer items-center gap-0.5 rounded-md border-0 bg-transparent px-2 py-1 text-left text-xs text-neutral-600 transition hover:bg-neutral-100 hover:text-neutral-900"
+                  aria-label="Meeting language and transcription"
+                  title="Meeting language and re-run transcription"
+                >
+                  <span className="truncate">{meetingLanguageLabel}</span>
+                  <svg className="h-3 w-3 shrink-0 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+              ) : (
+                <span className="inline-flex max-w-[min(100%,14rem)] items-center gap-0.5 px-2 py-1 text-xs text-neutral-500">
+                  <span className="truncate">{meetingLanguageLabel}</span>
+                </span>
+              )}
+              {shortWhen ? (
+                <span className="inline-flex items-center gap-1.5 text-xs tabular-nums text-neutral-500">
+                  <svg className="h-3 w-3 shrink-0 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                  </svg>
+                  {shortWhen}
+                </span>
+              ) : null}
+              {durationLabel ? (
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono tabular-nums text-neutral-500">
+                  <svg className="h-3 w-3 shrink-0 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  {durationLabel}
+                </span>
+              ) : null}
+            </div>
+        </div>
+
+        <div className="mt-4 flex min-w-0 flex-wrap items-center justify-between gap-2 sm:gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-1 sm:gap-1.5" role="tablist" aria-label="Recording content">
+            <button
+              type="button"
+              role="tab"
+              id="recording-tab-summary"
+              aria-selected={recordingContentTab === 'summary'}
+              onClick={() => setRecordingContentTab('summary')}
+              className={`rounded-md px-2 py-1 text-xs font-medium transition ${
+                recordingContentTab === 'summary'
+                  ? 'bg-neutral-100 text-neutral-900'
+                  : 'text-neutral-600 hover:text-neutral-900'
+              }`}
+            >
+              AI Summary
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="recording-tab-transcript"
+              aria-selected={recordingContentTab === 'transcript'}
+              disabled={summaryEditing}
+              onClick={() => setRecordingContentTab('transcript')}
+              className={`rounded-md px-2 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                recordingContentTab === 'transcript'
+                  ? 'bg-neutral-100 text-neutral-900'
+                  : 'text-neutral-600 hover:text-neutral-900'
+              }`}
+            >
+              Transcript
+            </button>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+            {canMutateRecording ? (
+              <motion.button
+                type="button"
+                onClick={() => {
+                  const openEditor = () => {
+                    if (summaryEditing) {
+                      rowSnapshotAtEditCloseRef.current = recordingPollSnapshot(row);
+                      blockRowToEditedSummaryUntilSnapshotChangesRef.current = true;
+                      setEditedSummary(editSessionBaselineRef.current);
+                      setSummaryEditing(false);
+                      return;
+                    }
+                    const sessionMd = normalizeSavedSummaryMarkdown(editedSummary);
+                    editSessionBaselineRef.current = sessionMd;
+                    openEditMarkdownRef.current = sessionMd;
+                    setEditorMountKey((k) => k + 1);
+                    setSummaryEditing(true);
+                  };
+                  if (recordingContentTab === 'transcript') {
+                    setRecordingContentTab('summary');
+                    queueMicrotask(openEditor);
+                    return;
+                  }
+                  openEditor();
+                }}
+                className={`inline-flex cursor-pointer items-center rounded-md px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-100 ${summaryEditing ? '' : 'gap-1'}`}
+                whileTap={{ scale: 0.98 }}
+                onMouseEnter={() => {
+                  if (!summaryEditing) pencilIconRef.current?.startAnimation();
+                }}
+                onMouseLeave={() => pencilIconRef.current?.stopAnimation()}
+              >
+                {summaryEditing ? null : <PencilIcon ref={pencilIconRef} size={14} className="text-neutral-600" />}
+                {summaryEditing ? 'Cancel' : 'Edit'}
+              </motion.button>
+            ) : null}
+            <motion.button
+              type="button"
+              title={recordingContentTab === 'transcript' ? 'Copy transcript' : 'Copy summary'}
+              aria-label={recordingContentTab === 'transcript' ? 'Copy transcript' : 'Copy summary'}
+              onClick={() => {
+                if (recordingContentTab === 'transcript') {
+                  if (row.transcriptMarkdown?.trim()) {
+                    void navigator.clipboard.writeText(row.transcriptMarkdown.trim());
+                    return;
+                  }
+                  const lines = row.transcriptSegments.map(
+                    (s) =>
+                      `[${formatTranscriptRange(s.startMs, s.endMs)}] ${s.text.replace(/\n+/g, ' ').trim()}`
+                  );
+                  void navigator.clipboard.writeText(lines.join('\n').trimEnd());
+                  return;
+                }
+                const plain =
+                  summaryEditing && summaryEditorRef.current
+                    ? summaryEditorRef.current.innerText
+                    : (summaryReadRef.current?.innerText ?? '');
+                void navigator.clipboard.writeText(plain.trimEnd());
+              }}
+              className="inline-flex cursor-pointer items-center justify-center rounded-md px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-100"
+              whileTap={{ scale: 0.98 }}
+              onMouseEnter={() => copyIconRef.current?.startAnimation()}
+              onMouseLeave={() => copyIconRef.current?.stopAnimation()}
+            >
+              <CopyIcon ref={copyIconRef} size={14} className="text-neutral-600" />
+            </motion.button>
+            {hasRecordingVideo ? (
+              <button
+                type="button"
+                onClick={() => playbackBarRef.current?.openVideoOverlay()}
+                className="inline-flex cursor-pointer items-center justify-center rounded-md px-2 py-1 text-neutral-700 transition hover:bg-neutral-100"
+                aria-label="Show tab video"
+                title="Show video"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+                  <rect x="2" y="4" width="20" height="14" rx="2" />
+                  <path d="M10 9l5 3-5 3V9z" fill="currentColor" stroke="none" />
+                </svg>
+              </button>
+            ) : null}
+            <motion.button
+              type="button"
+              onClick={() => setAiChatOpen(true)}
+              className="inline-flex cursor-pointer items-center justify-center rounded-md px-2 py-1 text-neutral-800 transition hover:bg-neutral-100"
+              title="AI Chat"
+              aria-label="Open AI Chat"
+              whileTap={{ scale: 0.98 }}
+            >
+              <SparklesIcon size={18} className="text-neutral-700" />
+            </motion.button>
+          </div>
+        </div>
+      </header>
+
+      <div className="paper-scrollbar-hidden relative min-h-0 flex-1 overflow-y-auto pt-3">
+        <section
+          className="w-full min-w-0 max-w-none"
+          role="tabpanel"
+          aria-labelledby={
+            summaryEditing || recordingContentTab === 'summary'
+              ? 'recording-tab-summary'
+              : 'recording-tab-transcript'
+          }
+        >
+          {summaryEditing ? (
+            <>
+              <div
+                ref={summaryEditorRef}
+                contentEditable
+                suppressContentEditableWarning
+                spellCheck
+                className="paper-scrollbar-hidden min-h-[min(320px,45vh)] w-full max-w-none cursor-text rounded-md border-0 bg-transparent px-0 py-0 text-xs font-sans leading-relaxed text-neutral-800 outline-none selection:bg-amber-200/50 [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-neutral-200 [&_blockquote]:pl-3 [&_blockquote]:italic [&_h2]:mt-4 [&_h2]:text-sm [&_h2]:font-semibold [&_h2]:text-neutral-900 [&_li]:my-0.5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_pre]:my-2 [&_pre]:rounded-md [&_pre]:bg-neutral-100 [&_pre]:p-2 [&_pre]:font-mono [&_pre]:text-[11px] [&_strong]:font-semibold [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+                aria-label="Edit AI summary"
+              />
+              <div className="fixed bottom-[calc(10.75rem+env(safe-area-inset-bottom,0px))] left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-1 rounded-xl border border-neutral-200 bg-white px-2 py-2 shadow-lg">
+                <button
+                  type="button"
+                  onClick={() => execInEditor('bold')}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs font-bold text-neutral-800 hover:bg-neutral-100"
+                >
+                  B
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execInEditor('italic')}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs italic text-neutral-800 hover:bg-neutral-100"
+                >
+                  I
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execInEditor('strikeThrough')}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs text-neutral-800 line-through hover:bg-neutral-100"
+                >
+                  S
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execInEditor('formatBlock', 'h2')}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs font-semibold text-neutral-800 hover:bg-neutral-100"
+                >
+                  H
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execInEditor('insertUnorderedList')}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs text-neutral-800 hover:bg-neutral-100"
+                >
+                  •
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execInEditor('insertOrderedList')}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs text-neutral-800 hover:bg-neutral-100"
+                >
+                  1.
+                </button>
+                <button
+                  type="button"
+                  onClick={() => execInEditor('formatBlock', 'blockquote')}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs text-neutral-800 hover:bg-neutral-100"
+                >
+                  &gt;
+                </button>
+                <button
+                  type="button"
+                  onClick={() => insertSnippetInEditor('```\n')}
+                  className="cursor-pointer rounded-md px-2 py-1 font-mono text-[10px] text-neutral-800 hover:bg-neutral-100"
+                >
+                  {'<>'}
+                </button>
+                <span className="mx-1 h-4 w-px bg-neutral-200" aria-hidden />
+                <button
+                  type="button"
+                  onClick={() => {
+                    rowSnapshotAtEditCloseRef.current = recordingPollSnapshot(row);
+                    blockRowToEditedSummaryUntilSnapshotChangesRef.current = true;
+                    setEditedSummary(editSessionBaselineRef.current);
+                    setSummaryEditing(false);
+                  }}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-neutral-500 hover:bg-neutral-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void (async () => {
+                      const el = summaryEditorRef.current;
+                      if (!el) return;
+                      const md = normalizeSavedSummaryMarkdown(summaryHtmlToMarkdown(el.innerHTML));
+                      try {
+                        const res = await fetch(
+                          `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/summary`,
+                          {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ summaryMarkdown: md }),
+                            credentials: 'same-origin',
+                          }
+                        );
+                        const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+                        if (!res.ok || !data.ok) {
+                          console.warn('[summary-save]', res.status);
+                          return;
+                        }
+                      } catch {
+                        return;
+                      }
+                      summaryDirty.current = true;
+                      setRow((r) => (r != null && r !== false ? { ...r, summaryMarkdown: md } : r));
+                      setEditedSummary(md);
+                      setSummaryEditing(false);
+                    })();
+                  }}
+                  className="cursor-pointer rounded-md bg-neutral-900 px-2.5 py-1 text-xs font-semibold text-white hover:bg-neutral-800"
+                >
+                  Save
+                </button>
+              </div>
+            </>
+            ) : recordingContentTab === 'transcript' ? (
+            row.transcriptSegments.length === 0 && !row.transcriptMarkdown?.trim() ? (
+              <p className="min-h-[min(120px,28vh)] text-xs italic leading-relaxed text-neutral-600">
+                {transcriptPlaceholderText(row)}
+              </p>
+            ) : row.transcriptMarkdown?.trim() ? (
+              <div className="min-h-[min(120px,28vh)] w-full max-w-none">
+                <AiSummaryMarkdown markdown={normalizeSavedSummaryMarkdown(row.transcriptMarkdown!)} />
+              </div>
+            ) : (
+              <ul className="m-0 min-h-[min(120px,28vh)] list-none space-y-3.5 p-0">
+                {row.transcriptSegments.map((s) => (
+                  <li key={s.id} className="text-xs leading-relaxed text-neutral-800">
+                    <span className="mr-2 inline-block min-w-[8.5rem] align-top font-mono text-[11px] tabular-nums text-neutral-500">
+                      [{formatTranscriptRange(s.startMs, s.endMs)}]
+                    </span>
+                    <span className="align-top">{s.text.replace(/\n+/g, ' ').trim()}</span>
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : (
+            <div
+              ref={summaryReadRef}
+              role="presentation"
+              onMouseUp={onReadMouseUp}
+              className="min-h-[min(120px,28vh)] w-full max-w-none selection:bg-amber-200/50"
+            >
+              <AiSummaryMarkdown
+                markdown={
+                  editedSummary.trim()
+                    ? normalizeSavedSummaryMarkdown(editedSummary)
+                    : '*Nothing here yet.*'
+                }
+              />
+            </div>
+          )}
+        </section>
+
+        {readSelection && !summaryEditing && recordingContentTab === 'summary' ? (
+          <div
+            ref={selectionPopoverRef}
+            className="fixed z-50 -translate-x-1/2 -translate-y-full"
+            style={{ left: readSelection.left, top: readSelection.top - 6 }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard.writeText(readSelection.text);
+                setReadSelection(null);
+                window.getSelection()?.removeAllRanges();
+              }}
+              className="cursor-pointer rounded-md bg-white px-2 py-1 text-[11px] font-medium text-neutral-800 shadow-md hover:bg-neutral-100"
+            >
+              Copy
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      <RecordingReprocessModal
+        open={reprocessOpen}
+        languageOptions={MEETING_LANGUAGE_OPTIONS}
+        selectedLanguageId={preferredMeetingLanguage}
+        onSelectLanguageId={persistMeetingLanguage}
+        onClose={() => setReprocessOpen(false)}
+        busy={reprocessBusy}
+        onReprocess={async () => {
+          setReprocessBusy(true);
+          try {
+            const res = await fetch(
+              `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/reprocess`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ openRouterSttModel: preferredSttModel }),
+                credentials: 'same-origin',
+              }
+            );
+            const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+            if (!res.ok || !data.ok) {
+              console.warn('[reprocess]', data.error ?? res.status);
+              return false;
+            }
+            summaryDirty.current = false;
+            setSummaryEditing(false);
+            setPollKick((k) => k + 1);
+            return true;
+          } finally {
+            setReprocessBusy(false);
+          }
+        }}
+      />
+
+      {attendeeModel != null ? (
+        <RecordingAttendeesModal
+          open={attendeesOpen}
+          title={titleForRow(row)}
+          subtitle={`${ownerName} · ${formatDetailTime(row.startedAt ?? row.createdAt)} · ${meetingLanguageLabel}`}
+          invited={attendeeModel.invited}
+          attended={attendeeModel.attended}
+          onClose={() => setAttendeesOpen(false)}
+        />
+      ) : null}
+
+      <RecordingPlaybackBar
+        ref={playbackBarRef}
+        workspaceId={workspaceId}
+        recordingId={recordingId}
+        partCount={Math.max(0, row.uploadedParts)}
+        mergedMediaUrl={
+          row.mergedR2Key
+            ? `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/media`
+            : null
+        }
+        captureMode={row.captureMode}
+        resolvedRecordingTotalSec={resolvedDurationSeconds}
+        onPlaybackDurationResolved={onPlaybackDurationResolved}
+        onHasVideoTrackChange={onHasVideoTrack}
+      />
+
+      <AnimatePresence>
+        {aiChatOpen ? (
+          <>
+            <motion.button
+              key="ai-chat-backdrop"
+              type="button"
+              aria-label="Close AI chat"
+              className="fixed inset-0 z-50 cursor-pointer bg-neutral-950/20"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              onClick={() => setAiChatOpen(false)}
+            />
+            <motion.aside
+              key="ai-chat-panel"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ai-chat-title"
+              className="fixed inset-y-0 right-0 z-[60] flex w-[min(100vw,420px)] flex-col bg-white"
+              initial={{ x: '100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '100%' }}
+              transition={{ duration: 0.22, ease: [0.25, 0.1, 0.25, 1] }}
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3">
+                <h2 id="ai-chat-title" className="text-xs font-semibold text-neutral-900">
+                  AI Chat
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setAiChatOpen(false)}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="paper-scrollbar-hidden flex-1 overflow-y-auto px-4 py-4">
+                <p className="text-xs leading-relaxed text-neutral-600">
+                  Chat for this meeting will appear here once meeting Q&A is connected.
+                </p>
+              </div>
+            </motion.aside>
+          </>
+        ) : null}
+      </AnimatePresence>
+    </div>
+  );
+}

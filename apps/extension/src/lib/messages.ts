@@ -3,6 +3,8 @@ export const PAPER_MESSAGE = {
   SET_RECORDING_MODE: 'PAPER_SET_RECORDING_MODE',
   /** Open the web app login and `/extension/connect` in a new tab. */
   OPEN_EXTENSION_LOGIN: 'PAPER_OPEN_EXTENSION_LOGIN',
+  /** Open an arbitrary URL in a new tab (in-page UI cannot use `chrome.tabs` — only the worker can). */
+  OPEN_URL_IN_NEW_TAB: 'PAPER_OPEN_URL_IN_NEW_TAB',
   GET_CAPTURE_SOURCES: 'PAPER_GET_CAPTURE_SOURCES',
   START_CAPTURE: 'PAPER_START_CAPTURE',
   GET_STATE: 'PAPER_GET_STATE',

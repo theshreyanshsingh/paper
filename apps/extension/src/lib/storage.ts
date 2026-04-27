@@ -5,6 +5,8 @@ import {
   PAPER_DEFAULT_WORKSPACE_ID,
   PAPER_OAUTH_STATE_KEY,
   PAPER_RECORDING_MODE_KEY,
+  PAPER_INCLUDE_MIC_KEY,
+  PAPER_EXT_MIC_PRIMER_KEY,
   PAPER_SESSION_KEY,
   PAPER_WORKSPACE_ID_KEY,
   recordingModeSchema,
@@ -100,4 +102,22 @@ export async function getRecordingMode(): Promise<RecordingMode | undefined> {
 export async function setRecordingMode(mode: RecordingMode): Promise<void> {
   recordingModeSchema.parse(mode);
   await chrome.storage.local.set({ [PAPER_RECORDING_MODE_KEY]: mode });
+}
+
+export async function getIncludeMicrophone(): Promise<boolean> {
+  const raw = await chrome.storage.local.get([PAPER_INCLUDE_MIC_KEY]);
+  const v = raw[PAPER_INCLUDE_MIC_KEY] as unknown;
+  if (typeof v === 'boolean') {
+    return v;
+  }
+  return true;
+}
+
+export async function setIncludeMicrophone(on: boolean): Promise<void> {
+  await chrome.storage.local.set({ [PAPER_INCLUDE_MIC_KEY]: on });
+}
+
+export async function getExtMicPrimer(): Promise<boolean> {
+  const raw = await chrome.storage.local.get([PAPER_EXT_MIC_PRIMER_KEY]);
+  return raw[PAPER_EXT_MIC_PRIMER_KEY] === true;
 }

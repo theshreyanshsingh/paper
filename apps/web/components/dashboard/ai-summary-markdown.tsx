@@ -4,30 +4,38 @@ import remarkGfm from 'remark-gfm';
 
 const components: Components = {
   p: ({ children }) => (
-    <p className="mt-2 text-xs font-sans leading-relaxed text-neutral-700 first:mt-0">{children}</p>
+    <p className="mt-3 text-xs font-sans leading-relaxed text-neutral-700 first:mt-0">{children}</p>
   ),
   ul: ({ children }) => (
-    <ul className="mt-2 list-disc space-y-1 pl-4 font-sans text-xs text-neutral-700">{children}</ul>
+    <ul className="my-4 list-disc space-y-2.5 pl-5 font-sans text-xs text-neutral-700 first:mt-0">{children}</ul>
   ),
   ol: ({ children }) => (
-    <ol className="mt-2 list-decimal space-y-1 pl-4 font-sans text-xs text-neutral-700">{children}</ol>
+    <ol className="my-4 list-decimal space-y-2.5 pl-5 font-sans text-xs text-neutral-700 first:mt-0">{children}</ol>
   ),
-  li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+  li: ({ children }) => <li className="leading-relaxed [&>ul]:mt-2 [&>ol]:mt-2 [&>p]:mt-2">{children}</li>,
   strong: ({ children }) => <strong className="font-semibold text-neutral-900">{children}</strong>,
   em: ({ children }) => <em className="italic text-neutral-700">{children}</em>,
   h1: ({ children }) => (
-    <h3 className="mt-4 font-sans text-sm font-semibold text-neutral-900 first:mt-0">{children}</h3>
+    <h1 className="mt-10 scroll-m-20 border-b border-neutral-100 pb-2 font-sans text-sm font-semibold tracking-tight text-neutral-900 first:mt-0">
+      {children}
+    </h1>
   ),
   h2: ({ children }) => (
-    <h3 className="mt-4 font-sans text-sm font-semibold text-neutral-900 first:mt-0">{children}</h3>
+    <h2 className="mt-9 scroll-m-20 border-b border-neutral-100 pb-2 font-sans text-sm font-semibold tracking-tight text-neutral-900 first:mt-0">
+      {children}
+    </h2>
   ),
   h3: ({ children }) => (
-    <h3 className="mt-3 font-sans text-sm font-semibold text-neutral-900 first:mt-0">{children}</h3>
+    <h3 className="mt-8 scroll-m-20 pb-1 font-sans text-sm font-semibold tracking-tight text-neutral-900 first:mt-0">
+      {children}
+    </h3>
   ),
   blockquote: ({ children }) => (
-    <blockquote className="mt-2 font-sans text-xs italic text-neutral-600">{children}</blockquote>
+    <blockquote className="my-4 border-l-2 border-neutral-200 pl-3 font-sans text-xs italic leading-relaxed text-neutral-600">
+      {children}
+    </blockquote>
   ),
-  hr: () => <hr className="my-4 border-neutral-200" />,
+  hr: () => <hr className="my-8 border-neutral-200" />,
   a: ({ href, children }) => (
     <a
       href={href}
@@ -54,20 +62,22 @@ const components: Components = {
     );
   },
   pre: ({ children }) => (
-    <pre className="mt-2 overflow-x-auto rounded-md bg-neutral-100 p-2 font-mono text-[11px] text-neutral-800 [&_code]:bg-transparent">
+    <pre className="my-4 overflow-x-auto rounded-md bg-neutral-100 p-3 font-mono text-[11px] text-neutral-800 [&_code]:bg-transparent">
       {children}
     </pre>
   ),
   table: ({ children }) => (
-    <div className="mt-2 overflow-x-auto">
+    <div className="my-5 overflow-x-auto">
       <table className="w-full border-collapse font-sans text-xs text-neutral-800">{children}</table>
     </div>
   ),
   thead: ({ children }) => <thead className="bg-neutral-50">{children}</thead>,
   th: ({ children }) => (
-    <th className="px-2 py-1 text-left text-xs font-semibold text-neutral-900">{children}</th>
+    <th className="px-3 py-2.5 text-left text-xs font-semibold text-neutral-900">{children}</th>
   ),
-  td: ({ children }) => <td className="px-2 py-1 text-xs text-neutral-700">{children}</td>,
+  td: ({ children }) => (
+    <td className="px-3 py-2.5 align-top text-xs leading-relaxed text-neutral-700">{children}</td>
+  ),
   tr: ({ children }) => <tr>{children}</tr>,
 };
 

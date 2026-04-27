@@ -13,6 +13,7 @@ export default defineConfig({
         background: resolve(__dirname, 'src/background/index.ts'),
         offscreen: resolve(__dirname, 'src/offscreen/index.ts'),
         popup: resolve(__dirname, 'app/popup/index.html'),
+        'mic-embed': resolve(__dirname, 'app/mic-grant/embed.html'),
       },
       output: {
         entryFileNames: '[name].js',
