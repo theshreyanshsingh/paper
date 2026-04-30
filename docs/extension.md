@@ -41,7 +41,7 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 
 ## Permissions
 
-`manifest.json` includes `http://localhost:3000/*` and `http://127.0.0.1:3000/*` in `externally_connectable` for the token bridge. For a deployed app, add your production `https://` origin before release and adjust the default app URL in the popup or settings.
+`manifest.json` includes `http://localhost:3000/*` and `http://127.0.0.1:3000/*` plus **`https://paper.nearzero.dev/*`** in `externally_connectable` for the token bridge. Change these origins if your production web hostname differs.
 
 ## Architecture (how it fits the backend)
 

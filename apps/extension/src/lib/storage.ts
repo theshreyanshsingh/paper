@@ -2,6 +2,7 @@ import {
   PAPER_API_BASE_KEY,
   PAPER_APP_BASE_KEY,
   PAPER_DEFAULT_API_BASE,
+  PAPER_DEFAULT_APP_BASE,
   PAPER_DEFAULT_WORKSPACE_ID,
   PAPER_OAUTH_STATE_KEY,
   PAPER_RECORDING_MODE_KEY,
@@ -15,7 +16,6 @@ import {
   type SessionState,
 } from '@paper/shared';
 
-const DEFAULT_BASE = 'http://localhost:3000';
 const LEGACY_APP_BASE_KEY = 'paperAppBaseUrl';
 
 export async function getAppBaseUrl(): Promise<string> {
@@ -25,7 +25,7 @@ export async function getAppBaseUrl(): Promise<string> {
     return current;
   }
   const legacy = raw[LEGACY_APP_BASE_KEY] as unknown;
-  return typeof legacy === 'string' && legacy.length > 0 ? legacy : DEFAULT_BASE;
+  return typeof legacy === 'string' && legacy.length > 0 ? legacy : PAPER_DEFAULT_APP_BASE;
 }
 
 export async function setAppBaseUrl(url: string): Promise<void> {

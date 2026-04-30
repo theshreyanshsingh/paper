@@ -11,7 +11,9 @@ app.use('*', requestId);
 app.use(
   '*',
   cors({
-    origin: (origin) => origin ?? '*',
+    // Use `origin || '*'` so requests without an `Origin` header (e.g. some favicon loads)
+    // still get a valid ACAO value; `'' ?? '*'` stays empty and skips the header entirely.
+    origin: (origin) => origin || '*',
     allowHeaders: [
       'Content-Type',
       'Last-Event-ID',
@@ -26,5 +28,16 @@ app.use(
 
 app.route('/healthz', health);
 app.route('/v1', createV1());
+
+// Browsers hit `/` and `/favicon.ico` even on API hosts; explicit handlers avoid relying on
+// not-found fallbacks that have surfaced as Worker exceptions on Cloudflare for some requests.
+app.get('/', (c) =>
+  c.json({
+    service: 'paper-api',
+    healthz: '/healthz',
+    v1: '/v1',
+  })
+);
+app.get('/favicon.ico', () => new Response(null, { status: 204 }));
 
 export default { fetch: app.fetch };

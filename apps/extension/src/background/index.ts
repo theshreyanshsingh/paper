@@ -254,7 +254,11 @@ chrome.action.onClicked.addListener((tab) => {
   })();
 });
 
-const DEFAULT_TRUSTED_APP_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000'] as const;
+const DEFAULT_TRUSTED_APP_ORIGINS = [
+  'https://paper.nearzero.dev',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+] as const;
 
 async function isTrustedAppOrigin(u: string | undefined): Promise<boolean> {
   if (!u) {
