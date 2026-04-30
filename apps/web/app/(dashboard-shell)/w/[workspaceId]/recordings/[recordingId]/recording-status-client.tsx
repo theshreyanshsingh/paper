@@ -5,7 +5,8 @@ import { CopyIcon, type CopyIconHandle } from '@/components/dashboard/icons/copy
 import { PencilIcon, type PencilIconHandle } from '@/components/dashboard/icons/pencil-icon';
 import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
 import { motion } from 'framer-motion';
-import { useRouter } from 'next/navigation';
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { buildRecordingAttendeeLists } from '@/lib/recording-attendees';
@@ -15,6 +16,7 @@ import {
   summaryHtmlToMarkdown,
   summaryMarkdownToHtml,
 } from '@/lib/meeting-summary-editor';
+import { omitEmptyStructuredSummarySections } from '@/lib/omit-empty-summary-sections';
 import {
   DEFAULT_MEETING_LANGUAGE_ID,
   MEETING_LANGUAGE_OPTIONS,
@@ -55,6 +57,7 @@ type Row = {
   transcriptMarkdown?: string | null;
   /** Jobs: Fireflies-style AI meeting notes (raw markdown). */
   aiSummaryMarkdown?: string | null;
+  participantEmails?: string[];
   transcriptSegments: Array<{
     id: string;
     sequence: number;
@@ -211,14 +214,18 @@ function recordingPollSnapshot(r: Row): string {
     String(r.canMutateRecording !== false),
     r.recordedByName ?? '',
     r.recordedByEmail ?? '',
+    (r.participantEmails ?? []).join('\x1e'),
   ].join('\x00');
 }
+
+type RecordingRowState = Row | null | false | 'accessDenied';
 
 export function RecordingStatusClient(props: { workspaceId: string; recordingId: string }) {
   const { workspaceId, recordingId } = props;
   const { data: session } = useSession();
   const router = useRouter();
-  const [row, setRow] = useState<Row | null | false>(null);
+  const pathname = usePathname();
+  const [row, setRow] = useState<RecordingRowState>(null);
   const [attendeesOpen, setAttendeesOpen] = useState(false);
   const [reprocessOpen, setReprocessOpen] = useState(false);
   const [reprocessBusy, setReprocessBusy] = useState(false);
@@ -347,7 +354,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   }, []);
 
   const transcriptFingerprint = useMemo(() => {
-    if (row == null || row === false) return '';
+    if (row == null || row === false || row === 'accessDenied') return '';
     return row.transcriptSegments.map((s) => s.id).join('|');
   }, [row]);
 
@@ -362,7 +369,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   }, [workspaceId, recordingId]);
 
   useEffect(() => {
-    if (row == null || row === false) return;
+    if (row == null || row === false || row === 'accessDenied') return;
     if (summaryEditing) return;
     const snap = recordingPollSnapshot(row);
     if (blockRowToEditedSummaryUntilSnapshotChangesRef.current) {
@@ -407,7 +414,15 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
       if (cancelled) return;
 
       if (res.status === 401) {
+        const cb =
+          pathname && pathname.length > 0 ? pathname : `/w/${workspaceId}/recordings/${recordingId}`;
+        router.replace(`/login?callbackUrl=${encodeURIComponent(cb)}`);
         setRow(false);
+        stopPolling();
+        return;
+      }
+      if (res.status === 403 || res.status === 404) {
+        setRow('accessDenied');
         stopPolling();
         return;
       }
@@ -444,7 +459,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
       cancelled = true;
       stopPolling();
     };
-  }, [workspaceId, recordingId, pollKick]);
+  }, [workspaceId, recordingId, pollKick, pathname, router]);
 
   useEffect(() => {
     setPlaybackDurationSec(null);
@@ -457,7 +472,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   }, []);
 
   const resolvedDurationSeconds = useMemo(() => {
-    if (row == null || row === false) return null;
+    if (row == null || row === false || row === 'accessDenied') return null;
     const transcriptEndSec =
       row.transcriptSegments.length > 0 ? transcriptDurationSeconds(row) : null;
     const wallClockSec = wallClockDurationSeconds(row.startedAt, row.endedAt);
@@ -470,7 +485,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   }, [row, playbackDurationSec]);
 
   const durationLabel = useMemo(() => {
-    if (row == null || row === false) return null;
+    if (row == null || row === false || row === 'accessDenied') return null;
     if (resolvedDurationSeconds != null && resolvedDurationSeconds > 0) {
       return formatRecordingDurationLabel(resolvedDurationSeconds);
     }
@@ -479,23 +494,37 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   }, [row, resolvedDurationSeconds]);
 
   const attendeeModel = useMemo(() => {
-    if (row == null || row === false) return null;
+    if (row == null || row === false || row === 'accessDenied') return null;
     const canMutate = row.canMutateRecording !== false;
     const hostName = canMutate
       ? (session?.user?.name ?? session?.user?.email ?? 'You')
       : (row.recordedByName?.trim() || row.recordedByEmail || 'Teammate');
     return buildRecordingAttendeeLists({
       hostName,
+      recordedByEmailLower: row.recordedByEmail?.trim().toLowerCase() ?? null,
       segments: row.transcriptSegments,
       startedAt: row.startedAt,
       endedAt: row.endedAt,
+      participantEmails: row.participantEmails,
     });
   }, [row, session?.user?.name, session?.user?.email]);
 
   if (row === false) {
     return (
-      <div className="mx-auto w-full max-w-6xl px-4 py-6 text-xs text-neutral-900 sm:px-6 lg:px-8">
-        <p>Sign in to view this recording.</p>
+      <div className="mx-auto w-full max-w-6xl px-4 py-6 text-xs text-neutral-600 sm:px-6 lg:px-8">
+        <p>Redirecting to sign in…</p>
+      </div>
+    );
+  }
+  if (row === 'accessDenied') {
+    return (
+      <div className="mx-auto w-full max-w-6xl px-4 py-6 text-xs text-neutral-600 sm:px-6 lg:px-8">
+        <p className="text-neutral-800">This recording isn’t available or you don’t have access to it.</p>
+        <p className="mt-3">
+          <Link href="/dashboard" className="font-medium text-neutral-900 underline underline-offset-2 hover:text-neutral-700">
+            Go to dashboard
+          </Link>
+        </p>
       </div>
     );
   }
@@ -874,7 +903,9 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                         return;
                       }
                       summaryDirty.current = true;
-                      setRow((r) => (r != null && r !== false ? { ...r, summaryMarkdown: md } : r));
+                      setRow((r) =>
+                        r != null && r !== false && r !== 'accessDenied' ? { ...r, summaryMarkdown: md } : r
+                      );
                       setEditedSummary(md);
                       setSummaryEditing(false);
                     })();
@@ -892,7 +923,11 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
               </p>
             ) : row.transcriptMarkdown?.trim() ? (
               <div className="min-h-[min(120px,28vh)] w-full max-w-none">
-                <AiSummaryMarkdown markdown={normalizeSavedSummaryMarkdown(row.transcriptMarkdown!)} />
+                <AiSummaryMarkdown
+                markdown={omitEmptyStructuredSummarySections(
+                  normalizeSavedSummaryMarkdown(row.transcriptMarkdown!)
+                )}
+              />
               </div>
             ) : (
               <ul className="m-0 min-h-[min(120px,28vh)] list-none space-y-3.5 p-0">
@@ -914,11 +949,11 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
               className="min-h-[min(120px,28vh)] w-full max-w-none selection:bg-amber-200/50"
             >
               <AiSummaryMarkdown
-                markdown={
+                markdown={omitEmptyStructuredSummarySections(
                   editedSummary.trim()
                     ? normalizeSavedSummaryMarkdown(editedSummary)
                     : '*Nothing here yet.*'
-                }
+                )}
               />
             </div>
           )}

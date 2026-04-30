@@ -12,6 +12,11 @@ import {
   workspaceInviteAcceptUrl,
 } from '../lib/workspace-email';
 import { sendRecordingSummaryReadyEmail } from '../lib/recording-ready-email';
+import { notifyRecordingParticipants } from '../lib/recording-participant-notify';
+import {
+  syncParticipantInviteSharesForUser,
+  syncParticipantSharesForWorkspaceMember,
+} from '../lib/sync-participant-shares';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { deleteR2Object, getR2Object, hasWritableR2Storage, putR2Object } from '../lib/r2-put';
 import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
@@ -79,6 +84,10 @@ app.post('/extension/ensure-user', requireInternal, async (c) => {
     webUserId: b.webUserId,
     email: b.email,
     name: b.name ?? null,
+  });
+  await syncParticipantInviteSharesForUser(c.env.DB, {
+    memberUserId: out.d1UserId,
+    memberEmailLower: b.email.trim().toLowerCase(),
   });
   return c.json(out);
 });
@@ -282,6 +291,35 @@ app.post('/recording/ready-email', requireInternal, async (c) => {
   return c.json(r);
 });
 
+const recordingParticipantNotifyBody = z.object({
+  recordingId: z.string().min(1).max(128),
+});
+
+/** Jobs: email participant invitees + grant workspace shares once the meeting is ready. */
+app.post('/recording/participant-notify', requireInternal, async (c) => {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingParticipantNotifyBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const r = await notifyRecordingParticipants(c.env, { recordingId: p.data.recordingId });
+  if (!r.ok) {
+    if (r.error === 'Not found') {
+      return c.json({ error: r.error }, 404);
+    }
+    if (r.error === 'Meeting is not ready') {
+      return c.json({ error: r.error }, 400);
+    }
+    return c.json({ error: r.error }, 502);
+  }
+  return c.json({ ok: true });
+});
+
 const recordingLookupBody = z.object({
   webUserId: z.string().min(1),
   workspaceId: z.string().min(1),
@@ -293,6 +331,12 @@ const recordingListBody = z.object({
   workspaceId: z.string().min(1),
   limit: z.number().int().min(1).max(100).optional(),
   scope: z.enum(['mine', 'shared']).optional().default('mine'),
+  /** Pagination: unix seconds matching `ORDER BY COALESCE(r.started_at, r.created_at) DESC`. */
+  cursorSortTs: z.number().int().optional(),
+  /** Pagination: tie-break recording id from previous page last row. */
+  cursorId: z.string().min(1).optional(),
+  /** Server-side substring match on title / tab title / URL (case-insensitive). */
+  search: z.string().max(200).optional(),
 });
 
 /** Next.js: list recordings for the logged-in web user. */
@@ -318,18 +362,15 @@ app.post('/recording/list', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const d1UserId = map.d1_user_id;
-  const limit = b.limit ?? 50;
-
-  if (b.scope === 'shared') {
-    const member = await c.env.DB.prepare(
-      'SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 LIMIT 1'
-    )
-      .bind(b.workspaceId, d1UserId)
-      .first<{ ok: number }>();
-    if (!member) {
-      return c.json({ error: 'Not a workspace member' }, 403);
-    }
+  const pageLimit = Math.min(Math.max(b.limit ?? 50, 1), 100);
+  const fetchLimit = pageLimit + 1;
+  const cursorTs = b.cursorSortTs;
+  const cursorId = b.cursorId;
+  if ((cursorTs === undefined) !== (cursorId === undefined)) {
+    return c.json({ error: 'cursorSortTs and cursorId must both be set or both omitted' }, 400);
   }
+  const hasCursor = cursorTs !== undefined && cursorId !== undefined;
+  const searchNeedle = (b.search ?? '').trim();
 
   const sep = '\u001f';
   const speakerLabelsFromSubqueryCsv = (csv: string | null): string[] => {
@@ -342,11 +383,30 @@ app.post('/recording/list', requireInternal, async (c) => {
   };
 
   if (b.scope === 'shared') {
-    /**
-     * Shared recordings can live in any workspace where the viewer is a member (e.g. team),
-     * while the web shell often opens `/w/{firstMembership}` (personal). Filtering only
-     * `r.workspace_id = URL` hid shares made in other workspaces the same user belongs to.
-     */
+    /** Recordings explicitly shared with this user (`recording_shares`), including participant-invite shares where they are not a member of the host workspace. */
+    const sharedWhereFragments: string[] = [];
+    const sharedBinds: unknown[] = [d1UserId];
+    if (hasCursor) {
+      sharedWhereFragments.push(
+        `AND (
+          COALESCE(r.started_at, r.created_at) < ?
+          OR (COALESCE(r.started_at, r.created_at) = ? AND r.id < ?)
+        )`
+      );
+      sharedBinds.push(cursorTs!, cursorTs!, cursorId!);
+    }
+    if (searchNeedle.length > 0) {
+      sharedWhereFragments.push(
+        `AND (
+          instr(lower(coalesce(r.title,'')), lower(?)) > 0
+          OR instr(lower(coalesce(r.source_tab_title,'')), lower(?)) > 0
+          OR instr(lower(coalesce(r.source_url,'')), lower(?)) > 0
+        )`
+      );
+      sharedBinds.push(searchNeedle, searchNeedle, searchNeedle);
+    }
+    sharedBinds.push(fetchLimit);
+
     const sharedRows = await c.env.DB.prepare(
       `SELECT
        r.id, r.workspace_id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
@@ -362,20 +422,16 @@ app.post('/recording/list', requireInternal, async (c) => {
          WHERE s3.recording_id = r.id AND length(trim(coalesce(s3.speaker_label, ''))) > 0
        )) as speaker_labels_csv
      FROM recordings r
-     INNER JOIN recording_shares sh ON sh.recording_id = r.id
-       AND sh.shared_with_user_id = ?1
-       AND sh.workspace_id = r.workspace_id
+     INNER JOIN recording_shares sh ON sh.recording_id = r.id AND sh.workspace_id = r.workspace_id
      LEFT JOIN users u ON u.id = r.user_id
      LEFT JOIN recording_transcript_segments s ON s.recording_id = r.id
-     WHERE EXISTS (
-       SELECT 1 FROM workspace_members wm
-       WHERE wm.workspace_id = r.workspace_id AND wm.user_id = ?1
-     )
+     WHERE sh.shared_with_user_id = ?
+       ${sharedWhereFragments.join('\n       ')}
      GROUP BY r.id, r.workspace_id, r.user_id, u.name, u.email
-     ORDER BY COALESCE(r.started_at, r.created_at) DESC
-     LIMIT ?2`
+     ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
+     LIMIT ?`
     )
-      .bind(d1UserId, limit)
+      .bind(...sharedBinds)
       .all<{
         id: string;
         workspace_id: string;
@@ -397,8 +453,18 @@ app.post('/recording/list', requireInternal, async (c) => {
         transcript_end_ms: number | null;
         speaker_labels_csv: string | null;
       }>();
+
+    const rawShared = sharedRows.results ?? [];
+    const sharedMore = rawShared.length > pageLimit;
+    const sharedSlice = sharedMore ? rawShared.slice(0, pageLimit) : rawShared;
+    const sharedLast = sharedSlice[sharedSlice.length - 1];
+    const sharedNext =
+      sharedMore && sharedLast
+        ? { sortTs: sharedLast.started_at ?? sharedLast.created_at, id: sharedLast.id }
+        : null;
+
     return c.json({
-      recordings: (sharedRows.results ?? []).map((r) => ({
+      recordings: sharedSlice.map((r) => ({
         id: r.id,
         workspaceId: r.workspace_id,
         title: r.title,
@@ -423,8 +489,32 @@ app.post('/recording/list', requireInternal, async (c) => {
         recordedByName: r.owner_name,
         recordedByEmail: r.owner_email,
       })),
+      nextCursor: sharedNext,
     });
   }
+
+  const mineWhereFragments: string[] = [];
+  const mineBinds: unknown[] = [b.workspaceId, d1UserId];
+  if (hasCursor) {
+    mineWhereFragments.push(
+      `AND (
+        COALESCE(r.started_at, r.created_at) < ?
+        OR (COALESCE(r.started_at, r.created_at) = ? AND r.id < ?)
+      )`
+    );
+    mineBinds.push(cursorTs!, cursorTs!, cursorId!);
+  }
+  if (searchNeedle.length > 0) {
+    mineWhereFragments.push(
+      `AND (
+        instr(lower(coalesce(r.title,'')), lower(?)) > 0
+        OR instr(lower(coalesce(r.source_tab_title,'')), lower(?)) > 0
+        OR instr(lower(coalesce(r.source_url,'')), lower(?)) > 0
+      )`
+    );
+    mineBinds.push(searchNeedle, searchNeedle, searchNeedle);
+  }
+  mineBinds.push(fetchLimit);
 
   const mineRows = await c.env.DB.prepare(
     `SELECT
@@ -440,12 +530,13 @@ app.post('/recording/list', requireInternal, async (c) => {
        )) as speaker_labels_csv
      FROM recordings r
      LEFT JOIN recording_transcript_segments s ON s.recording_id = r.id
-     WHERE r.workspace_id = ?1 AND r.user_id = ?2
+     WHERE r.workspace_id = ? AND r.user_id = ?
+       ${mineWhereFragments.join('\n       ')}
      GROUP BY r.id, r.workspace_id
-     ORDER BY COALESCE(r.started_at, r.created_at) DESC
-     LIMIT ?3`
+     ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
+     LIMIT ?`
   )
-    .bind(b.workspaceId, d1UserId, limit)
+    .bind(...mineBinds)
     .all<{
       id: string;
       workspace_id: string;
@@ -465,8 +556,16 @@ app.post('/recording/list', requireInternal, async (c) => {
       transcript_end_ms: number | null;
       speaker_labels_csv: string | null;
     }>();
+
+  const rawMine = mineRows.results ?? [];
+  const mineMore = rawMine.length > pageLimit;
+  const mineSlice = mineMore ? rawMine.slice(0, pageLimit) : rawMine;
+  const mineLast = mineSlice[mineSlice.length - 1];
+  const mineNext =
+    mineMore && mineLast ? { sortTs: mineLast.started_at ?? mineLast.created_at, id: mineLast.id } : null;
+
   return c.json({
-    recordings: (mineRows.results ?? []).map((r) => ({
+    recordings: mineSlice.map((r) => ({
       id: r.id,
       workspaceId: r.workspace_id,
       title: r.title,
@@ -491,6 +590,7 @@ app.post('/recording/list', requireInternal, async (c) => {
       recordedByName: null,
       recordedByEmail: null,
     })),
+    nextCursor: mineNext,
   });
 });
 
@@ -561,6 +661,14 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     return c.json({ error: 'Not found' }, 404);
   }
   const canMutateRecording = r.user_id === map.d1_user_id;
+  const participantRows = await c.env.DB.prepare(
+    `SELECT email FROM recording_participant_invites WHERE recording_id = ?1 ORDER BY created_at ASC`
+  )
+    .bind(r.id)
+    .all<{ email: string }>();
+  const participantEmails = (participantRows.results ?? [])
+    .map((x) => x.email.trim())
+    .filter((e) => e.length > 0);
   const segments = await c.env.DB.prepare(
     `SELECT id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at
      FROM recording_transcript_segments
@@ -602,6 +710,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     canMutateRecording,
     recordedByName: r.owner_name,
     recordedByEmail: r.owner_email,
+    participantEmails,
     transcriptSegments: (segments.results ?? []).map((s) => ({
       id: s.id,
       sequence: s.sequence,
@@ -1424,6 +1533,11 @@ app.post('/workspace/accept-invite', requireInternal, async (c) => {
     await c.env.DB.prepare('UPDATE workspace_invites SET accepted_at = ?1 WHERE id = ?2')
       .bind(now, inv.id)
       .run();
+    await syncParticipantSharesForWorkspaceMember(c.env.DB, {
+      workspaceId: inv.workspace_id,
+      memberUserId: map.d1_user_id,
+      memberEmailLower: userRow.email.trim().toLowerCase(),
+    });
     return c.json({ ok: true, workspaceId: inv.workspace_id, alreadyMember: true });
   }
   const mid = crypto.randomUUID();
@@ -1435,6 +1549,11 @@ app.post('/workspace/accept-invite', requireInternal, async (c) => {
   await c.env.DB.prepare('UPDATE workspace_invites SET accepted_at = ?1 WHERE id = ?2')
     .bind(now, inv.id)
     .run();
+  await syncParticipantSharesForWorkspaceMember(c.env.DB, {
+    workspaceId: inv.workspace_id,
+    memberUserId: map.d1_user_id,
+    memberEmailLower: userRow.email.trim().toLowerCase(),
+  });
   return c.json({ ok: true, workspaceId: inv.workspace_id, alreadyMember: false });
 });
 
@@ -1635,12 +1754,19 @@ app.post('/user/preferences-get', requireInternal, async (c) => {
   if (!map) {
     return c.json({ error: 'User not linked' }, 404);
   }
-  const row = await c.env.DB.prepare('SELECT popup_ai_model_id, dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1')
+  const row = await c.env.DB.prepare(
+    'SELECT popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled FROM user_preferences WHERE user_id = ?1'
+  )
     .bind(map.d1_user_id)
-    .first<{ popup_ai_model_id: string | null; dashboard_chat_model_id: string | null }>();
+    .first<{
+      popup_ai_model_id: string | null;
+      dashboard_chat_model_id: string | null;
+      participant_emails_enabled: number | null;
+    }>();
   return c.json({
     popupAiModelId: row?.popup_ai_model_id ?? null,
     dashboardChatModelId: row?.dashboard_chat_model_id ?? null,
+    participantEmailsEnabled: row?.participant_emails_enabled !== 0,
   });
 });
 
@@ -1648,9 +1774,16 @@ const userPrefsSetBody = z.object({
   webUserId: z.string().min(1),
   popupAiModelId: z.string().max(256).nullable().optional(),
   dashboardChatModelId: z.string().max(128).nullable().optional(),
-}).refine((b) => b.popupAiModelId !== undefined || b.dashboardChatModelId !== undefined, {
-  message: 'At least one preference field is required',
-});
+  participantEmailsEnabled: z.boolean().optional(),
+}).refine(
+  (b) =>
+    b.popupAiModelId !== undefined ||
+    b.dashboardChatModelId !== undefined ||
+    b.participantEmailsEnabled !== undefined,
+  {
+    message: 'At least one preference field is required',
+  }
+);
 
 app.post('/user/preferences-set', requireInternal, async (c) => {
   if (!c.env.DB) {
@@ -1679,21 +1812,28 @@ app.post('/user/preferences-set', requireInternal, async (c) => {
   }
   const now = Math.floor(Date.now() / 1000);
   const existing = await c.env.DB.prepare(
-    'SELECT popup_ai_model_id, dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1'
+    'SELECT popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled FROM user_preferences WHERE user_id = ?1'
   )
     .bind(map.d1_user_id)
-    .first<{ popup_ai_model_id: string | null; dashboard_chat_model_id: string | null }>();
+    .first<{
+      popup_ai_model_id: string | null;
+      dashboard_chat_model_id: string | null;
+      participant_emails_enabled: number | null;
+    }>();
   const popup = b.popupAiModelId !== undefined ? b.popupAiModelId : existing?.popup_ai_model_id ?? null;
   const dash =
     b.dashboardChatModelId !== undefined ? b.dashboardChatModelId : existing?.dashboard_chat_model_id ?? null;
+  const participantEmailsFlag =
+    b.participantEmailsEnabled !== undefined ? (b.participantEmailsEnabled ? 1 : 0) : (existing?.participant_emails_enabled ?? 1);
   await c.env.DB.prepare(
-    `INSERT INTO user_preferences (user_id, popup_ai_model_id, dashboard_chat_model_id, updated_at) VALUES (?1, ?2, ?3, ?4)
+    `INSERT INTO user_preferences (user_id, popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
      ON CONFLICT(user_id) DO UPDATE SET
        popup_ai_model_id = excluded.popup_ai_model_id,
        dashboard_chat_model_id = excluded.dashboard_chat_model_id,
+       participant_emails_enabled = excluded.participant_emails_enabled,
        updated_at = excluded.updated_at`
   )
-    .bind(map.d1_user_id, popup, dash, now)
+    .bind(map.d1_user_id, popup, dash, participantEmailsFlag, now)
     .run();
   return c.json({ ok: true });
 });

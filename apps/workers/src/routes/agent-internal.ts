@@ -4,6 +4,7 @@ import {
   agentAppendMessageBodySchema,
   agentContinueBodySchema,
   agentCreateThreadBodySchema,
+  agentSeedBranchBodySchema,
   agentListThreadsQuerySchema,
   agentPatchThreadBodySchema,
   agentThreadIdQuerySchema,
@@ -23,6 +24,9 @@ import {
   createAgentThread,
   deleteAgentThreadForOwner,
   getThreadRow,
+  insertAssistantJson,
+  insertUserMessage,
+  loadBranchChildThreadsByAnchor,
   loadUiChatTurns,
   renameAgentThreadForOwner,
 } from '../agent/store';
@@ -238,6 +242,118 @@ app.get('/threads', requireInternal, async (c) => {
   return c.json({ threads: rows.results ?? [] });
 });
 
+function unixSecondsFromClientClock(ts: number | undefined, fallbackSec: number): number {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return fallbackSec;
+  if (ts > 100_000_000_000) return Math.floor(ts / 1000);
+  return Math.floor(ts);
+}
+
+/** Create thread + persist inherited dashboard transcript after branch (no LLM). */
+app.post('/threads/seed-branch', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = agentSeedBranchBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+
+  const parentTid = b.parentThreadId?.trim();
+  const anchorMid = b.branchAnchorMessageId?.trim();
+  if (parentTid && anchorMid) {
+    const parentRow = await getThreadRow(c.env.DB, parentTid, b.workspaceId, resolved.d1UserId);
+    if (!parentRow) {
+      return c.json({ error: 'Parent thread not found' }, 404);
+    }
+    const anchor = await c.env.DB
+      .prepare(`SELECT thread_id, role FROM agent_messages WHERE id = ?1`)
+      .bind(anchorMid)
+      .first<{ thread_id: string; role: string }>();
+    if (!anchor || anchor.thread_id !== parentTid || anchor.role !== 'assistant') {
+      return c.json({ error: 'Invalid branch anchor message' }, 400);
+    }
+  }
+
+  const nowBase = Math.floor(Date.now() / 1000);
+  let threadId: string;
+  try {
+    threadId = await createAgentThread(c.env.DB, b.workspaceId, resolved.d1UserId, null, null, nowBase);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: msg.slice(0, 480) }, 500);
+  }
+
+  try {
+    let i = 0;
+    for (const t of b.turns) {
+      const fallbackSec = nowBase + i;
+      const ts = unixSecondsFromClientClock(t.createdAt, fallbackSec);
+      if (t.role === 'user') {
+        const recordingIds =
+          t.recordings?.map((r) => r.id.trim()).filter((id) => id.length > 0) ?? [];
+        if (recordingIds.length) {
+          for (const rid of recordingIds) {
+            const rec = await c.env.DB
+              .prepare(`SELECT user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
+              .bind(rid, b.workspaceId)
+              .first<{ user_id: string }>();
+            if (!rec) {
+              throw new Error('Recording not found');
+            }
+            const accessOk = await viewerCanAccessWorkspaceRecording(
+              c.env.DB,
+              b.workspaceId,
+              rid,
+              rec.user_id,
+              resolved.d1UserId
+            );
+            if (!accessOk) throw new Error('Recording not accessible');
+          }
+        }
+        await insertUserMessage(
+          c.env.DB,
+          threadId,
+          {
+            text: t.text,
+            ...(recordingIds.length ? { recordingIds } : {}),
+          },
+          undefined,
+          ts
+        );
+      } else {
+        await insertAssistantJson(c.env.DB, threadId, { text: t.text }, ts);
+      }
+      i += 1;
+    }
+    if (parentTid && anchorMid) {
+      await c.env.DB
+        .prepare(
+          `INSERT INTO agent_branch_roots (child_thread_id, parent_thread_id, branch_anchor_message_id, created_at)
+           VALUES (?1, ?2, ?3, ?4)`
+        )
+        .bind(threadId, parentTid, anchorMid, nowBase)
+        .run();
+    }
+  } catch (err) {
+    await deleteAgentThreadForOwner(c.env.DB, threadId, b.workspaceId, resolved.d1UserId);
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: msg.slice(0, 480) }, 400);
+  }
+
+  return c.json({ threadId, inheritedTurnCount: b.turns.length });
+});
+
 async function pipeAgentTurnToSse(
   c: { env: PaperBindings; json: (o: unknown, s?: number) => Response },
   params: {
@@ -385,7 +501,12 @@ app.get('/threads/:tid/messages', requireInternal, async (c) => {
   if (!row) {
     return c.json({ error: 'Thread not found' }, 404);
   }
-  const messages = await loadUiChatTurns(c.env.DB, threadId, workspaceId, resolved.d1UserId);
+  const turns = await loadUiChatTurns(c.env.DB, threadId, workspaceId, resolved.d1UserId);
+  const byAnchor = await loadBranchChildThreadsByAnchor(c.env.DB, threadId);
+  const messages = turns.map((t) => {
+    const ids = t.role === 'assistant' ? byAnchor.get(t.id) : undefined;
+    return ids?.length ? { ...t, branchedIntoThreadIds: ids } : t;
+  });
   return c.json({ messages });
 });
 

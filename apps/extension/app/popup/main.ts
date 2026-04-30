@@ -1,4 +1,6 @@
 import {
+  MAX_RECORDING_PARTICIPANT_EMAILS,
+  normalizeParticipantEmail,
   PAPER_EXT_MIC_PRIMER_KEY,
   PAPER_SESSION_KEY,
   paperUiCopy,
@@ -8,6 +10,7 @@ import {
 import { PAPER_MESSAGE } from '../../src/lib/messages';
 import { PAPER_INPAGE_HOST_ID, PAPER_EXT_ROOT_ID } from '../../src/lib/inpage-ids';
 import {
+  fetchExtensionParticipantEmailsEnabled,
   getApiBaseUrl,
   getAppBaseUrl,
   getExtMicPrimer,
@@ -138,7 +141,8 @@ async function startCapturePort(
   mode: RecordingMode,
   tabId: number | undefined,
   includeMicrophone: boolean | undefined,
-  displayTitle = ''
+  displayTitle = '',
+  participantEmails: string[] = []
 ): Promise<{ ok: boolean; error?: string }> {
   const inc = includeMicrophone ?? (await getIncludeMicrophone());
   return new Promise((resolve, reject) => {
@@ -191,6 +195,7 @@ async function startCapturePort(
       tabId,
       includeMicrophone: inc,
       displayTitle,
+      participantEmails,
     });
   });
 }
@@ -422,6 +427,11 @@ async function renderReady(mode: RecordingMode): Promise<void> {
   clearCapturePoll();
   /* Avoid a previous mount's setTimeout(leave) mutating a detached #go; clear before replaceChildren. */
   clearCaptureFlowTimer();
+  const prefSession = await getSession();
+  const participantEmailsSectionEnabled =
+    prefSession?.accessToken != null
+      ? await fetchExtensionParticipantEmailsEnabled(prefSession.accessToken, await getApiBaseUrl())
+      : true;
   const includeMic = await getIncludeMicrophone();
   const extMicPrimed = await getExtMicPrimer();
   const ctaLabel = mode === 'video' ? 'Record this tab' : 'Record this tab (audio)';
@@ -453,6 +463,24 @@ async function renderReady(mode: RecordingMode): Promise<void> {
                 spellcheck="true"
                 autocomplete="off"
               />
+            </div>
+            <div class="paper-participants-section-wrap" id="participantSectionWrap" ${participantEmailsSectionEnabled ? '' : 'hidden'}>
+            <div class="paper-title-field paper-participants-field">
+              <label class="paper-label" for="participantEmailDraft">Participants</label>
+              <p class="paper-cap-hint paper-participants-hint">Optional — teammate emails in this workspace (max ${MAX_RECORDING_PARTICIPANT_EMAILS}). They get one email when the AI summary is ready and appear under Shared with me.</p>
+              <div class="paper-participants-add-row">
+                <input
+                  type="email"
+                  class="paper-input paper-participants-input"
+                  id="participantEmailDraft"
+                  placeholder="colleague@company.com"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <button type="button" class="paper-btn paper-participants-add" id="participantAddBtn">Add</button>
+              </div>
+              <div class="paper-participants-chips" id="participantChips" aria-live="polite"></div>
+            </div>
             </div>
             <div class="paper-cap-status" id="status" aria-live="polite"></div>
             ${micRadioGroupHtml(includeMic, extMicPrimed, micGrantEmbedUrl())}
@@ -538,10 +566,41 @@ async function renderReady(mode: RecordingMode): Promise<void> {
   let collapsed = false;
   recDate.textContent = formatRecorderDate();
 
+  const participantChips = wrap.querySelector('#participantChips') as HTMLElement;
+  const participantDraft = wrap.querySelector('#participantEmailDraft') as HTMLInputElement;
+  const participantAddBtn = wrap.querySelector('#participantAddBtn') as HTMLButtonElement;
+  const participantEmailsList: string[] = [];
+
+  const renderParticipantChips = () => {
+    participantChips.replaceChildren();
+    const idleLocked = idleView.classList.contains('paper-cap-idle--locked');
+    for (const email of participantEmailsList) {
+      const chip = document.createElement('span');
+      chip.className = 'paper-participant-chip';
+      const label = document.createElement('span');
+      label.className = 'paper-participant-chip-text';
+      label.textContent = email;
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'paper-participant-chip-remove';
+      rm.dataset.email = email;
+      rm.setAttribute('aria-label', `Remove ${email}`);
+      rm.textContent = '×';
+      rm.disabled = idleLocked;
+      chip.append(label, rm);
+      participantChips.appendChild(chip);
+    }
+  };
+
   const setIdleLocked = (locked: boolean) => {
     idleView.classList.toggle('paper-cap-idle--locked', locked);
     goBtn.disabled = locked;
     titleInput.disabled = locked;
+    participantDraft.disabled = locked;
+    participantAddBtn.disabled = locked;
+    participantChips.querySelectorAll('button').forEach((b) => {
+      (b as HTMLButtonElement).disabled = locked;
+    });
     wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
       b.disabled = locked;
     });
@@ -678,6 +737,49 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     }
     return { kind: 'error', message: raw };
   };
+
+  participantAddBtn.addEventListener('click', () => {
+    const parsed = normalizeParticipantEmail(participantDraft.value);
+    if (!parsed) {
+      setStatus('error', 'Enter a valid email address.');
+      return;
+    }
+    if (participantEmailsList.includes(parsed)) {
+      setStatus('info', 'That email is already listed.');
+      participantDraft.value = '';
+      return;
+    }
+    if (participantEmailsList.length >= MAX_RECORDING_PARTICIPANT_EMAILS) {
+      setStatus('error', `You can add up to ${MAX_RECORDING_PARTICIPANT_EMAILS} participants.`);
+      return;
+    }
+    participantEmailsList.push(parsed);
+    participantDraft.value = '';
+    setStatus('info', '');
+    renderParticipantChips();
+  });
+
+  participantDraft.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      participantAddBtn.click();
+    }
+  });
+
+  participantChips.addEventListener('click', (e) => {
+    const t = e.target as HTMLElement;
+    const btn = t.closest('button[data-email]') as HTMLButtonElement | null;
+    if (!btn?.dataset.email || idleView.classList.contains('paper-cap-idle--locked')) {
+      return;
+    }
+    const em = btn.dataset.email;
+    const idx = participantEmailsList.indexOf(em);
+    if (idx >= 0) {
+      participantEmailsList.splice(idx, 1);
+      renderParticipantChips();
+    }
+  });
+
   const applyCaptureState = (startedAt?: number, recordingPageUrl?: string, opts?: { animate?: boolean }) => {
     const animate = opts?.animate === true;
     const alreadyShowing =
@@ -745,6 +847,9 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     recStateSpin.hidden = true;
     recProgress.textContent = 'Background capture active';
     setGoCtaLabelText(ctaLabel);
+    participantEmailsList.length = 0;
+    participantDraft.value = '';
+    renderParticipantChips();
   };
   const syncCaptureState = async (): Promise<boolean> => {
     try {
@@ -816,7 +921,13 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     setGoCtaLabelText('Starting recording...');
     clearCapturePoll();
     try {
-      const r = await startCapturePort(mode, undefined, wantMic, titleInput.value);
+      const r = await startCapturePort(
+        mode,
+        undefined,
+        wantMic,
+        titleInput.value,
+        participantEmailsSectionEnabled ? [...participantEmailsList] : []
+      );
       if (r?.ok) {
         applyCaptureState(undefined, undefined, { animate: true });
         capturePoll = setInterval(() => {

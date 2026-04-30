@@ -155,5 +155,14 @@ export async function processRecordingTranscription(
     })
       .then((r) => (r.ok ? undefined : r.text().then((t) => console.warn('[recording-stt] ready-email failed', r.status, t.slice(0, 400)))))
       .catch((e) => console.warn('[recording-stt] ready-email request failed', e));
+    void fetch(`${base}/v1/internal/recording/participant-notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
+      body: JSON.stringify({ recordingId: ev.recordingId }),
+    })
+      .then((r) =>
+        r.ok ? undefined : r.text().then((t) => console.warn('[recording-stt] participant-notify failed', r.status, t.slice(0, 400)))
+      )
+      .catch((e) => console.warn('[recording-stt] participant-notify request failed', e));
   }
 }

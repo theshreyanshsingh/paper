@@ -652,11 +652,18 @@ function isSubstantiveAssistantReply(assistantMd: string, plain: string): boolea
   const lead = answerLeadSentence(plain, 200).toLowerCase();
   const canned =
     /\bhow can i help\b/.test(lead) ||
+    /\bhow may i help\b/.test(lead) ||
+    /\bwhat can i do for you\b/.test(lead) ||
     /\bwhat would you like\b/.test(lead) ||
     /\bwhat do you want to\b/.test(lead) ||
+    /\bwhat'?s up\b/.test(lead) ||
     /\bgood to (?:meet|see) you\b/.test(lead) ||
     /\b(is there anything|anything else)\b/.test(lead) ||
-    /\blet me know (?:if )?what\b/.test(lead);
+    /\blet me know (?:if )?what\b/.test(lead) ||
+    /\bi'?m here\b/.test(lead) ||
+    /\bhere if you want\b/.test(lead) ||
+    /\bdig into\b/.test(lead) ||
+    /\bprocessing some news\b/.test(lead);
   if (canned && wordCount < 70) return false;
 
   return wordCount >= 18 && !canned;
@@ -667,6 +674,19 @@ function shouldSuggestFollowUps(userRaw: string, assistantBodyMd: string, assist
   if (!isTrivialSmallTalk(userRaw)) return true;
   const wc = assistantPlain.split(/\s+/).filter((w) => w.replace(/[^\w]/g, '').length >= 2).length;
   return wc >= 55;
+}
+
+/** Same lightweight gate as {@link deriveFollowUpQuestions}; use before Worker follow-up fetch. */
+export function shouldOfferFollowUpSuggestions(opts: {
+  lastUser?: string | null;
+  lastAssistant?: string | null;
+}): boolean {
+  const u = opts.lastUser?.trim() ?? '';
+  const aRaw = opts.lastAssistant?.trim() ?? '';
+  if (!aRaw) return false;
+  const body = cleanBody(aRaw);
+  const plain = plainish(body);
+  return shouldSuggestFollowUps(u, body, plain);
 }
 
 export function deriveFollowUpQuestions(opts: {

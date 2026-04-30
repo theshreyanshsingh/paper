@@ -28,6 +28,12 @@ export type RecordingListItem = {
   recordedByEmail: string | null;
 };
 
+export type RecordingListCursor = {
+  /** Matches worker sort key `COALESCE(started_at, created_at)` (unix seconds). */
+  sortTs: number;
+  id: string;
+};
+
 export type RecordingLookup = Omit<
   RecordingListItem,
   'transcriptSegmentCount' | 'transcriptEndMs' | 'speakerLabels' | 'recordedByName' | 'recordedByEmail'
@@ -45,6 +51,8 @@ export type RecordingLookup = Omit<
   transcriptMarkdown?: string | null;
   /** Jobs: Fireflies-style meeting notes (raw markdown). */
   aiSummaryMarkdown?: string | null;
+  /** Participant emails captured at recording start (extension). */
+  participantEmails?: string[];
   transcriptSegments: Array<{
     id: string;
     sequence: number;
@@ -83,14 +91,42 @@ async function postInternal<T>(path: string, body: unknown): Promise<T> {
   return (await res.json()) as T;
 }
 
+export async function listWorkspaceRecordingsPage(input: {
+  webUserId: string;
+  workspaceId: string;
+  limit?: number;
+  scope?: 'mine' | 'shared';
+  cursor?: RecordingListCursor | null;
+  search?: string;
+}): Promise<{ recordings: RecordingListItem[]; nextCursor: RecordingListCursor | null }> {
+  const search = input.search?.trim();
+  const data = await postInternal<{ recordings: RecordingListItem[]; nextCursor: RecordingListCursor | null }>(
+    '/v1/internal/recording/list',
+    {
+      webUserId: input.webUserId,
+      workspaceId: input.workspaceId,
+      limit: input.limit,
+      scope: input.scope,
+      cursorSortTs: input.cursor?.sortTs,
+      cursorId: input.cursor?.id,
+      ...(search ? { search } : {}),
+    }
+  );
+  return { recordings: data.recordings, nextCursor: data.nextCursor ?? null };
+}
+
 export async function listWorkspaceRecordings(input: {
   webUserId: string;
   workspaceId: string;
   limit?: number;
   scope?: 'mine' | 'shared';
 }): Promise<RecordingListItem[]> {
-  const data = await postInternal<{ recordings: RecordingListItem[] }>('/v1/internal/recording/list', input);
-  return data.recordings;
+  const { recordings } = await listWorkspaceRecordingsPage({
+    ...input,
+    cursor: undefined,
+    search: undefined,
+  });
+  return recordings;
 }
 
 export async function lookupWorkspaceRecording(input: {

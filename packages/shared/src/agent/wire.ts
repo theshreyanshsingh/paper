@@ -89,6 +89,42 @@ export const agentCreateThreadBodySchema = z.object({
   title: z.string().max(256).optional(),
 });
 
+/** Dashboard branch: hydrate inherited transcript before first send (no agent run). */
+export const agentSeedBranchTurnSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  text: z.string().max(96_000),
+  /** Dashboard sends JS epoch ms when present; Worker stores unix seconds in D1. */
+  createdAt: z.number().int().optional(),
+  recordings: z
+    .array(z.object({ id: z.string().min(1).max(128), title: z.string().max(512) }))
+    .max(8)
+    .optional(),
+});
+
+export const agentSeedBranchBodySchema = z
+  .object({
+    webUserId: z.string().min(1),
+    workspaceId: z.string().min(1),
+    turns: z.array(agentSeedBranchTurnSchema).min(1).max(160),
+    /** When branching from an existing thread: persisted parent thread id. */
+    parentThreadId: z.string().uuid().optional(),
+    /** Assistant `agent_messages.id` on the parent thread (branch cut point). */
+    branchAnchorMessageId: z.string().uuid().optional(),
+  })
+  .superRefine((v, ctx) => {
+    const hasParent = Boolean(v.parentThreadId?.trim());
+    const hasAnchor = Boolean(v.branchAnchorMessageId?.trim());
+    if (hasParent !== hasAnchor) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'parentThreadId and branchAnchorMessageId must both be provided or both omitted',
+        path: ['parentThreadId'],
+      });
+    }
+  });
+
+export type AgentSeedBranchTurn = z.infer<typeof agentSeedBranchTurnSchema>;
+
 export const agentListThreadsQuerySchema = z.object({
   webUserId: z.string().min(1),
   workspaceId: z.string().min(1),

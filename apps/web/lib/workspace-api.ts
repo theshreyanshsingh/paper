@@ -150,6 +150,7 @@ export async function updateWorkspacePolicies(input: {
 export async function fetchUserPreferences(input: { webUserId: string }): Promise<{
   popupAiModelId: string | null;
   dashboardChatModelId: string | null;
+  participantEmailsEnabled: boolean;
 }> {
   return postInternal('/v1/internal/user/preferences-get', input);
 }
@@ -158,6 +159,7 @@ export async function saveUserPreferences(input: {
   webUserId: string;
   popupAiModelId?: string | null;
   dashboardChatModelId?: string | null;
+  participantEmailsEnabled?: boolean;
 }): Promise<{ ok: boolean }> {
   return postInternal('/v1/internal/user/preferences-set', input);
 }

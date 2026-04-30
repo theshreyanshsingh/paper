@@ -1,6 +1,7 @@
 # Paper
 
-The meeting control plane for your copilot. Open source (Apache-2.0), self-hosted.
+Paper is a Chrome extension for Google Meet, Microsoft Teams, and Zoom when you hold meetings in the browser. While you join from your usual tab, Paper saves audio so you receive recordings and searchable transcripts after processing finishes. Your workspace also gets tools to search what was said and ask questions grounded in that transcript.
 
-- Docs: /docs
-- Source: https://github.com/paper-ship/paper
+Paper does not join your bridge as an automated participant or bot. Capture stays on your machine inside Chrome with controls you operate yourself.
+
+People often look for meeting notes without an extra dial-in guest, privacy-sensitive capture, transcripts after the call instead of surprise bots, and clearer billing than legacy AI note tools. Paper targets browser-first teams who want tab-level capture rather than inviting another attendee.

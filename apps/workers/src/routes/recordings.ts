@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { recordingTranscriptionRequestedSchema } from '@paper/shared';
+import { recordingTranscriptionRequestedSchema, MAX_RECORDING_PARTICIPANT_EMAILS } from '@paper/shared';
 import { requireExtensionAuth, type ExtAuthVariables } from '../middleware/extension-auth';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { scheduleMergeInWaitUntil } from '../lib/recording-merge';
@@ -21,6 +21,7 @@ const startBodySchema = z.object({
   title: z.string().max(512).optional().nullable(),
   sourceTabTitle: z.string().max(512).optional().nullable(),
   sourceUrl: z.string().max(2048).optional().nullable(),
+  participantEmails: z.array(z.string().max(320)).max(MAX_RECORDING_PARTICIPANT_EMAILS).optional(),
 });
 
 const MAX_CAPTURE_SEC = 7 * 24 * 60 * 60;
@@ -36,6 +37,26 @@ const finalizeBodySchema = z.object({
 });
 
 const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
+
+async function participantEmailsAllowedForUser(
+  db: NonNullable<PaperBindings['DB']>,
+  userId: string
+): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT participant_emails_enabled FROM user_preferences WHERE user_id = ?1')
+    .bind(userId)
+    .first<{ participant_emails_enabled: number | null }>();
+  return row?.participant_emails_enabled !== 0;
+}
+
+app.get('/me/extension-preferences', requireExtensionAuth, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const ext = c.get('ext');
+  const participantEmailsEnabled = await participantEmailsAllowedForUser(c.env.DB, ext.sub);
+  return c.json({ participantEmailsEnabled });
+});
 
 app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => {
   if (!c.env.DB || !hasWritableR2Storage(c.env)) {
@@ -76,6 +97,35 @@ app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => 
       now
     )
     .run();
+
+  const rawParticipants = b.participantEmails ?? [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of rawParticipants) {
+    const trimmed = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (!trimmed) continue;
+    const parsed = z.string().email().safeParse(trimmed);
+    if (!parsed.success) continue;
+    if (seen.has(parsed.data)) continue;
+    seen.add(parsed.data);
+    normalized.push(parsed.data);
+  }
+  const ownerRow = await c.env.DB.prepare('SELECT lower(trim(email)) AS le FROM users WHERE id = ?1')
+    .bind(ext.sub)
+    .first<{ le: string }>();
+  const ownerLe = ownerRow?.le?.trim().toLowerCase() ?? '';
+  if (await participantEmailsAllowedForUser(c.env.DB, ext.sub)) {
+    for (const email of normalized) {
+      if (email === ownerLe) continue;
+      const invId = crypto.randomUUID();
+      await c.env.DB.prepare(
+        `INSERT OR IGNORE INTO recording_participant_invites (id, recording_id, email, notify_sent_at, created_at)
+         VALUES (?1, ?2, ?3, NULL, ?4)`
+      )
+        .bind(invId, id, email, now)
+        .run();
+    }
+  }
   return c.json({
     recordingId: id,
     r2Prefix,

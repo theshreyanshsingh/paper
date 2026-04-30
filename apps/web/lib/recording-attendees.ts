@@ -31,14 +31,19 @@ function guestNamesFromSegments(segments: Array<{ speakerLabel: string | null }>
 
 export function buildRecordingAttendeeLists(input: {
   hostName: string;
+  /** Skip participant rows that duplicate the recorder's login email. */
+  recordedByEmailLower?: string | null;
   segments: Array<{ speakerLabel: string | null }>;
   startedAt: number | null;
   endedAt: number | null;
+  /** Emails added at capture (extension); listed under Attended so invitees recognize themselves. */
+  participantEmails?: string[] | null;
 }): { invited: AttendeeItem[]; attended: AttendeeItem[]; additionalCount: number } {
   const hostName = input.hostName.trim() || 'Host';
   const hostNorm = hostName.toLowerCase();
   const guests = guestNamesFromSegments(input.segments, hostNorm);
   const range = formatSessionRange(input.startedAt, input.endedAt);
+  const ownerEmailNorm = input.recordedByEmailLower?.trim().toLowerCase() ?? '';
 
   const invited: AttendeeItem[] = [
     { id: 'host', name: hostName, role: 'host' },
@@ -50,6 +55,22 @@ export function buildRecordingAttendeeLists(input: {
       ? { ...p, detail: range }
       : { ...p, detail: range }
   );
+
+  const seenAttended = new Set(attended.map((p) => p.name.trim().toLowerCase()));
+  for (const raw of input.participantEmails ?? []) {
+    const email = raw.trim();
+    if (!email) continue;
+    const lower = email.toLowerCase();
+    if (ownerEmailNorm && lower === ownerEmailNorm) continue;
+    if (seenAttended.has(lower)) continue;
+    seenAttended.add(lower);
+    attended.push({
+      id: `participant:${lower}`,
+      name: email,
+      role: 'guest',
+      detail: range,
+    });
+  }
 
   return {
     invited,

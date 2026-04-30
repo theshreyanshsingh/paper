@@ -24,6 +24,7 @@ export async function PATCH(req: Request): Promise<NextResponse> {
   }
   let popupAiModelId: string | null | undefined;
   let dashboardChatModelId: string | null | undefined;
+  let participantEmailsEnabled: boolean | undefined;
   try {
     const raw: unknown = await req.json();
     if (raw && typeof raw === 'object') {
@@ -38,11 +39,18 @@ export async function PATCH(req: Request): Promise<NextResponse> {
         if (v === null) dashboardChatModelId = null;
         else if (typeof v === 'string') dashboardChatModelId = v;
       }
+      if ('participantEmailsEnabled' in r && typeof r.participantEmailsEnabled === 'boolean') {
+        participantEmailsEnabled = r.participantEmailsEnabled;
+      }
     }
   } catch {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
   }
-  if (popupAiModelId === undefined && dashboardChatModelId === undefined) {
+  if (
+    popupAiModelId === undefined &&
+    dashboardChatModelId === undefined &&
+    participantEmailsEnabled === undefined
+  ) {
     return NextResponse.json({ error: 'No preference fields supplied' }, { status: 400 });
   }
   if (dashboardChatModelId != null && dashboardChatModelId.trim()) {
@@ -55,6 +63,7 @@ export async function PATCH(req: Request): Promise<NextResponse> {
       webUserId: session.user.id,
       ...(popupAiModelId !== undefined ? { popupAiModelId } : {}),
       ...(dashboardChatModelId !== undefined ? { dashboardChatModelId } : {}),
+      ...(participantEmailsEnabled !== undefined ? { participantEmailsEnabled } : {}),
     });
     return NextResponse.json({ ok: true });
   } catch (error) {

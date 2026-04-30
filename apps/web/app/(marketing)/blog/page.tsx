@@ -5,7 +5,8 @@ import { siteUrl } from '@/lib/seo';
 
 export const metadata: Metadata = {
   title: 'Blog',
-  description: 'Product updates, engineering notes, and self-hosting tips from the Paper project.',
+  description:
+    'Paper product updates on Chrome meeting capture, transcripts after processing, workspace features, and privacy-conscious capture.',
   alternates: { canonical: new URL('/blog', siteUrl) },
 };
 

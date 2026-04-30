@@ -24,9 +24,11 @@ import {
   DashboardAgentChatTitle,
 } from '@/components/dashboard/agent-conversation-menu';
 import { DashboardHomeAsk } from '@/components/dashboard/dashboard-home-ask';
+import { MeetingsHeaderRecordingSearch } from '@/components/dashboard/meetings-header-recording-search';
 import { useAgentThreads } from '@/components/dashboard/agent-threads-context';
 import type { WorkspaceChannelListItem } from '@/lib/workspace-api';
 import { mktSerifTitle } from '@/lib/marketing';
+import { DashboardSidebarExtensionPromo } from '@/components/dashboard/dashboard-sidebar-extension-promo';
 
 type DashboardView =
   | 'dashboard'
@@ -239,7 +241,13 @@ function resolveDashboardView(pathname: string, workspaceId: string): DashboardV
   return 'dashboard';
 }
 
-export function DashboardShell({ currentView, workspaceId, email, displayName, children }: DashboardShellProps) {
+export function DashboardShell({
+  currentView,
+  workspaceId,
+  email,
+  displayName,
+  children,
+}: DashboardShellProps) {
   const pathname = usePathname();
   const params = useParams();
   const router = useRouter();
@@ -509,6 +517,7 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
         </div>
 
         <div className={isCompact ? 'mt-auto flex flex-col items-center space-y-1 pt-6' : 'mt-auto space-y-1 pt-6'}>
+          {!isCompact ? <DashboardSidebarExtensionPromo /> : null}
           {bottomNav.map((item) => (
             <SidebarLink
               key={item.label}
@@ -675,6 +684,7 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
+                {resolvedView === 'meetings' ? <MeetingsHeaderRecordingSearch accountMenuRef={accountMenuRef} /> : null}
                 {/* Top-right search (hidden)
                 {resolvedView !== 'recording' ? (
                   <label className="hidden max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2 py-1 sm:flex">

@@ -18,8 +18,17 @@ export async function GET(_req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json(recording);
   } catch (error) {
+    const msg = error instanceof Error ? error.message : '';
+    const m = /Worker request failed \((\d+)\)/.exec(msg);
+    const code = m ? Number(m[1]) : NaN;
+    if (code === 403) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+    if (code === 404) {
+      return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    }
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Recording lookup failed' },
+      { error: msg || 'Recording lookup failed' },
       { status: 502 }
     );
   }

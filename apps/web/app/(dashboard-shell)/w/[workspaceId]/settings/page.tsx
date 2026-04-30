@@ -28,6 +28,7 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
     fetchUserPreferences({ webUserId: session.user.id }).catch(() => ({
       popupAiModelId: null as string | null,
       dashboardChatModelId: null as string | null,
+      participantEmailsEnabled: true,
     })),
     fetchKnowledgeDocuments({ webUserId: session.user.id, workspaceId }).catch(() => ({ documents: [] })),
   ]);
@@ -38,6 +39,7 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
       initialPopupModelId={prefs.popupAiModelId}
       initialDashboardModelId={prefs.dashboardChatModelId}
       initialKnowledgeDocs={knowledge.documents}
+      initialParticipantEmailsEnabled={prefs.participantEmailsEnabled !== false}
     />
   );
 }

@@ -1,4 +1,5 @@
 import type { RecordingMode } from '@paper/shared';
+import { MAX_RECORDING_PARTICIPANT_EMAILS } from '@paper/shared';
 import { chooseDesktopStreamId } from '../lib/desktop-pick';
 import { getApiBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
 
@@ -96,7 +97,8 @@ export async function startCaptureWithMode(
   mode: RecordingMode,
   preObtained: { streamId: string; pickedKind: 'tab' | 'desktop'; pickedTabInfo?: chrome.tabs.Tab },
   includeMicrophone: boolean,
-  displayTitle?: string
+  displayTitle?: string,
+  participantEmails?: string[]
 ): Promise<void> {
   if (state === 'capturing') {
     await stopCapture();
@@ -114,6 +116,19 @@ export async function startCaptureWithMode(
   }
   const apiBase = (await getApiBaseUrl()).replace(/\/$/, '');
   const workspaceId = session.workspaceId?.trim() || (await getWorkspaceId());
+  const normalizedParticipants: string[] = [];
+  if (Array.isArray(participantEmails)) {
+    const seen = new Set<string>();
+    for (const raw of participantEmails) {
+      if (typeof raw !== 'string') continue;
+      const t = raw.trim().toLowerCase();
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      normalizedParticipants.push(t);
+      if (normalizedParticipants.length >= MAX_RECORDING_PARTICIPANT_EMAILS) break;
+    }
+  }
+
   console.log('paper bg: session+config ready', { apiBase, workspaceId, hasToken: Boolean(session.accessToken) });
   let startRes: Response;
   try {
@@ -134,6 +149,7 @@ export async function startCaptureWithMode(
           })(),
           sourceTabTitle: pickedTabInfo?.title?.trim() ?? null,
           sourceUrl: pickedTabInfo?.url ?? null,
+          ...(normalizedParticipants.length > 0 ? { participantEmails: normalizedParticipants } : {}),
         }),
       }
     );

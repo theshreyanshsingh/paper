@@ -1,5 +1,6 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
+import { shouldOfferFollowUpSuggestions } from '@/lib/derive-follow-up-questions';
 import { z } from 'zod';
 
 export const runtime = 'nodejs';
@@ -41,6 +42,15 @@ export async function POST(req: Request) {
   const a = lastAssistantMessage.trim();
   if (!a) {
     return Response.json({ error: 'lastAssistantMessage is required' }, { status: 400 });
+  }
+
+  if (
+    !shouldOfferFollowUpSuggestions({
+      lastUser: lastUserMessage,
+      lastAssistant: lastAssistantMessage,
+    })
+  ) {
+    return Response.json({ questions: [] });
   }
 
   let workspaceId: string;

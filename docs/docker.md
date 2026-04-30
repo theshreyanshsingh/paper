@@ -11,6 +11,8 @@
 
 `paper-jobs` and `paper-web` are behind compose **profiles** (`jobs`, `web`) to keep the default stack data-only for fast local iteration.
 
+**`paper-web`:** the image runs Next.js `standalone` output. At runtime pass the same variables you would use on Vercel or Node (`DATABASE_URL`, `AUTH_SECRET`, `AUTH_URL`, `NEXT_PUBLIC_APP_URL`, Worker/API URLs and secrets—see `.env.example` and `docs/configuration.md`). Compose does not inject `.env` automatically for `paper-web`; use `-e`, `--env-file`, or your orchestrator’s secret store.
+
 ## Reset
 
 ```bash

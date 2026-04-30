@@ -52,3 +52,7 @@ jobs:
         run: |
           docker compose -f docker-compose.yml --profile jobs config
           docker compose -f docker-compose.yml --profile s3 config
+      - name: Docker build (jobs + web images)
+        run: |
+          docker compose -f docker-compose.yml --profile jobs build paper-jobs
+          docker compose -f docker-compose.yml --profile web build paper-web

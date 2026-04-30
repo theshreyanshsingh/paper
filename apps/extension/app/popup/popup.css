@@ -103,9 +103,9 @@
 }
 
 .paper-signin-cta {
-  min-height: 40px;
+  min-height: 32px;
   margin-bottom: 0;
-  padding: 10px 16px;
+  padding: 4px 8px;
   border-radius: 8px;
   font-size: 14px;
   font-weight: 600;
@@ -325,7 +325,7 @@
 
 .paper-mic-rad-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
   margin: 0 0 6px;
   font-size: 12px;
@@ -339,7 +339,7 @@
 }
 
 .paper-mic-rad-row input {
-  margin: 2px 0 0;
+  margin: 0;
   flex-shrink: 0;
   accent-color: #171717;
 }
@@ -550,6 +550,118 @@
 
 .paper-title-field .paper-input {
   width: 100%;
+}
+
+.paper-participants-section-wrap {
+  width: 100%;
+  min-width: 0;
+}
+
+.paper-participants-field {
+  width: 100%;
+  min-width: 0;
+}
+
+.paper-participants-field .paper-participants-hint {
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--paper-muted);
+}
+
+/* Grid keeps the email field full-width beside Add (flex was collapsing the input in the popup). */
+.paper-participants-add-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+}
+
+/* Match email field height to Add: UA inputs often render taller than adjacent buttons. */
+.paper-participants-add-row .paper-participants-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  margin: 0;
+  padding: 4px 8px;
+  line-height: 1.25;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.paper-participants-add {
+  flex-shrink: 0;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  margin: 0;
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  padding: 4px 8px;
+  border-radius: var(--paper-radius);
+  border: 1px solid var(--paper-border-strong);
+  background: var(--paper-bg);
+  font: 500 13px/1.2 var(--paper-font-sans);
+  cursor: pointer;
+}
+
+.paper-participants-add:hover:not(:disabled) {
+  background: #fafafa;
+}
+
+.paper-participants-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  min-height: 0;
+}
+
+.paper-participant-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px 4px 4px 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--paper-border);
+  background: #fafafa;
+  font-size: 12px;
+}
+
+.paper-participant-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.paper-participant-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--paper-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.paper-participant-chip-remove:hover:not(:disabled) {
+  background: #ececec;
+  color: var(--paper-text);
 }
 
 .paper-source-list {
@@ -827,7 +939,7 @@
   align-items: center;
   gap: 8px;
   margin-left: auto;
-  padding: 10px 14px;
+  padding: 4px 8px;
   border: 1px solid var(--paper-border);
   border-radius: 9999px;
   background: var(--paper-bg);

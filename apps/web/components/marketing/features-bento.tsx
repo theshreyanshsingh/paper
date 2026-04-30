@@ -2,26 +2,28 @@ import { MotionSection } from '@/components/marketing/motion-section';
 import { mktContainer, mktKickerPill, mktSerifTitle } from '@/lib/marketing';
 
 const features = [
-  { t: 'Meet / Teams / Zoom (web)', d: 'First-class adapters, tested URL rules, shadow-DOM safe overlays.' },
-  { t: 'Workspaces + orgs', d: 'Every meeting and vector is scoped. Personal workspace on signup, no special case.' },
-  { t: 'SSE + WebSocket', d: 'Transcript via SSE, agent over WS, shared event types in @paper/shared.' },
-  { t: 'Vector RAG', d: 'Chunked embeddings and meeting-scoped filters via pgvector; transcript rows stay in D1.' },
-  { t: 'Resend', d: 'Transactional “transcript ready” mail with idempotency keys and opt-in.' },
-  { t: 'Cloudflare Workers + D1', d: 'Edge API with D1, R2, and Queues; optional local Redis for job consumers.' },
-  { t: 'Event-driven jobs', d: 'Redis/Queues consumers for STT, embed, email—workspace id on every payload.' },
-  { t: 'LangGraph copilot', d: 'Meeting thread per session, barge-in friendly bootstrap with tail + retrieval.' },
-  { t: 'Self-host docs', d: 'docker-compose, .env.example, and SECURITY.md for responsible deployment.' },
+  { t: 'Meet, Teams & Zoom (in Chrome)', d: 'Built for the browser tabs millions of teams already use. No bot that phones into every meeting.' },
+  { t: 'Workspaces', d: 'Keep meetings grouped by company or project so search and history stay tidy.' },
+  { t: 'Transcript after processing', d: 'Once capture finishes, Paper turns audio into text you can search. You won’t see rolling captions inside the tab during the meeting.' },
+  { t: 'Search later', d: 'Find “who promised what?” without scrubbing the full recording.' },
+  { t: 'Email when ready', d: 'Optional summaries or transcript delivery when you turn notifications on.' },
+  { t: 'Fast responses', d: 'Backed by a modern API so the app stays quick as you browse meetings and threads.' },
+  { t: 'Background processing', d: 'Heavy work like transcription runs off the tab so Chrome stays responsive during the day.' },
+  {
+    t: 'Meeting-aware assistant',
+    d: 'Ask questions grounded in that meeting’s transcript after processing instead of generic chat filler.',
+  },
 ] as const;
 
 export function FeaturesBento() {
   return (
     <MotionSection className="bg-white">
-      <div className={`${mktContainer} py-16 sm:py-20`}>
-        <p className={mktKickerPill}>What Paper is</p>
+      <div className={`${mktContainer} pt-16 pb-8 sm:pt-20 sm:pb-10`}>
+        <p className={mktKickerPill}>What you get</p>
         <h2 className={`${mktSerifTitle} text-3xl sm:text-4xl`}>
-          Everything you need to run a meeting copilot
+          Everything you need for smarter meetings in Chrome
         </h2>
-        <div className="mt-10 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="mt-10 grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {features.map((f) => (
             <div
               key={f.t}

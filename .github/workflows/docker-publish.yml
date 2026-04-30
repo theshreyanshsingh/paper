@@ -1,0 +1,27 @@
+# Validate Dockerfiles for `paper-jobs` and `paper-web` (compose profiles `jobs` / `web`).
+# Push to a registry from your runner or PaaS (Fly.io, Railway, etc.) using these images locally after `docker compose build`.
+
+name: docker-publish
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'docker/**'
+      - 'apps/jobs/**'
+      - 'apps/web/**'
+      - 'packages/shared/**'
+      - 'package.json'
+      - 'bun.lock'
+      - '.github/workflows/docker-publish.yml'
+
+jobs:
+  build-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build jobs image
+        run: docker compose -f docker-compose.yml --profile jobs build paper-jobs
+      - name: Build web image
+        run: docker compose -f docker-compose.yml --profile web build paper-web

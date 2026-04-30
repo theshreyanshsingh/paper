@@ -1,6 +1,7 @@
 'use client';
 
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 const SPEED_STEPS = [1, 1.25, 1.5, 2] as const;
 
@@ -120,6 +121,10 @@ const RecordingPlaybackBarInner = forwardRef<RecordingPlaybackBarHandle, Props>(
   const [speedIdx, setSpeedIdx] = useState(0);
   const [hasVideoTrack, setHasVideoTrack] = useState(false);
   const [videoOverlayOpen, setVideoOverlayOpen] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => setHydrated(true), []);
+  /** First paint uses inline `<video>`; after hydration we portal — fresh element must re-apply `src`. */
+  const hydratedAttachOnceRef = useRef(false);
   const everHadVideoTrackRef = useRef(false);
   const lastDurationReport = useRef<{ seconds: number; complete: boolean } | null>(null);
   const mediaSrcKeyRef = useRef('');
@@ -157,6 +162,13 @@ const RecordingPlaybackBarInner = forwardRef<RecordingPlaybackBarHandle, Props>(
   }, [workspaceId, recordingId, nParts, mergedMediaUrl, uploadedChunks]);
 
   useEffect(() => {
+    if (hydrated && !hydratedAttachOnceRef.current) {
+      hydratedAttachOnceRef.current = true;
+      mediaSrcKeyRef.current = '';
+    }
+  }, [hydrated]);
+
+  useEffect(() => {
     const el = getMedia();
     if (!el || nParts <= 0) return;
     const path = partUrl(partIndex);
@@ -169,7 +181,7 @@ const RecordingPlaybackBarInner = forwardRef<RecordingPlaybackBarHandle, Props>(
     mediaPartIndexRef.current = partIndex;
     el.src = path;
     el.load();
-  }, [nParts, partIndex, partUrl, getMedia, workspaceId, recordingId]);
+  }, [hydrated, nParts, partIndex, partUrl, getMedia, workspaceId, recordingId]);
 
   useEffect(() => {
     setCurrentTime(0);
@@ -733,50 +745,97 @@ const RecordingPlaybackBarInner = forwardRef<RecordingPlaybackBarHandle, Props>(
         </div>
       </div>
 
-      <div
-        className={
-          videoOverlayActive
-            ? 'fixed inset-0 z-[70] flex items-center justify-center bg-black/90 p-4 sm:p-8'
-            : 'contents'
-        }
-        onClick={videoOverlayActive ? () => closeVideoOverlay() : undefined}
-        role={videoOverlayActive ? 'presentation' : undefined}
-      >
-        <video
-          ref={videoRef}
+      {!hydrated ? (
+        <div
           className={
             videoOverlayActive
-              ? 'max-h-[min(90vh,100dvh)] w-auto max-w-[min(100vw,80rem)] object-contain pointer-events-auto bg-black'
-              : mediaHidden
+              ? 'fixed inset-0 z-[70] flex items-center justify-center bg-black/90 p-4 sm:p-8'
+              : 'contents'
           }
-          playsInline
-          controls={videoOverlayActive}
-          preload="auto"
-          onLoadedMetadata={onLoadedMetadata}
-          onDurationChange={syncPartDurationAndVideoFlags}
-          onProgress={syncPartDurationAndVideoFlags}
-          onTimeUpdate={onTimeUpdate}
-          onEnded={onEnded}
-          onPlay={() => setPaused(false)}
-          onPause={() => setPaused(true)}
-          onError={() => setPaused(true)}
-          onClick={(e) => {
-            if (videoOverlayActive) e.stopPropagation();
-          }}
-        />
-      </div>
-
-      {videoOverlayActive ? (
-        <div className="pointer-events-none fixed inset-0 z-[80] flex items-start justify-end p-4 sm:p-6">
-          <button
-            type="button"
-            onClick={() => closeVideoOverlay()}
-            className="pointer-events-auto cursor-pointer rounded-md border border-white/30 bg-black/50 px-2 py-1 text-xs font-medium text-white backdrop-blur-sm transition hover:bg-black/70"
-          >
-            Close
-          </button>
+          onClick={videoOverlayActive ? () => closeVideoOverlay() : undefined}
+          role={videoOverlayActive ? 'presentation' : undefined}
+        >
+          <video
+            ref={videoRef}
+            className={
+              videoOverlayActive
+                ? 'max-h-[min(90vh,100dvh)] w-auto max-w-[min(100vw,80rem)] object-contain pointer-events-auto bg-black'
+                : mediaHidden
+            }
+            playsInline
+            controls={videoOverlayActive}
+            preload="auto"
+            onLoadedMetadata={onLoadedMetadata}
+            onDurationChange={syncPartDurationAndVideoFlags}
+            onProgress={syncPartDurationAndVideoFlags}
+            onTimeUpdate={onTimeUpdate}
+            onEnded={onEnded}
+            onPlay={() => setPaused(false)}
+            onPause={() => setPaused(true)}
+            onError={() => setPaused(true)}
+            onClick={(e) => {
+              if (videoOverlayActive) e.stopPropagation();
+            }}
+          />
         </div>
       ) : null}
+
+      {hydrated && typeof document !== 'undefined'
+        ? createPortal(
+            <>
+              {videoOverlayActive ? (
+                <div
+                  className="fixed inset-0 z-[100000] bg-black/90"
+                  onClick={() => closeVideoOverlay()}
+                  role="presentation"
+                  aria-hidden
+                />
+              ) : null}
+              <div
+                className={
+                  videoOverlayActive
+                    ? 'pointer-events-none fixed inset-0 z-[100001] flex items-center justify-center p-4 sm:p-8'
+                    : ''
+                }
+              >
+                <video
+                  ref={videoRef}
+                  className={
+                    videoOverlayActive
+                      ? 'pointer-events-auto max-h-[min(90vh,100dvh)] w-auto max-w-[min(100vw,80rem)] object-contain bg-black'
+                      : mediaHidden
+                  }
+                  playsInline
+                  controls={videoOverlayActive}
+                  preload="auto"
+                  onLoadedMetadata={onLoadedMetadata}
+                  onDurationChange={syncPartDurationAndVideoFlags}
+                  onProgress={syncPartDurationAndVideoFlags}
+                  onTimeUpdate={onTimeUpdate}
+                  onEnded={onEnded}
+                  onPlay={() => setPaused(false)}
+                  onPause={() => setPaused(true)}
+                  onError={() => setPaused(true)}
+                  onClick={(e) => {
+                    if (videoOverlayActive) e.stopPropagation();
+                  }}
+                />
+              </div>
+              {videoOverlayActive ? (
+                <div className="pointer-events-none fixed inset-0 z-[100002] flex items-start justify-end p-4 sm:p-6">
+                  <button
+                    type="button"
+                    onClick={() => closeVideoOverlay()}
+                    className="pointer-events-auto cursor-pointer rounded-md border border-white/30 bg-black/50 px-2 py-1 text-xs font-medium text-white backdrop-blur-sm transition hover:bg-black/70"
+                  >
+                    Close
+                  </button>
+                </div>
+              ) : null}
+            </>,
+            document.body
+          )
+        : null}
     </div>
   );
 });

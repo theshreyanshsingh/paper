@@ -7,7 +7,7 @@ const itemBase =
   'inline-flex max-w-full items-center justify-center gap-1 rounded-md px-2 py-1 text-sm text-neutral-800 transition hover:bg-neutral-100 sm:gap-1.5';
 
 const item = `${itemBase} font-sans`;
-/* Wordmark only — no icon; larger than side nav for hierarchy */
+/* Wordmark only (no icon); larger than side nav for hierarchy */
 const itemBrand =
   'inline-flex max-w-full items-center justify-center rounded-md px-2 py-1 font-serif text-sm font-semibold tracking-tight text-neutral-900 transition hover:bg-neutral-100 sm:text-lg md:text-xl';
 
@@ -31,9 +31,9 @@ async function MarketingLayoutInner({ children }: { children: React.ReactNode })
                   <a className={item} href="/llms.txt" rel="noreferrer">
                     llms.txt
                   </a>
-                  <Link className={item} href="/pricing">
+                  {/* <Link className={item} href="/pricing">
                     Pricing
-                  </Link>
+                  </Link> */}
                 </nav>
 
                 <div className="order-1 flex justify-center py-0.5 md:order-2 md:py-0">
@@ -65,7 +65,7 @@ async function MarketingLayoutInner({ children }: { children: React.ReactNode })
         {children}
         <footer className="py-16 text-center font-sans text-sm text-neutral-600">
           <div className={mktContainer}>
-            <p>Paper is Apache-2.0 licensed. Bring your own keys and infrastructure.</p>
+            <p>Paper captures Meet, Teams, and Zoom in Chrome so you can focus on the conversation, not the scramble after.</p>
           </div>
         </footer>
       </div>

@@ -24,6 +24,7 @@ import {
   type CopyIconHandle,
 } from '@/components/dashboard/icons/copy-icon';
 import { createPortal } from 'react-dom';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAgentThreads } from '@/components/dashboard/agent-threads-context';
 import { AgentChatMarkdown } from '@/components/dashboard/agent-chat-markdown';
@@ -37,10 +38,16 @@ import { mktSerifTitle } from '@/lib/marketing';
 import {
   consumeBranchComposerSeed,
   consumeBranchTranscript,
+  readBranchInheritedMarker,
+  stashBranchInheritedMarker,
   stashBranchTranscript,
   type BranchTranscriptTurn,
 } from '@/lib/branch-chat-seed';
-import { deriveFollowUpQuestions, FOLLOW_UP_MAX } from '@/lib/derive-follow-up-questions';
+import {
+  deriveFollowUpQuestions,
+  FOLLOW_UP_MAX,
+  shouldOfferFollowUpSuggestions,
+} from '@/lib/derive-follow-up-questions';
 import { useFollowUpsPreference } from '@/hooks/use-follow-ups-preference';
 
 const ease: [number, number, number, number] = [0.25, 0.1, 0.25, 1];
@@ -689,6 +696,8 @@ type ChatTurn =
       attachments?: UserAttachmentPreview[];
       /** Paper meetings attached via dashboard composer or deep link. */
       recordings?: Array<{ id: string; title: string }>;
+      /** Persisted `agent_messages.id` when loaded from server. */
+      serverMessageId?: string;
     }
   | {
       role: 'assistant';
@@ -696,6 +705,9 @@ type ChatTurn =
       createdAt?: number;
       /** Future: multimodal assistant turns still render when present without text. */
       attachments?: UserAttachmentPreview[];
+      serverMessageId?: string;
+      /** Child threads created via Branch from this assistant row (parent transcript only). */
+      branchedIntoThreadIds?: string[];
     };
 
 function branchTurnsFromChat(rows: ChatTurn[]): BranchTranscriptTurn[] {
@@ -1437,6 +1449,7 @@ function ChatMessageBlock({
   onOpenUserAttachment,
   assistantTrailing,
   onBranch,
+  branchBadge,
 }: {
   label?: string | null;
   variant: 'user' | 'assistant';
@@ -1450,6 +1463,8 @@ function ChatMessageBlock({
   assistantTrailing?: ReactNode;
   /** Fork this thread into a blank composer with context. */
   onBranch?: () => void | Promise<void>;
+  /** Persisted branches from this bubble (bottom-right label + links). */
+  branchBadge?: { threadIds: string[] };
 }) {
   const user = variant === 'user';
   const showLabel = typeof label === 'string' && label.trim().length > 0;
@@ -1499,13 +1514,31 @@ function ChatMessageBlock({
             ) : null}
           </div>
           {meta ? (
-            <AssistantMessageActionsRow
-              createdAt={meta.createdAt}
-              textToCopy={copyAssistantBody}
-              sourcesText={sourcesBelowBubble ? assistantSourcesText : null}
-              exportMd={buildAssistantExportMd(assistantBodyMarkdown, assistantSourcesText)}
-              onBranch={onBranch}
-            />
+            <>
+              <AssistantMessageActionsRow
+                createdAt={meta.createdAt}
+                textToCopy={copyAssistantBody}
+                sourcesText={sourcesBelowBubble ? assistantSourcesText : null}
+                exportMd={buildAssistantExportMd(assistantBodyMarkdown, assistantSourcesText)}
+                onBranch={onBranch}
+              />
+              {branchBadge && branchBadge.threadIds.length > 0 ? (
+                <div className="flex w-full flex-wrap items-center justify-end gap-x-3 gap-y-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
+                    Branched off
+                  </span>
+                  {branchBadge.threadIds.map((cid) => (
+                    <Link
+                      key={cid}
+                      href={`/dashboard?thread=${encodeURIComponent(cid)}`}
+                      className="text-[11px] font-medium text-neutral-600 underline-offset-2 hover:text-neutral-900 hover:underline"
+                    >
+                      Open thread
+                    </Link>
+                  ))}
+                </div>
+              ) : null}
+            </>
           ) : null}
         </div>
       </article>
@@ -1518,7 +1551,7 @@ function ChatMessageBlock({
 
 function ResearchingShimmerWord() {
   return (
-    <span className="paper-thinking-label font-semibold tabular-nums" aria-live="polite">
+    <span className="paper-thinking-label tabular-nums" aria-live="polite">
       Researching
     </span>
   );
@@ -1547,6 +1580,14 @@ function ResearchingQueriesRow(props: { queries?: string[] }) {
   }, [list]);
 
   const line = list.length > 0 ? list[idx % list.length] ?? '' : '';
+
+  if (list.length === 0) {
+    return (
+      <p className="m-0 font-sans text-xs leading-snug" aria-busy="true">
+        <ResearchingShimmerWord />
+      </p>
+    );
+  }
 
   return (
     <div
@@ -1593,7 +1634,13 @@ function ThinkingLabel() {
 /** Status under streaming assistant markdown (streaming pipe disabled per product spec). */
 function AgentStreamActivityFooter(props: { activity: AgentActivity | null }) {
   const { activity } = props;
-  if (!activity?.headline) return null;
+  if (!activity?.headline) {
+    return (
+      <div className="mt-2 font-sans text-xs leading-snug">
+        <ThinkingLabel />
+      </div>
+    );
+  }
   if (activity.headline === RESEARCHING_HEADLINE) {
     return (
       <div className="mt-2 font-sans">
@@ -1646,6 +1693,23 @@ function AgentStreamWaitingShell(props: { activity: AgentActivity | null }) {
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Stable identity for follow-up suggestions tied to one assistant bubble (per thread). */
+function followUpsApiCacheKey(
+  threadId: string | null | undefined,
+  last: Extract<ChatTurn, { role: 'assistant' }>
+): string {
+  const t = threadId?.trim() ?? '';
+  const sid = last.serverMessageId?.trim();
+  if (sid && UUID_RE.test(sid)) return `${t}|id|${sid}`;
+  const ts = last.createdAt ?? 0;
+  const body = last.text;
+  let h = 2166136261;
+  for (let i = 0; i < body.length; i++) {
+    h = Math.imul(h ^ body.charCodeAt(i), 16777619);
+  }
+  return `${t}|h|${ts}|${body.length}|${h}`;
+}
 
 function normalizeWireResearchQueries(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -1746,83 +1810,117 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   /** Prevents overlapping sends while optimistic upload + SSE are in-flight. */
   const submitInFlightRef = useRef(false);
+  /** Bump when conversation context changes so stale SSE streams stop updating UI. */
+  const agentConversationEpochRef = useRef(0);
+  const submitFetchAbortRef = useRef<AbortController | null>(null);
+
+  const abandonAgentConversation = useCallback(() => {
+    agentConversationEpochRef.current += 1;
+    submitFetchAbortRef.current?.abort();
+    submitFetchAbortRef.current = null;
+  }, []);
+
   const attachA = useToolbarIcon();
   const sendA = useAnimation();
   const { refreshThreads, patchThreadTitle } = useAgentThreads();
   const followUpsPreference = useFollowUpsPreference();
 
-  const branchIntoNewChat = useCallback(async () => {
-    const tid = (threadFromUrl?.trim() || threadId?.trim()) ?? '';
-    if (!UUID_RE.test(tid)) return;
-    branchDiscardThreadIdRef.current = tid;
-    try {
-      const live = transcriptRef.current;
-      let turns: BranchTranscriptTurn[];
+  const branchIntoNewChat = useCallback(
+    async (opts?: { endExclusive?: number; branchAnchorMessageId?: string }) => {
+      const tid = (threadFromUrl?.trim() || threadId?.trim()) ?? '';
+      if (!UUID_RE.test(tid)) return;
+      branchDiscardThreadIdRef.current = tid;
+      try {
+        const live = transcriptRef.current;
 
-      if (live.length > 0) {
-        turns = branchTurnsFromChat(live);
-      } else {
-        const r = await fetch(`/api/agent/threads/${encodeURIComponent(tid)}/messages`, {
-          cache: 'no-store',
-        });
-        if (!r.ok) {
+        let turns: BranchTranscriptTurn[];
+
+        if (live.length > 0) {
+          const sliceEnd =
+            opts?.endExclusive != null
+              ? Math.min(Math.max(0, opts.endExclusive), live.length)
+              : live.length;
+          turns = branchTurnsFromChat(sliceEnd > 0 ? live.slice(0, sliceEnd) : []);
+        } else {
+          const r = await fetch(`/api/agent/threads/${encodeURIComponent(tid)}/messages`, {
+            cache: 'no-store',
+          });
+          if (!r.ok) {
+            branchDiscardThreadIdRef.current = null;
+            return;
+          }
+          const j = (await r.json()) as {
+            messages?: Array<{
+              role: string;
+              text: string;
+              createdAt?: number;
+              recordings?: Array<{ id: string; title: string }>;
+            }>;
+          };
+          const rows = Array.isArray(j.messages) ? j.messages : [];
+          const branchRows: BranchTranscriptTurn[] = rows
+            .filter((m) => m.role === 'user' || m.role === 'assistant')
+            .map((m) =>
+              m.role === 'assistant'
+                ? ({
+                    role: 'assistant',
+                    text: String(m.text ?? ''),
+                    ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
+                  } satisfies BranchTranscriptTurn)
+                : ({
+                    role: 'user',
+                    text: String(m.text ?? ''),
+                    ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
+                    ...(m.recordings?.length ? { recordings: m.recordings } : {}),
+                  } satisfies BranchTranscriptTurn)
+            );
+          const lim =
+            opts?.endExclusive != null
+              ? Math.min(Math.max(0, opts.endExclusive), branchRows.length)
+              : branchRows.length;
+          turns = lim > 0 ? branchRows.slice(0, lim) : [];
+        }
+
+        if (!turns.length) {
           branchDiscardThreadIdRef.current = null;
           return;
         }
-        const j = (await r.json()) as {
-          messages?: Array<{
-            role: string;
-            text: string;
-            createdAt?: number;
-            recordings?: Array<{ id: string; title: string }>;
-          }>;
-        };
-        const rows = Array.isArray(j.messages) ? j.messages : [];
-        turns = rows
-          .filter((m) => m.role === 'user' || m.role === 'assistant')
-          .map((m) =>
-            m.role === 'assistant'
-              ? ({
-                  role: 'assistant',
-                  text: String(m.text ?? ''),
-                  ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
-                } satisfies BranchTranscriptTurn)
-              : ({
-                  role: 'user',
-                  text: String(m.text ?? ''),
-                  ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
-                  ...(m.recordings?.length ? { recordings: m.recordings } : {}),
-                } satisfies BranchTranscriptTurn)
-          );
-      }
 
-      if (!turns.length) {
+        const anchorId = opts?.branchAnchorMessageId?.trim();
+        stashBranchTranscript({
+          turns,
+          ...(anchorId && UUID_RE.test(anchorId)
+            ? { parentThreadId: tid, branchAnchorMessageId: anchorId }
+            : {}),
+        });
+        window.dispatchEvent(new CustomEvent('paper:new-chat'));
+      } catch {
         branchDiscardThreadIdRef.current = null;
-        return;
+        /* noop */
       }
-      stashBranchTranscript({ turns });
-      window.dispatchEvent(new CustomEvent('paper:new-chat'));
-    } catch {
-      branchDiscardThreadIdRef.current = null;
-      /* noop */
-    }
-  }, [threadFromUrl, threadId]);
-
-  const assistantBranchHandler = useMemo(() => {
-    const tid = (threadFromUrl?.trim() || threadId?.trim()) ?? '';
-    return UUID_RE.test(tid) ? branchIntoNewChat : undefined;
-  }, [threadFromUrl, threadId, branchIntoNewChat]);
+    },
+    [threadFromUrl, threadId]
+  );
 
   const [followUpPrompts, setFollowUpPrompts] = useState<string[]>([]);
-  const followUpsFetchGen = useRef(0);
+  /** Bumps when follow-up scheduling restarts so stale timers or responses never apply. */
+  const followUpsScheduleSerial = useRef(0);
+  const followUpsInflightAbortRef = useRef<AbortController | null>(null);
+  /** Avoid repeat follow-up LLM calls when revisiting the same assistant reply. */
+  const followUpsFinalCacheRef = useRef<Map<string, string[]>>(new Map());
 
   useEffect(() => {
+    const branchWaitingFirstTurnOnly =
+      branchInheritedTurnCount !== null &&
+      transcript.length <= branchInheritedTurnCount;
+
     if (
       !followUpsPreference ||
       !conversationActive ||
       historyLoading ||
       agentBusy ||
-      streamingAssistant.trim()
+      streamingAssistant.trim() ||
+      branchWaitingFirstTurnOnly
     ) {
       setFollowUpPrompts([]);
       return;
@@ -1834,6 +1932,15 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       return;
     }
 
+    const activeThreadId = threadFromUrl?.trim() || threadId?.trim() || null;
+    const assistantKey = followUpsApiCacheKey(activeThreadId, last);
+
+    const cached = followUpsFinalCacheRef.current.get(assistantKey);
+    if (cached && cached.length > 0) {
+      setFollowUpPrompts(cached);
+      return;
+    }
+
     let lastUserText = '';
     for (let i = transcript.length - 2; i >= 0; i--) {
       if (transcript[i].role === 'user') {
@@ -1842,62 +1949,103 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       }
     }
 
+    if (
+      !shouldOfferFollowUpSuggestions({
+        lastUser: lastUserText,
+        lastAssistant: last.text,
+      })
+    ) {
+      setFollowUpPrompts([]);
+      return;
+    }
+
     const fallback = (): string[] =>
       deriveFollowUpQuestions({
         lastUser: lastUserText || undefined,
         lastAssistant: last.text,
       }).slice(0, FOLLOW_UP_MAX);
 
-    /** Instant chips — same frame as the assistant message; LLM replaces when ready if better. */
+    /** Instant chips from client-side derivation */
     const instant = fallback();
+    const instantSnapshot = instant.slice();
     setFollowUpPrompts(instant);
 
-    const ac = new AbortController();
-    const gen = ++followUpsFetchGen.current;
+    const scheduleSerial = ++followUpsScheduleSerial.current;
 
-    void (async () => {
-      try {
-        const r = await fetch('/api/agent/follow-up-suggestions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            lastUserMessage: lastUserText,
-            lastAssistantMessage: last.text,
-          }),
-          signal: ac.signal,
-        });
-        if (gen !== followUpsFetchGen.current) return;
+    const timerId = window.setTimeout(() => {
+      if (scheduleSerial !== followUpsScheduleSerial.current) return;
 
-        if (!r.ok) return;
+      followUpsInflightAbortRef.current?.abort();
+      const ac = new AbortController();
+      followUpsInflightAbortRef.current = ac;
 
-        let parsed: unknown;
+      void (async () => {
         try {
-          parsed = await r.json();
-        } catch {
-          return;
-        }
-        const rec = parsed as { questions?: unknown };
-        const qs = Array.isArray(rec.questions)
-          ? rec.questions.filter((q): q is string => typeof q === 'string' && q.trim().length >= 12)
-          : [];
+          const r = await fetch('/api/agent/follow-up-suggestions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              lastUserMessage: lastUserText,
+              lastAssistantMessage: last.text,
+            }),
+            signal: ac.signal,
+          });
 
-        if (qs.length >= 3) {
-          setFollowUpPrompts(qs.slice(0, FOLLOW_UP_MAX));
+          if (scheduleSerial !== followUpsScheduleSerial.current) return;
+
+          if (!r.ok) {
+            followUpsFinalCacheRef.current.set(assistantKey, instantSnapshot);
+            return;
+          }
+
+          let parsed: unknown;
+          try {
+            parsed = await r.json();
+          } catch {
+            followUpsFinalCacheRef.current.set(assistantKey, instantSnapshot);
+            return;
+          }
+          const rec = parsed as { questions?: unknown };
+          const qs = Array.isArray(rec.questions)
+            ? rec.questions.filter((q): q is string => typeof q === 'string' && q.trim().length >= 12)
+            : [];
+
+          if (qs.length >= 3) {
+            const next = qs.slice(0, FOLLOW_UP_MAX);
+            followUpsFinalCacheRef.current.set(assistantKey, next);
+            setFollowUpPrompts((prev) =>
+              prev.length === next.length && prev.every((p, i) => p === next[i]) ? prev : next
+            );
+          } else {
+            followUpsFinalCacheRef.current.set(assistantKey, instantSnapshot);
+          }
+        } catch {
+          if (
+            ac.signal.aborted ||
+            scheduleSerial !== followUpsScheduleSerial.current
+          ) {
+            return;
+          }
+          followUpsFinalCacheRef.current.set(assistantKey, instantSnapshot);
         }
-      } catch {
-        if (ac.signal.aborted || gen !== followUpsFetchGen.current) return;
-      }
-    })();
+      })();
+    }, 140);
 
     return () => {
-      ac.abort();
+      window.clearTimeout(timerId);
+      followUpsInflightAbortRef.current?.abort();
+      followUpsInflightAbortRef.current = null;
+      followUpsScheduleSerial.current += 1;
     };
   }, [
     agentBusy,
+    branchInheritedTurnCount,
     conversationActive,
     followUpsPreference,
     historyLoading,
     streamingAssistant,
+    threadFromUrl,
+    threadId,
     transcript,
   ]);
 
@@ -2000,16 +2148,18 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     const tid = threadFromUrl?.trim() ?? '';
     const valid = UUID_RE.test(tid);
 
-    if (valid && branchDiscardThreadIdRef.current === tid) {
+    if (branchDiscardThreadIdRef.current && valid && tid !== branchDiscardThreadIdRef.current) {
       branchDiscardThreadIdRef.current = null;
-      return;
     }
 
     if (!valid) {
+      branchDiscardThreadIdRef.current = null;
       if (syncedFromUrlRef.current) {
+        abandonAgentConversation();
         syncedFromUrlRef.current = false;
         suppressHistoryFetchRef.current = null;
         setThreadId(null);
+        setBranchInheritedTurnCount(null);
         setTranscript((prev) => {
           revokeChatTurnBlobUrls(prev);
           return [];
@@ -2023,6 +2173,11 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       return;
     }
 
+    // While navigating away after branch, old ?thread= may still match briefly; skip fetch so branch seed wins.
+    if (valid && branchDiscardThreadIdRef.current === tid) {
+      return;
+    }
+
     if (suppressHistoryFetchRef.current === tid) {
       suppressHistoryFetchRef.current = null;
       syncedFromUrlRef.current = true;
@@ -2030,6 +2185,8 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       setConversationActive(true);
       return;
     }
+
+    abandonAgentConversation();
 
     const ac = new AbortController();
     syncedFromUrlRef.current = true;
@@ -2049,31 +2206,55 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         if (!r.ok) throw new Error('Could not load conversation');
         const j = (await r.json()) as {
           messages?: Array<{
+            id?: string;
             role: string;
             text: string;
             createdAt?: number;
             recordings?: Array<{ id: string; title: string }>;
+            branchedIntoThreadIds?: string[];
           }>;
         };
         const rows = Array.isArray(j.messages) ? j.messages : [];
         if (ac.signal.aborted) return;
-        setTranscript((prev) => {
-          revokeChatTurnBlobUrls(prev);
-          const mapped: ChatTurn[] = rows
-            .filter((m) => m.role === 'user' || m.role === 'assistant')
-            .map((m) => ({
-              role: m.role as 'user' | 'assistant',
+        const mapped: ChatTurn[] = rows
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .map((m) => {
+            const mid = typeof m.id === 'string' ? m.id.trim() : '';
+            const sid = mid && UUID_RE.test(mid) ? mid : undefined;
+            if (m.role === 'user') {
+              const u: Extract<ChatTurn, { role: 'user' }> = {
+                role: 'user',
+                text: String(m.text ?? ''),
+                ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
+                ...(m.recordings?.length ? { recordings: m.recordings } : {}),
+                ...(sid ? { serverMessageId: sid } : {}),
+              };
+              return u;
+            }
+            const rawBr = m.branchedIntoThreadIds;
+            const branchIds =
+              Array.isArray(rawBr) && rawBr.length > 0
+                ? rawBr.filter((x): x is string => typeof x === 'string' && UUID_RE.test(x.trim()))
+                : [];
+            const a: Extract<ChatTurn, { role: 'assistant' }> = {
+              role: 'assistant',
               text: String(m.text ?? ''),
               ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
-              ...(m.role === 'user' && m.recordings?.length
-                ? { recordings: m.recordings }
-                : {}),
-            }));
+              ...(sid ? { serverMessageId: sid } : {}),
+              ...(branchIds.length ? { branchedIntoThreadIds: branchIds } : {}),
+            };
+            return a;
+          });
+        const marker = readBranchInheritedMarker(tid);
+        setBranchInheritedTurnCount(marker != null && marker <= mapped.length ? marker : null);
+        setTranscript((prev) => {
+          revokeChatTurnBlobUrls(prev);
           return mapped;
         });
       } catch (e) {
         if ((e as Error).name === 'AbortError') return;
         setAgentError(e instanceof Error ? e.message : 'Failed to load');
+        setBranchInheritedTurnCount(null);
         setTranscript((prev) => {
           revokeChatTurnBlobUrls(prev);
           return [];
@@ -2084,7 +2265,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     })();
 
     return () => ac.abort();
-  }, [threadFromUrl]);
+  }, [abandonAgentConversation, threadFromUrl]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
@@ -2102,6 +2283,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
   );
 
   const resetDashboardChat = useCallback(() => {
+    abandonAgentConversation();
     suppressHistoryFetchRef.current = null;
     syncedFromUrlRef.current = false;
     setDraft('');
@@ -2129,7 +2311,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     setHistoryLoading(false);
     setBranchInheritedTurnCount(null);
     router.replace('/dashboard', { scroll: false });
-  }, [router]);
+  }, [abandonAgentConversation, router]);
 
   useEffect(() => {
     const onNewChat = () => {
@@ -2141,6 +2323,43 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
           setBranchInheritedTurnCount(n);
           setTranscript(branchSnapshotToChatTurns(branchSnap.turns));
           setConversationActive(true);
+          void (async () => {
+            try {
+              const res = await fetch('/api/agent/threads/seed-branch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  turns: branchSnap.turns,
+                  ...(branchSnap.parentThreadId?.trim() && branchSnap.branchAnchorMessageId?.trim()
+                    ? {
+                        parentThreadId: branchSnap.parentThreadId.trim(),
+                        branchAnchorMessageId: branchSnap.branchAnchorMessageId.trim(),
+                      }
+                    : {}),
+                }),
+                cache: 'no-store',
+              });
+              const j = (await res.json()) as {
+                threadId?: string;
+                inheritedTurnCount?: number;
+                error?: unknown;
+              };
+              if (!res.ok || !j.threadId?.trim()) {
+                throw new Error(typeof j.error === 'string' ? j.error : 'Seed failed');
+              }
+              const tid = j.threadId.trim();
+              const inherited =
+                typeof j.inheritedTurnCount === 'number' && Number.isFinite(j.inheritedTurnCount)
+                  ? Math.floor(j.inheritedTurnCount)
+                  : n;
+              stashBranchInheritedMarker(tid, inherited);
+              suppressHistoryFetchRef.current = tid;
+              void refreshThreads();
+              router.replace(`/dashboard?thread=${encodeURIComponent(tid)}`, { scroll: false });
+            } catch {
+              /* keep local-only transcript */
+            }
+          })();
           return;
         }
         const seed = consumeBranchComposerSeed();
@@ -2152,7 +2371,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     };
     window.addEventListener('paper:new-chat', onNewChat);
     return () => window.removeEventListener('paper:new-chat', onNewChat);
-  }, [resetDashboardChat]);
+  }, [refreshThreads, resetDashboardChat, router]);
 
   const submitToAgent = useCallback(async () => {
     const draftText = draft.trim();
@@ -2176,6 +2395,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     setOutboundSending(true);
 
     try {
+      const epochAtSubmit = agentConversationEpochRef.current;
       const sentAt = Date.now();
       rollbackUserCreatedAt = sentAt;
 
@@ -2264,7 +2484,14 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         );
       }
 
+      if (agentConversationEpochRef.current !== epochAtSubmit) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
       setAgentBusy(true);
+
+      const streamAbort = new AbortController();
+      submitFetchAbortRef.current = streamAbort;
 
       const clientMessageId =
         typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : undefined;
@@ -2285,6 +2512,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
           },
         }),
         cache: 'no-store',
+        signal: streamAbort.signal,
       });
       const nextThread = res.headers.get('x-paper-agent-thread-id') ?? res.headers.get('X-Paper-Agent-Thread-Id');
       if (nextThread) {
@@ -2380,13 +2608,24 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
           }
         }
       }
-      setTranscript((prev) => [
-        ...prev,
-        { role: 'assistant', text: accAssistant, createdAt: Date.now() },
-      ]);
-      setStreamingAssistant('');
-      setAgentActivity(null);
+      if (agentConversationEpochRef.current !== epochAtSubmit) {
+        setStreamingAssistant('');
+        setAgentActivity(null);
+      } else {
+        setTranscript((prev) => [
+          ...prev,
+          { role: 'assistant', text: accAssistant, createdAt: Date.now() },
+        ]);
+        setStreamingAssistant('');
+        setAgentActivity(null);
+      }
     } catch (e) {
+      const aborted =
+        (typeof DOMException !== 'undefined' &&
+          e instanceof DOMException &&
+          e.name === 'AbortError') ||
+        (e instanceof Error && e.name === 'AbortError');
+
       if (!postedToWorker && rollbackUserCreatedAt > 0) {
         setTranscript((prev) =>
           prev.filter((m) => !(m.role === 'user' && m.createdAt === rollbackUserCreatedAt))
@@ -2394,9 +2633,11 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       }
       setStreamingAssistant('');
       setAgentActivity(null);
-      const msg = e instanceof Error ? e.message : 'Request failed';
-      setAgentError(msg);
+      if (!aborted) {
+        setAgentError(e instanceof Error ? e.message : 'Request failed');
+      }
     } finally {
+      submitFetchAbortRef.current = null;
       submitInFlightRef.current = false;
       setOutboundSending(false);
       setAgentBusy(false);
@@ -2505,6 +2746,9 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                   const grouped = groupTranscriptRows(transcript);
                   let cum = 0;
                   const out: ReactNode[] = [];
+                  const canBranchFromUrl = UUID_RE.test(
+                    (threadFromUrl?.trim() || threadId?.trim()) ?? ''
+                  );
                   for (let gi = 0; gi < grouped.length; gi++) {
                     const row = grouped[gi]!;
                     if (
@@ -2534,10 +2778,16 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                       cum += 1;
                       continue;
                     }
-                    const msgs = row.messages.filter(
-                      (am) => am.text.trim().length > 0 || (am.attachments?.length ?? 0) > 0
+                    const rawAssistants = row.messages;
+                    const assistantGroupLen = rawAssistants.length;
+                    const msgs = rawAssistants.filter(
+                      (am) =>
+                        am.text.trim().length > 0 || (am.attachments?.length ?? 0) > 0
                     );
-                    if (msgs.length === 0) continue;
+                    if (msgs.length === 0) {
+                      cum += assistantGroupLen;
+                      continue;
+                    }
                     const md = combinedAssistantMarkdown(msgs);
                     const lastTs = msgs.reduce((acc, tm) => Math.max(acc, tm.createdAt ?? 0), 0);
                     const meta =
@@ -2546,18 +2796,41 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                             createdAt: lastTs,
                           }
                         : undefined;
+                    const branchThreadIds = [
+                      ...new Set(
+                        rawAssistants.flatMap((tm) =>
+                          Array.isArray(tm.branchedIntoThreadIds) ? tm.branchedIntoThreadIds : []
+                        )
+                      ),
+                    ];
+                    const anchorForBranch = [...rawAssistants]
+                      .reverse()
+                      .find((tm) => tm.serverMessageId?.trim())?.serverMessageId;
                     out.push(
                       <ChatMessageBlock
                         key={`a-${gi}-${lastTs}`}
                         label={CHAT_AGENT_LABEL}
                         variant="assistant"
                         meta={meta}
-                        onBranch={assistantBranchHandler}
+                        onBranch={
+                          canBranchFromUrl
+                            ? () =>
+                                void branchIntoNewChat({
+                                  endExclusive: cum + assistantGroupLen,
+                                  ...(anchorForBranch
+                                    ? { branchAnchorMessageId: anchorForBranch }
+                                    : {}),
+                                })
+                            : undefined
+                        }
+                        branchBadge={
+                          branchThreadIds.length > 0 ? { threadIds: branchThreadIds } : undefined
+                        }
                       >
                         {md}
                       </ChatMessageBlock>
                     );
-                    cum += msgs.length;
+                    cum += assistantGroupLen;
                   }
                   if (
                     branchInheritedTurnCount !== null &&

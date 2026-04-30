@@ -1,5 +1,12 @@
 # Optional local services: Postgres (pgvector for embeddings) + Redis for job consumers.
 # D1 schema: `apps/workers/migrations/`. Object storage: Cloudflare R2 (S3 API in production).
+#
+# Profiles:
+#   --profile jobs   → `paper-jobs` (see docker/jobs.Dockerfile): set DATABASE_URL + REDIS_URL (defaults work with postgres/redis above).
+#   --profile web    → `paper-web` (see docker/web.Dockerfile): production Next standalone; pass real env at run time, e.g.:
+#       docker compose --profile web run --rm -e DATABASE_URL -e AUTH_SECRET -e AUTH_URL \
+#         -e NEXT_PUBLIC_APP_URL -e PAPER_API_BASE -e PAPER_INTERNAL_SECRET -p 3000:3000 paper-web
+#     (mirror variables from `.env.example` / docs/configuration.md — the image does not bake secrets.)
 services:
   postgres:
     image: pgvector/pgvector:0.8.0-pg16

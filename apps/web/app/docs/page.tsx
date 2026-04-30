@@ -6,7 +6,7 @@ import { siteUrl } from '@/lib/seo';
 export const metadata: Metadata = {
   title: 'Documentation',
   description:
-    'Self-hosting, Docker, and API documentation for Paper — the open-source meeting control plane, transcripts, and workspace copilots.',
+    'Deployment, Docker, and API documentation for Paper meeting capture, transcripts, and workspace tooling.',
   alternates: { canonical: new URL('/docs', siteUrl) },
 };
 

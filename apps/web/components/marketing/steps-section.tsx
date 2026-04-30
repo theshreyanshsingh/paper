@@ -4,18 +4,18 @@ import { mktContainer, mktKickerPill, mktSerifTitle } from '@/lib/marketing';
 const steps = [
   {
     n: '01',
-    title: 'Capture the meeting',
-    text: 'Use the Chrome extension to capture tab audio, merge your mic, and stream chunks to R2 with consent.',
+    title: 'Add Paper to Chrome',
+    text: 'One click from our site. Paper only runs when you’re in a supported meeting tab. You stay in control.',
   },
   {
     n: '02',
-    title: 'Transcribe and index',
-    text: 'Segments land in D1, embeddings live in Postgres+pgvector, with workspace isolation everywhere.',
+    title: 'Join the call as usual',
+    text: 'Open Meet, Teams, or Zoom in the browser. Paper captures audio from the tab (with clear consent cues) and saves what you need for later.',
   },
   {
     n: '03',
-    title: 'Ask the copilot',
-    text: 'Live tail + RAG for grounded answers, WebSocket for barge-in, SSE for transcript streaming.',
+    title: 'Use transcripts after processing',
+    text: 'Jump back to highlights, search something someone said, or ask for a recap once the transcript is ready, without replaying an hour-long recording.',
   },
 ] as const;
 
@@ -28,9 +28,9 @@ export function StepsSection() {
           <h2
             className={`${mktSerifTitle} text-3xl leading-tight sm:text-4xl`}
           >
-            Manage meeting context,
+            From first install to first recap,
             <br />
-            not random prompts.
+            three simple steps.
           </h2>
         </div>
         <div className="mt-12 overflow-hidden rounded-2xl border border-neutral-200 bg-white sm:mt-16">

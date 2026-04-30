@@ -1,5 +1,31 @@
 export const BRANCH_TRANSCRIPT_KEY = 'paper:branch-transcript-v1';
 
+/** After a seeded branch thread is created, restore the “Branched from” divider on full page load. */
+export function branchInheritedMarkerKey(threadId: string): string {
+  return `paper:branch-inherited:${threadId}`;
+}
+
+export function stashBranchInheritedMarker(threadId: string, inheritedTurnCount: number): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(branchInheritedMarkerKey(threadId), String(inheritedTurnCount));
+  } catch {
+    /* ignore quota */
+  }
+}
+
+export function readBranchInheritedMarker(threadId: string): number | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(branchInheritedMarkerKey(threadId));
+    if (raw == null) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Message rows we can safely re-hydrate without blob URLs (attachments are dropped on branch). */
 export type BranchTranscriptTurn =
   | {
@@ -14,7 +40,12 @@ export type BranchTranscriptTurn =
       createdAt?: number;
     };
 
-export type BranchTranscriptSnapshot = { turns: BranchTranscriptTurn[] };
+export type BranchTranscriptSnapshot = {
+  turns: BranchTranscriptTurn[];
+  /** Persisted thread the user branched from (for server-side branch_roots). */
+  parentThreadId?: string;
+  branchAnchorMessageId?: string;
+};
 
 export function stashBranchTranscript(snapshot: BranchTranscriptSnapshot): void {
   if (typeof sessionStorage === 'undefined') return;
@@ -69,7 +100,23 @@ export function consumeBranchTranscript(): BranchTranscriptSnapshot | null {
         ...(recordings?.length ? { recordings } : {}),
       });
     }
-    return turns.length > 0 ? { turns } : null;
+    const UUID_RE =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const parentRaw = (j as { parentThreadId?: unknown }).parentThreadId;
+    const anchorRaw = (j as { branchAnchorMessageId?: unknown }).branchAnchorMessageId;
+    const parentThreadId =
+      typeof parentRaw === 'string' && UUID_RE.test(parentRaw.trim()) ? parentRaw.trim() : undefined;
+    const branchAnchorMessageId =
+      typeof anchorRaw === 'string' && UUID_RE.test(anchorRaw.trim()) ? anchorRaw.trim() : undefined;
+
+    return turns.length > 0
+      ? {
+          turns,
+          ...(parentThreadId && branchAnchorMessageId
+            ? { parentThreadId, branchAnchorMessageId }
+            : {}),
+        }
+      : null;
   } catch {
     return null;
   }

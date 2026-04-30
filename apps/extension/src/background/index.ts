@@ -13,6 +13,7 @@ import {
 } from '../lib/storage';
 import {
   recordingModeSchema,
+  MAX_RECORDING_PARTICIPANT_EMAILS,
   paperExtensionExternalMessageSchema,
   type SessionState,
   type RecordingMode,
@@ -170,6 +171,7 @@ chrome.runtime.onConnect.addListener((port) => {
       tabId?: number;
       includeMicrophone?: boolean;
       displayTitle?: string;
+      participantEmails?: unknown;
     };
     if (m.type !== PAPER_MESSAGE.START_CAPTURE) {
       return;
@@ -185,6 +187,11 @@ chrome.runtime.onConnect.addListener((port) => {
     const mode = parsed.data;
     const fromPortIncludeMic = m.includeMicrophone;
     const displayTitle = typeof m.displayTitle === 'string' ? m.displayTitle : undefined;
+    const rawParticipants = m.participantEmails;
+    const participantEmails =
+      Array.isArray(rawParticipants)
+        ? rawParticipants.filter((x): x is string => typeof x === 'string').slice(0, MAX_RECORDING_PARTICIPANT_EMAILS)
+        : [];
 
     /**
      * IMPORTANT: do NOT await anything before `acquireStreamId`. Storage / fetch / offscreen
@@ -197,7 +204,7 @@ chrome.runtime.onConnect.addListener((port) => {
         const includeMicrophone =
           typeof fromPortIncludeMic === 'boolean' ? fromPortIncludeMic : await getIncludeMicrophone();
         await withServiceWorkerHeartbeat(
-          startCaptureWithMode(mode, acquired, includeMicrophone, displayTitle)
+          startCaptureWithMode(mode, acquired, includeMicrophone, displayTitle, participantEmails)
         );
         console.log('paper bg: startCaptureRequest ok');
         safePost({ ok: true });

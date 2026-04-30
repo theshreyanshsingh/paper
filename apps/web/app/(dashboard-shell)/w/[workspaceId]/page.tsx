@@ -1,9 +1,11 @@
 import { auth } from '@/auth';
-import { listWorkspaceRecordings } from '@/lib/recordings';
+import { listWorkspaceRecordingsPage } from '@/lib/recordings';
 import { redirect } from 'next/navigation';
 import { MeetingsPageClient } from './meetings-page-client';
 
 type Props = { params: Promise<{ workspaceId: string }> };
+
+const MEETINGS_PAGE_SIZE = 50;
 
 export default async function WorkspaceHome({ params }: Props) {
   const { workspaceId } = await params;
@@ -13,24 +15,24 @@ export default async function WorkspaceHome({ params }: Props) {
     redirect(`/login?callbackUrl=${encodeURIComponent(`/w/${workspaceId}`)}`);
   }
 
-  const [mineRecordings, sharedRecordings] = await Promise.all([
-    listWorkspaceRecordings({
+  const [minePage, sharedPage] = await Promise.all([
+    listWorkspaceRecordingsPage({
       webUserId: session.user.id,
       workspaceId,
-      limit: 50,
+      limit: MEETINGS_PAGE_SIZE,
       scope: 'mine',
     }).catch((error) => {
       console.error('[meetings] recording list (mine) failed', error);
-      return [];
+      return { recordings: [], nextCursor: null };
     }),
-    listWorkspaceRecordings({
+    listWorkspaceRecordingsPage({
       webUserId: session.user.id,
       workspaceId,
-      limit: 50,
+      limit: MEETINGS_PAGE_SIZE,
       scope: 'shared',
     }).catch((error) => {
       console.error('[meetings] recording list (shared) failed', error);
-      return [];
+      return { recordings: [], nextCursor: null };
     }),
   ]);
 
@@ -39,8 +41,10 @@ export default async function WorkspaceHome({ params }: Props) {
   return (
     <MeetingsPageClient
       workspaceId={workspaceId}
-      initialMineRecordings={mineRecordings}
-      initialSharedRecordings={sharedRecordings}
+      initialMineRecordings={minePage.recordings}
+      initialMineNextCursor={minePage.nextCursor}
+      initialSharedRecordings={sharedPage.recordings}
+      initialSharedNextCursor={sharedPage.nextCursor}
       hostDisplayName={hostDisplayName}
       hostEmail={email}
     />

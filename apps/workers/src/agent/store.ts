@@ -105,10 +105,13 @@ export async function insertToolJson(
 
 export type UiRecordingRef = { id: string; title: string };
 export type UiChatTurn = {
+  id: string;
   role: 'user' | 'assistant';
   text: string;
   createdAt: number;
   recordings?: UiRecordingRef[];
+  /** Populated on parent-thread transcript API when branches exist. */
+  branchedIntoThreadIds?: string[];
 };
 
 async function resolveRecordingRefsForUi(
@@ -151,12 +154,12 @@ export async function loadUiChatTurns(
 ): Promise<UiChatTurn[]> {
   const rows = await db
     .prepare(
-      `SELECT role, content_json, created_at FROM agent_messages
+      `SELECT id, role, content_json, created_at FROM agent_messages
        WHERE thread_id = ?1 AND role IN ('user', 'assistant')
        ORDER BY sort_key ASC LIMIT 200`
     )
     .bind(threadId)
-    .all<{ role: string; content_json: string; created_at: number }>();
+    .all<{ id: string; role: string; content_json: string; created_at: number }>();
   const out: UiChatTurn[] = [];
   for (const r of rows.results ?? []) {
     let j: Record<string, unknown>;
@@ -176,6 +179,7 @@ export async function loadUiChatTurns(
         recordings = await resolveRecordingRefsForUi(db, workspaceId, viewerD1UserId, ids);
       }
       out.push({
+        id: r.id,
         role: 'user',
         text: String(j.text ?? ''),
         createdAt,
@@ -184,9 +188,30 @@ export async function loadUiChatTurns(
       continue;
     }
     const text = typeof j.text === 'string' ? j.text : '';
-    out.push({ role: 'assistant', text, createdAt });
+    out.push({ id: r.id, role: 'assistant', text, createdAt });
   }
   return out;
+}
+
+/** branch_anchor_message_id → child thread ids (ordered by branch creation time). */
+export async function loadBranchChildThreadsByAnchor(
+  db: D1Database,
+  parentThreadId: string
+): Promise<Map<string, string[]>> {
+  const rows = await db
+    .prepare(
+      `SELECT branch_anchor_message_id, child_thread_id FROM agent_branch_roots
+       WHERE parent_thread_id = ?1 ORDER BY created_at ASC`
+    )
+    .bind(parentThreadId)
+    .all<{ branch_anchor_message_id: string; child_thread_id: string }>();
+  const map = new Map<string, string[]>();
+  for (const r of rows.results ?? []) {
+    const arr = map.get(r.branch_anchor_message_id) ?? [];
+    arr.push(r.child_thread_id);
+    map.set(r.branch_anchor_message_id, arr);
+  }
+  return map;
 }
 
 /** OpenRouter/OpenAI-compatible `messages[]` rebuilt from persisted rows (order by sort_key). */

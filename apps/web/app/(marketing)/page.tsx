@@ -4,26 +4,32 @@ import { FeaturesBento } from '@/components/marketing/features-bento';
 import { FeatureSpotlight } from '@/components/marketing/feature-spotlight';
 import { FinalCtaSection } from '@/components/marketing/final-cta-section';
 import { HeroSection } from '@/components/marketing/hero-section';
-import { OpenSourceTriad } from '@/components/marketing/open-source-triad';
 import { StepsSection } from '@/components/marketing/steps-section';
-import { TestimonialsSection } from '@/components/marketing/testimonials-section';
-import { UnderTheHood } from '@/components/marketing/under-the-hood';
+import { UseCasesSection } from '@/components/marketing/use-cases-section';
 import { DifferentiationSection } from '@/components/marketing/differentiation-section';
 import { HomeJsonLd } from '@/components/seo/json-ld';
 import { homeTitle, siteDescription, siteName, siteUrl } from '@/lib/seo';
 
+/** Landing zig-zag feature screenshots (`public/marketing/landing-features`). */
+const landingFeatureImg = {
+  recording: '/marketing/landing-features/1.png',
+  workspaces: '/marketing/landing-features/2.png',
+  assistant: '/marketing/landing-features/3.png',
+} as const;
+
 const keywords = [
-  'meeting copilot',
-  'open source meetings',
-  'self-hosted transcript',
-  'Google Meet',
-  'Microsoft Teams',
-  'Zoom web',
-  'browser meeting capture',
-  'workspace AI',
-  'D1',
-  'Cloudflare D1',
-  'Apache-2.0',
+  'Chrome extension meetings',
+  'Google Meet transcription Chrome',
+  'Microsoft Teams browser recording',
+  'Zoom browser meeting notes',
+  'meeting notes without bot joining',
+  'browser tab meeting capture',
+  'AI meeting notes transcript',
+  'post-call transcript search',
+  'meeting assistant grounded in transcript',
+  'recording transcript workspace',
+  'no dial-in bot meeting notes',
+  'meetings Chrome extension privacy',
 ];
 
 const canonical = new URL('/', siteUrl);
@@ -55,29 +61,36 @@ export default function MarketingPage() {
       <HomeJsonLd />
       <main>
         <HeroSection />
-        <TestimonialsSection />
+        <UseCasesSection />
         <StepsSection />
         <FeaturesBento />
         <FeatureSpotlight
-          kicker="Live transcript"
-          title="Capture the call, not the chaos."
-          body="Browser-based capture for Meet, Teams, and Zoom web with a Chrome extension. Transcript streams over SSE; the agent reads the same truth as you."
+          kicker="Recording & transcript"
+          title="Capture the call, revisit it on your terms."
+          body="Paper listens through your Chrome tab while Meet, Teams, or Zoom runs in the browser. When processing finishes you open Paper for playback and a searchable transcript. Paper does not paint rolling captions inside the video tab during the live call."
           align="left"
+          imageSrc={landingFeatureImg.recording}
+          imageAlt="Paper recording and transcript view in the product"
+          imagePriority
         />
         <FeatureSpotlight
           kicker="Workspaces"
-          title="Built for teams from day one."
-          body="Organizations and workspaces scope every meeting and vector row. Solo users get a personal workspace without a second data model."
+          title="Your team’s context, kept together."
+          body="Every meeting sits in a workspace so notes, search, and the assistant stay tied to the right people and projects, not a giant, mixed folder of random calls."
           align="right"
+          imageSrc={landingFeatureImg.workspaces}
+          imageAlt="Paper workspace organizing meetings and context"
+          imageRaise
         />
         <FeatureSpotlight
-          kicker="Agent"
-          title="Smart from the first question."
-          body="Bootstrap with meeting metadata, a live tail, and RAG over Postgres+pgvector and D1—so mid-meeting questions stay grounded when users barge in."
+          kicker="Assistant"
+          title="Ask in plain English, grounded in your transcript."
+          body="After processing finishes, ask for a recap, action items, or clarifying questions. Paper reads what was captured so replies stay tied to what people actually said instead of generic filler."
           align="left"
+          imageSrc={landingFeatureImg.assistant}
+          imageAlt="Paper assistant answering from meeting transcript"
+          imageRaise
         />
-        <OpenSourceTriad />
-        <UnderTheHood />
         <DifferentiationSection />
         <FaqSection />
         <FinalCtaSection />

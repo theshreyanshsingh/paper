@@ -7,24 +7,24 @@ export const siteName = 'Paper';
 
 /** ~155 chars: primary intent + product nouns for SERP snippet */
 export const siteDescription =
-  'Paper is the open-source control plane for browser meetings, live transcripts, and workspace-scoped AI copilots. Use Cloudflare D1 and R2, optional local Redis, Apache-2.0.';
+  'Paper adds Chrome capture for Meet, Teams & Zoom in the browser: recordings, searchable transcripts after processing, workspace tools. No automated participant joins your call.';
 
-/** Hero & page title alignment */
-export const heroTagline = 'Open-source control plane for live transcripts & meeting copilots';
+/** Hero eyebrow: short hook above the headline */
+export const heroTagline = 'Chrome extension for Meet, Teams, and Zoom';
 
-export const heroTitle = 'Run web meetings with a copilot you control';
+export const heroTitle = 'Meeting notes from the browser tab you already use';
 
-export const heroLead = `Capture Google Meet, Microsoft Teams, and Zoom in the browser, stream transcripts to your own stack, and run a per-workspace copilot—Apache-2.0, self-hosted, and built for orgs.`;
+export const heroLead =
+  'Paper saves audio while you host or join in Chrome. After processing you get playback, a searchable transcript, and optional answers tied to what was recorded. Nothing joins your call as an extra participant. You do not get live captions or an in-call copilot during the meeting.';
 
-export const homeTitle = `${siteName} — open-source control plane for meeting copilots & live transcripts`;
+export const homeTitle = `${siteName} · Browser capture, transcripts, workspace assistant`;
 
 export const softwareApplicationNode = {
   '@type': 'SoftwareApplication' as const,
   name: siteName,
   applicationCategory: 'BusinessApplication',
-  operatingSystem: 'Web, Chrome extension, self-hosted',
+  operatingSystem: 'Web, Chrome extension',
   offers: { '@type': 'Offer' as const, price: '0', priceCurrency: 'USD' },
-  license: 'https://www.apache.org/licenses/LICENSE-2.0',
   description: siteDescription,
   url: siteUrl,
 };

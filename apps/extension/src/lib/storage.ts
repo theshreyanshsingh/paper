@@ -121,3 +121,20 @@ export async function getExtMicPrimer(): Promise<boolean> {
   const raw = await chrome.storage.local.get([PAPER_EXT_MIC_PRIMER_KEY]);
   return raw[PAPER_EXT_MIC_PRIMER_KEY] === true;
 }
+
+/** Loads workspace preference from API (defaults to enabled when unreachable). */
+export async function fetchExtensionParticipantEmailsEnabled(accessToken: string, apiBase: string): Promise<boolean> {
+  const base = apiBase.replace(/\/$/, '');
+  try {
+    const res = await fetch(`${base}/v1/me/extension-preferences`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      return true;
+    }
+    const data = (await res.json()) as { participantEmailsEnabled?: boolean };
+    return data.participantEmailsEnabled !== false;
+  } catch {
+    return true;
+  }
+}

@@ -6,9 +6,10 @@ export function FinalCtaSection() {
   return (
     <MotionSection className="bg-white py-16 sm:py-20">
       <div className={`${mktContainer} text-center`}>
-        <h2 className={`${mktSerifTitle} text-3xl sm:text-4xl`}>Get started with Paper</h2>
+        <h2 className={`${mktSerifTitle} text-3xl sm:text-4xl`}>Try Paper on your next call</h2>
         <p className="mt-2 font-sans text-sm text-neutral-800">
-          Install the Chrome extension to begin capture; self-host the stack when you are ready.
+          Install takes less than a minute. Join Meet, Teams, or Zoom in the browser like you already do. After the call,
+          open Paper for the recording and processed transcript.
         </p>
         <div className="mt-8 flex justify-center">
           <a
@@ -18,7 +19,7 @@ export function FinalCtaSection() {
             target="_blank"
           >
             <IconChrome className="h-5 w-5 shrink-0" />
-            <span>Get started by installing the Chrome extension</span>
+            <span>Add Paper to Chrome</span>
           </a>
         </div>
       </div>

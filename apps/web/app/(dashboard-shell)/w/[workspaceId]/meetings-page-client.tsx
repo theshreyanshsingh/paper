@@ -1,10 +1,13 @@
 'use client';
 
 import { formatRecordingDurationLabel, resolveRecordingDurationSeconds } from '@/lib/recording-duration-label';
-import type { RecordingListItem } from '@/lib/recordings';
+import type { RecordingListCursor, RecordingListItem } from '@/lib/recordings';
 import { FilterIcon, type FilterIconHandle } from '@/components/dashboard/icons/filter-icon';
+import { DeleteMeetingConfirmModal } from './delete-meeting-confirm-modal';
 import { ShareRecordingModal } from './share-recording-modal';
 import Link from 'next/link';
+import { useMeetingsRecordingSearch } from '@/components/dashboard/meetings-recording-search-context';
+import { useRecordingTipsPreference } from '@/hooks/use-recording-tips-preference';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -30,10 +33,26 @@ function participantAvatarToneClass(key: string): string {
   return PARTICIPANT_AVATAR_TONES[h % PARTICIPANT_AVATAR_TONES.length]!;
 }
 
+const MEETINGS_PAGE_SIZE = 50;
+
+function mergeRecordingsById(prev: RecordingListItem[], more: RecordingListItem[]): RecordingListItem[] {
+  if (more.length === 0) return prev;
+  const seen = new Set(prev.map((r) => r.id));
+  const out = [...prev];
+  for (const r of more) {
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
+    out.push(r);
+  }
+  return out;
+}
+
 type Props = {
   workspaceId: string;
   initialMineRecordings: RecordingListItem[];
+  initialMineNextCursor: RecordingListCursor | null;
   initialSharedRecordings: RecordingListItem[];
+  initialSharedNextCursor: RecordingListCursor | null;
   hostDisplayName: string;
   hostEmail: string;
 };
@@ -186,14 +205,12 @@ function groupByDay(recordings: RecordingListItem[]): Array<[string, RecordingLi
 const MENU_WIDTH = 176;
 
 function RecordingCardMenu(props: {
-  workspaceId: string;
-  recording: RecordingListItem;
   allowMutate: boolean;
   onRequestShare: () => void;
-  onDeleted: () => void;
+  onRequestDelete: () => void;
   onRequestTitleEdit: () => void;
 }) {
-  const { workspaceId, recording, allowMutate, onRequestShare, onDeleted, onRequestTitleEdit } = props;
+  const { allowMutate, onRequestShare, onRequestDelete, onRequestTitleEdit } = props;
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -270,15 +287,7 @@ function RecordingCardMenu(props: {
         className="flex w-full cursor-pointer px-3 py-2 text-left text-xs text-red-700 hover:bg-red-50"
         onClick={() => {
           setOpen(false);
-          if (!window.confirm(`Delete meeting “${titleForRecording(recording)}”? This cannot be undone.`)) return;
-          void (async () => {
-            const res = await fetch(
-              `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recording.id)}`,
-              { method: 'DELETE', credentials: 'same-origin' }
-            );
-            if (!res.ok) return;
-            onDeleted();
-          })();
+          onRequestDelete();
         }}
       >
         Delete meeting
@@ -315,10 +324,22 @@ function RecordingCardMenu(props: {
 type MeetingsTab = 'shared' | 'mine';
 
 export function MeetingsPageClient(props: Props) {
-  const { workspaceId, initialMineRecordings, initialSharedRecordings, hostDisplayName, hostEmail } = props;
+  const {
+    workspaceId,
+    initialMineRecordings,
+    initialMineNextCursor,
+    initialSharedRecordings,
+    initialSharedNextCursor,
+    hostDisplayName,
+    hostEmail,
+  } = props;
   const [meetingsTab, setMeetingsTab] = useState<MeetingsTab>('mine');
   const [mineRecordings, setMineRecordings] = useState<RecordingListItem[]>(initialMineRecordings);
+  const [mineNextCursor, setMineNextCursor] = useState<RecordingListCursor | null>(initialMineNextCursor);
   const [sharedRecordings, setSharedRecordings] = useState<RecordingListItem[]>(initialSharedRecordings);
+  const [sharedNextCursor, setSharedNextCursor] = useState<RecordingListCursor | null>(initialSharedNextCursor);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const { debouncedRecordingSearch, setFiltersAnchorEl } = useMeetingsRecordingSearch();
   const recordings = meetingsTab === 'mine' ? mineRecordings : sharedRecordings;
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filterCategory, setFilterCategory] = useState<FilterCategory>('date');
@@ -331,9 +352,27 @@ export function MeetingsPageClient(props: Props) {
   const [selectedParticipantKeys, setSelectedParticipantKeys] = useState<string[]>([]);
   const filtersWrapRef = useRef<HTMLDivElement>(null);
   const filterIconRef = useRef<FilterIconHandle | null>(null);
+  const meetingsScrollRef = useRef<HTMLDivElement>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
+  const skipSearchSyncRef = useRef(true);
   const [titleEditRecording, setTitleEditRecording] = useState<RecordingListItem | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
   const [shareRecording, setShareRecording] = useState<RecordingListItem | null>(null);
+  const [deleteConfirmRecording, setDeleteConfirmRecording] = useState<RecordingListItem | null>(null);
+  const [deleteMeetingBusy, setDeleteMeetingBusy] = useState(false);
+  const recordingTipsEnabled = useRecordingTipsPreference();
+
+  const wireFiltersRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      filtersWrapRef.current = el;
+      setFiltersAnchorEl(el);
+    },
+    [setFiltersAnchorEl]
+  );
+
+  useEffect(() => {
+    return () => setFiltersAnchorEl(null);
+  }, [setFiltersAnchorEl]);
 
   const filterNavIds = useMemo(() => {
     const all: FilterCategory[] = ['hosted', 'participants', 'date', 'duration'];
@@ -388,6 +427,28 @@ export function MeetingsPageClient(props: Props) {
     transcriptFilter !== 'any' ||
     selectedParticipantKeys.length > 0;
 
+  const confirmDeleteMeeting = useCallback(async () => {
+    const rec = deleteConfirmRecording;
+    if (!rec) return;
+    setDeleteMeetingBusy(true);
+    try {
+      const rw = recordingWorkspaceId(rec, workspaceId);
+      const res = await fetch(
+        `/api/recordings/${encodeURIComponent(rw)}/${encodeURIComponent(rec.id)}`,
+        { method: 'DELETE', credentials: 'same-origin' }
+      );
+      if (!res.ok) return;
+      if (meetingsTab === 'mine') {
+        setMineRecordings((prev) => prev.filter((r) => r.id !== rec.id));
+      } else {
+        setSharedRecordings((prev) => prev.filter((r) => r.id !== rec.id));
+      }
+      setDeleteConfirmRecording(null);
+    } finally {
+      setDeleteMeetingBusy(false);
+    }
+  }, [deleteConfirmRecording, workspaceId, meetingsTab]);
+
   const clearAllFilters = useCallback(() => {
     setDatePreset('any');
     setCustomFrom('');
@@ -413,16 +474,112 @@ export function MeetingsPageClient(props: Props) {
 
   useEffect(() => {
     setMineRecordings(initialMineRecordings);
+    setMineNextCursor(initialMineNextCursor);
     setSharedRecordings(initialSharedRecordings);
-  }, [initialMineRecordings, initialSharedRecordings]);
+    setSharedNextCursor(initialSharedNextCursor);
+  }, [initialMineRecordings, initialMineNextCursor, initialSharedRecordings, initialSharedNextCursor]);
+
+  useEffect(() => {
+    if (skipSearchSyncRef.current) {
+      skipSearchSyncRef.current = false;
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const q = debouncedRecordingSearch;
+      try {
+        const base = `/api/recordings/${encodeURIComponent(workspaceId)}`;
+        const mineParams = new URLSearchParams({
+          scope: 'mine',
+          limit: String(MEETINGS_PAGE_SIZE),
+        });
+        const sharedParams = new URLSearchParams({
+          scope: 'shared',
+          limit: String(MEETINGS_PAGE_SIZE),
+        });
+        if (q) {
+          mineParams.set('q', q);
+          sharedParams.set('q', q);
+        }
+        const [rm, rs] = await Promise.all([
+          fetch(`${base}?${mineParams}`, { credentials: 'same-origin' }),
+          fetch(`${base}?${sharedParams}`, { credentials: 'same-origin' }),
+        ]);
+        if (!rm.ok || !rs.ok || cancelled) return;
+        const jm = (await rm.json()) as {
+          recordings: RecordingListItem[];
+          nextCursor: RecordingListCursor | null;
+        };
+        const js = (await rs.json()) as typeof jm;
+        setMineRecordings(jm.recordings);
+        setMineNextCursor(jm.nextCursor);
+        setSharedRecordings(js.recordings);
+        setSharedNextCursor(js.nextCursor);
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedRecordingSearch, workspaceId]);
+
+  const loadMoreActiveScope = useCallback(async () => {
+    const scope = meetingsTab === 'mine' ? 'mine' : 'shared';
+    const cursor = scope === 'mine' ? mineNextCursor : sharedNextCursor;
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const params = new URLSearchParams({
+        scope,
+        limit: String(MEETINGS_PAGE_SIZE),
+        cursorTs: String(cursor.sortTs),
+        cursorId: cursor.id,
+      });
+      const q = debouncedRecordingSearch.trim();
+      if (q) params.set('q', q);
+      const res = await fetch(`/api/recordings/${encodeURIComponent(workspaceId)}?${params}`, {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        recordings: RecordingListItem[];
+        nextCursor: RecordingListCursor | null;
+      };
+      if (scope === 'mine') {
+        setMineRecordings((prev) => mergeRecordingsById(prev, data.recordings));
+        setMineNextCursor(data.nextCursor);
+      } else {
+        setSharedRecordings((prev) => mergeRecordingsById(prev, data.recordings));
+        setSharedNextCursor(data.nextCursor);
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [meetingsTab, mineNextCursor, sharedNextCursor, workspaceId, debouncedRecordingSearch, loadingMore]);
+
+  useEffect(() => {
+    const root = meetingsScrollRef.current;
+    const sentinel = loadMoreSentinelRef.current;
+    const hasMore = meetingsTab === 'mine' ? mineNextCursor != null : sharedNextCursor != null;
+    if (!root || !sentinel || !hasMore || loadingMore) return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) void loadMoreActiveScope();
+      },
+      { root, rootMargin: '160px', threshold: 0 }
+    );
+    obs.observe(sentinel);
+    return () => obs.disconnect();
+  }, [meetingsTab, mineNextCursor, sharedNextCursor, loadingMore, loadMoreActiveScope]);
 
   const recordingCountLabel = `${filteredRecordings.length} Recording${filteredRecordings.length === 1 ? '' : 's'}`;
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col">
       <div className="shrink-0 px-4 pt-5 sm:px-6 sm:pt-6 lg:px-8">
-        <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-3 border-b border-neutral-200 pb-4">
-          <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
+        <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-3 pb-4">
+          <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
               onClick={() => setMeetingsTab('mine')}
@@ -444,24 +601,24 @@ export function MeetingsPageClient(props: Props) {
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
             <span className="text-xs tabular-nums text-neutral-600">{recordingCountLabel}</span>
-            <div ref={filtersWrapRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setFiltersOpen((v) => !v)}
-                onMouseEnter={() => filterIconRef.current?.startAnimation()}
-                onMouseLeave={() => filterIconRef.current?.stopAnimation()}
-                onFocus={() => filterIconRef.current?.startAnimation()}
-                onBlur={() => filterIconRef.current?.stopAnimation()}
-                className={`inline-flex items-center gap-1.5 rounded-md border-0 px-2 py-1 text-xs font-medium transition ${
-                  filtersOpen || hasActiveFilters
-                    ? 'bg-neutral-100 text-neutral-900'
-                    : 'bg-transparent text-neutral-700 hover:bg-neutral-100'
-                }`}
-                aria-expanded={filtersOpen}
-              >
-                <FilterIcon ref={filterIconRef} size={14} className="text-current" />
-                Filters
-              </button>
+            <div ref={wireFiltersRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setFiltersOpen((v) => !v)}
+              onMouseEnter={() => filterIconRef.current?.startAnimation()}
+              onMouseLeave={() => filterIconRef.current?.stopAnimation()}
+              onFocus={() => filterIconRef.current?.startAnimation()}
+              onBlur={() => filterIconRef.current?.stopAnimation()}
+              className={`inline-flex items-center gap-1.5 rounded-md border-0 px-2 py-1 text-xs font-medium transition ${
+                filtersOpen || hasActiveFilters
+                  ? 'bg-neutral-100 text-neutral-900'
+                  : 'bg-transparent text-neutral-700 hover:bg-neutral-100'
+              }`}
+              aria-expanded={filtersOpen}
+            >
+              <FilterIcon ref={filterIconRef} size={14} className="text-current" />
+              Filters
+            </button>
               {filtersOpen ? (
               <div className="absolute right-0 top-full z-50 mt-2 w-[min(100vw-2rem,28rem)] overflow-hidden rounded-xl border border-neutral-200 bg-white shadow-xl">
               <div className="flex max-h-[min(70vh,420px)]">
@@ -731,13 +888,18 @@ export function MeetingsPageClient(props: Props) {
         </div>
       </div>
 
-      <div className="paper-scrollbar-hidden flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-y-auto px-4 pb-8 sm:px-6 lg:px-8">
+      <div
+        ref={meetingsScrollRef}
+        className="paper-scrollbar-hidden flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-y-auto px-4 pb-8 sm:px-6 lg:px-8"
+      >
         {recordings.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center py-16">
             <p className="max-w-md text-center text-sm leading-relaxed text-neutral-600">
               {meetingsTab === 'shared'
                 ? 'Nothing shared with you yet. When a teammate shares a meeting from Recorded by me, it will show up here.'
-                : 'No meetings have been recorded yet. Once the extension finishes a capture, it will appear here.'}
+                : recordingTipsEnabled
+                  ? 'No meetings have been recorded yet. Once the extension finishes a capture, it will appear here.'
+                  : 'No meetings yet.'}
             </p>
           </div>
         ) : filteredRecordings.length === 0 ? (
@@ -833,17 +995,9 @@ export function MeetingsPageClient(props: Props) {
                               ) : null}
                             </Link>
                             <RecordingCardMenu
-                              workspaceId={rw}
-                              recording={recording}
                               allowMutate={meetingsTab === 'mine'}
                               onRequestShare={() => setShareRecording(recording)}
-                              onDeleted={() => {
-                                if (meetingsTab === 'mine') {
-                                  setMineRecordings((prev) => prev.filter((r) => r.id !== recording.id));
-                                } else {
-                                  setSharedRecordings((prev) => prev.filter((r) => r.id !== recording.id));
-                                }
-                              }}
+                              onRequestDelete={() => setDeleteConfirmRecording(recording)}
                               onRequestTitleEdit={() => setTitleEditRecording(recording)}
                             />
                           </div>
@@ -856,7 +1010,25 @@ export function MeetingsPageClient(props: Props) {
             ))}
           </div>
         )}
+        {(meetingsTab === 'mine' ? mineNextCursor != null : sharedNextCursor != null) && recordings.length > 0 ? (
+          <div
+            ref={loadMoreSentinelRef}
+            className="flex min-h-10 w-full shrink-0 flex-col items-center justify-center gap-1 py-6 text-[11px] text-neutral-500"
+          >
+            {loadingMore ? <span aria-live="polite">Loading more…</span> : null}
+          </div>
+        ) : null}
       </div>
+
+      <DeleteMeetingConfirmModal
+        open={deleteConfirmRecording != null}
+        meetingTitle={deleteConfirmRecording ? titleForRecording(deleteConfirmRecording) : ''}
+        busy={deleteMeetingBusy}
+        onClose={() => {
+          if (!deleteMeetingBusy) setDeleteConfirmRecording(null);
+        }}
+        onConfirm={confirmDeleteMeeting}
+      />
 
       {shareRecording != null && typeof document !== 'undefined' ? (
         <ShareRecordingModal

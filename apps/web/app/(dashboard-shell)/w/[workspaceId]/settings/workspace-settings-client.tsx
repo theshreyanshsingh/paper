@@ -9,8 +9,14 @@ import {
   coercePopupSttModelId,
   STT_MODEL_OPTIONS,
 } from '@/lib/stt-model-options';
-import { readFollowUpsEnabled, writeFollowUpsEnabled } from '@/lib/dashboard-chat-preferences';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { PrefSwitch } from '@/components/dashboard/pref-switch';
+import {
+  readFollowUpsEnabled,
+  writeFollowUpsEnabled,
+  readRecordingTipsEnabled,
+  writeRecordingTipsEnabled,
+} from '@/lib/dashboard-chat-preferences';
+import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react';
 
 const sectionTitleClass = 'text-base font-semibold leading-tight tracking-tight text-neutral-900 sm:text-lg';
 
@@ -25,12 +31,8 @@ export type SettingsSectionId =
 type NavDef = { id: SettingsSectionId; label: string };
 
 const NAV: NavDef[] = [
-  // { id: 'recording-privacy', label: 'Recording & privacy' },
+  { id: 'recording-privacy', label: 'Recording & privacy' },
   { id: 'ai', label: 'AI settings' },
-  // { id: 'live-meeting', label: 'Live meeting' },
-  // { id: 'integrations', label: 'Integrations' },
-  // { id: 'rules', label: 'Rules' },
-  // { id: 'knowledge-base', label: 'Knowledge base' },
 ];
 
 function formatBytes(n: number): string {
@@ -77,25 +79,27 @@ const PlaceholderCard = memo(function PlaceholderCard(props: {
   );
 });
 
-const AiSettingsPanel = memo(function AiSettingsPanel(props: {
-  initialPopupModelId: string | null;
-  initialDashboardModelId: string | null;
+const RecordingPrivacyPanel = memo(function RecordingPrivacyPanel(props: {
+  initialParticipantEmailsEnabled: boolean;
 }) {
-  const [popupModelId, setPopupModelId] = useState(() =>
-    coercePopupSttModelId(props.initialPopupModelId)
+  const participantTitleId = useId();
+  const recordingTipsTitleId = useId();
+  const [participantEmailsEnabled, setParticipantEmailsEnabled] = useState(
+    props.initialParticipantEmailsEnabled
   );
-  const [dashboardModelId, setDashboardModelId] = useState(
-    props.initialDashboardModelId ?? DEFAULT_DASHBOARD_CHAT_MODEL_ID
-  );
-  const [askFollowUps, setAskFollowUps] = useState(true);
+  const [recordingTipsEnabled, setRecordingTipsEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    setAskFollowUps(readFollowUpsEnabled());
+    setParticipantEmailsEnabled(props.initialParticipantEmailsEnabled);
+  }, [props.initialParticipantEmailsEnabled]);
+
+  useEffect(() => {
+    setRecordingTipsEnabled(readRecordingTipsEnabled());
   }, []);
 
-  const save = useCallback(async () => {
+  const persist = useCallback(async (next: boolean) => {
     setSaving(true);
     setMsg(null);
     try {
@@ -103,19 +107,121 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({
-          popupAiModelId: popupModelId,
-          dashboardChatModelId: dashboardModelId,
-        }),
+        body: JSON.stringify({ participantEmailsEnabled: next }),
       });
       if (!res.ok) throw new Error('Save failed');
+      setParticipantEmailsEnabled(next);
       setMsg('Saved.');
     } catch {
       setMsg('Could not save. Try again.');
     } finally {
       setSaving(false);
     }
-  }, [popupModelId, dashboardModelId]);
+  }, []);
+
+  const onRecordingTipsChange = useCallback((next: boolean) => {
+    writeRecordingTipsEnabled(next);
+    setRecordingTipsEnabled(next);
+  }, []);
+
+  return (
+    <div>
+      <h1 className={sectionTitleClass}>Recording & privacy</h1>
+      <p className="mt-1 text-xs text-neutral-500">
+        Controls for capture and how Paper reaches people you collaborate with.
+      </p>
+      <div className="mt-6 max-w-md space-y-8">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 flex-1 pr-2">
+            <p id={participantTitleId} className="text-xs font-medium text-neutral-800">
+              Participant summary emails
+            </p>
+            <p className="mt-1 text-[11px] leading-snug text-neutral-500">
+              Show a Participants field in the extension while capturing and allow one summary email when the AI output is
+              ready (invitees may also see the meeting under Shared with me in the same workspace).
+            </p>
+          </div>
+          <div className="shrink-0 pt-0.5">
+            <PrefSwitch
+              labelledBy={participantTitleId}
+              checked={participantEmailsEnabled}
+              disabled={saving}
+              onCheckedChange={(next) => void persist(next)}
+            />
+          </div>
+        </div>
+
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 flex-1 pr-2">
+            <p id={recordingTipsTitleId} className="text-xs font-medium text-neutral-800">
+              Recording tips
+            </p>
+            <p className="mt-1 text-[11px] leading-snug text-neutral-500">
+              Extra hints on the Meetings page when your list is empty (this browser only).
+            </p>
+          </div>
+          <div className="shrink-0 pt-0.5">
+            <PrefSwitch
+              labelledBy={recordingTipsTitleId}
+              checked={recordingTipsEnabled}
+              onCheckedChange={onRecordingTipsChange}
+            />
+          </div>
+        </div>
+
+        {msg ? <p className="text-xs text-neutral-600">{msg}</p> : null}
+      </div>
+    </div>
+  );
+});
+
+const AiSettingsPanel = memo(function AiSettingsPanel(props: {
+  initialPopupModelId: string | null;
+  initialDashboardModelId: string | null;
+}) {
+  const followUpsTitleId = useId();
+
+  const [popupModelId, setPopupModelId] = useState(() =>
+    coercePopupSttModelId(props.initialPopupModelId)
+  );
+  const [dashboardModelId, setDashboardModelId] = useState(
+    props.initialDashboardModelId ?? DEFAULT_DASHBOARD_CHAT_MODEL_ID
+  );
+  const [askFollowUps, setAskFollowUps] = useState(true);
+  const [modelsSaving, setModelsSaving] = useState(false);
+  const [modelsMsg, setModelsMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAskFollowUps(readFollowUpsEnabled());
+  }, []);
+
+  const persistModels = useCallback(async (popup: string, dashboard: string) => {
+    setModelsSaving(true);
+    setModelsMsg(null);
+    try {
+      const res = await fetch('/api/me/preferences', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          popupAiModelId: popup,
+          dashboardChatModelId: dashboard,
+        }),
+      });
+      if (!res.ok) throw new Error('Save failed');
+      setModelsMsg('Saved.');
+    } catch {
+      setModelsMsg('Could not save. Try again.');
+    } finally {
+      setModelsSaving(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (modelsMsg !== 'Saved.') return;
+    const t = window.setTimeout(() => setModelsMsg(null), 2000);
+    return () => window.clearTimeout(t);
+  }, [modelsMsg]);
 
   return (
     <div>
@@ -129,18 +235,37 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
           <label className="block text-xs font-medium text-neutral-700" htmlFor="popup-model">
             Popup transcription model
           </label>
-          <select
-            id="popup-model"
-            value={popupModelId}
-            onChange={(e) => setPopupModelId(e.target.value)}
-            className="w-full min-w-0 max-w-md rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs text-neutral-900 outline-none focus:border-neutral-300 focus:ring-1 focus:ring-neutral-200 sm:min-w-[12rem]"
-          >
-            {STT_MODEL_OPTIONS.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.label}
-              </option>
-            ))}
-          </select>
+          <div className="relative max-w-md">
+            <select
+              id="popup-model"
+              value={popupModelId}
+              disabled={modelsSaving}
+              onChange={(e) => {
+                const v = e.target.value;
+                setPopupModelId(v);
+                void persistModels(v, dashboardModelId);
+              }}
+              className="w-full min-w-0 max-w-md cursor-pointer rounded-md border-0 bg-neutral-100 py-1.5 pl-2 pr-9 text-xs text-neutral-900 shadow-none outline-none ring-0 ring-offset-0 appearance-none transition focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:cursor-not-allowed disabled:opacity-60 sm:min-w-[12rem]"
+            >
+              {STT_MODEL_OPTIONS.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <svg
+              className="pointer-events-none absolute right-2.5 top-1/2 size-3.5 -translate-y-1/2 text-neutral-500"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="M6 9l6 6 6-6" />
+            </svg>
+          </div>
           <p className="text-[11px] text-neutral-500">Used by the browser extension for meeting audio transcription.</p>
         </div>
 
@@ -148,51 +273,66 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
           <label className="block text-xs font-medium text-neutral-700" htmlFor="dashboard-chat-model">
             Dashboard chat model
           </label>
-          <select
-            id="dashboard-chat-model"
-            value={dashboardModelId}
-            onChange={(e) => setDashboardModelId(e.target.value)}
-            className="w-full min-w-0 max-w-md rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs text-neutral-900 outline-none focus:border-neutral-300 focus:ring-1 focus:ring-neutral-200 sm:min-w-[12rem]"
-          >
-            {DASHBOARD_CHAT_MODEL_OPTIONS.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.label}
-              </option>
-            ))}
-          </select>
+          <div className="relative max-w-md">
+            <select
+              id="dashboard-chat-model"
+              value={dashboardModelId}
+              disabled={modelsSaving}
+              onChange={(e) => {
+                const v = e.target.value;
+                setDashboardModelId(v);
+                void persistModels(popupModelId, v);
+              }}
+              className="w-full min-w-0 max-w-md cursor-pointer rounded-md border-0 bg-neutral-100 py-1.5 pl-2 pr-9 text-xs text-neutral-900 shadow-none outline-none ring-0 ring-offset-0 appearance-none transition focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:cursor-not-allowed disabled:opacity-60 sm:min-w-[12rem]"
+            >
+              {DASHBOARD_CHAT_MODEL_OPTIONS.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <svg
+              className="pointer-events-none absolute right-2.5 top-1/2 size-3.5 -translate-y-1/2 text-neutral-500"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="M6 9l6 6 6-6" />
+            </svg>
+          </div>
           <p className="text-[11px] text-neutral-500">Used for Ask Paper on the web dashboard.</p>
         </div>
 
-        <label className="flex max-w-md cursor-pointer items-start gap-3 rounded-lg border border-neutral-200 px-3 py-2.5">
-          <input
-            type="checkbox"
-            className="mt-0.5 rounded border-neutral-300"
-            checked={askFollowUps}
-            onChange={(e) => {
-              const next = e.target.checked;
-              writeFollowUpsEnabled(next);
-              setAskFollowUps(next);
-            }}
-          />
-          <span className="min-w-0">
-            <span className="block text-xs font-medium text-neutral-800">Suggested follow-ups</span>
-            <span className="text-[11px] leading-snug text-neutral-500">
+        <div className="flex max-w-md items-start justify-between gap-4">
+          <div className="min-w-0 flex-1 pr-2">
+            <p id={followUpsTitleId} className="text-xs font-medium text-neutral-800">
+              Suggested follow-ups
+            </p>
+            <p className="mt-1 text-[11px] leading-snug text-neutral-500">
               Show follow-up ideas under replies on Ask Paper (this device only until server preferences exist).
-            </span>
-          </span>
-        </label>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void save()}
-            className="shrink-0 rounded-md bg-neutral-900 px-2 py-1 text-xs font-semibold text-white hover:bg-neutral-800 disabled:opacity-50"
-          >
-            {saving ? 'Saving…' : 'Save'}
-          </button>
-          {msg ? <p className="text-xs text-neutral-600">{msg}</p> : null}
+            </p>
+          </div>
+          <div className="shrink-0 pt-0.5">
+            <PrefSwitch
+              labelledBy={followUpsTitleId}
+              checked={askFollowUps}
+              onCheckedChange={(next) => {
+                writeFollowUpsEnabled(next);
+                setAskFollowUps(next);
+              }}
+            />
+          </div>
         </div>
+
+        {modelsSaving ? (
+          <p className="text-[11px] text-neutral-500">Saving…</p>
+        ) : modelsMsg ? (
+          <p className="text-[11px] text-neutral-500">{modelsMsg}</p>
+        ) : null}
       </div>
     </div>
   );
@@ -285,26 +425,20 @@ const SettingsMain = memo(function SettingsMain(props: {
   initialPopupModelId: string | null;
   initialDashboardModelId: string | null;
   initialKnowledgeDocs: KnowledgeDocumentRow[];
+  initialParticipantEmailsEnabled: boolean;
 }) {
-  const { section, workspaceId, initialPopupModelId, initialDashboardModelId, initialKnowledgeDocs } = props;
+  const {
+    section,
+    workspaceId,
+    initialPopupModelId,
+    initialDashboardModelId,
+    initialKnowledgeDocs,
+    initialParticipantEmailsEnabled,
+  } = props;
 
   switch (section) {
     case 'recording-privacy':
-      return (
-        <div>
-          <h1 className={sectionTitleClass}>Recording & privacy</h1>
-          <div className="mt-4 space-y-4">
-            <PlaceholderCard
-              title="Capture notice"
-              body="Show a clear notice when recording starts. More controls will land here as Paper adds workspace policies."
-            />
-            <PlaceholderCard
-              title="Retention"
-              body="Define how long raw media and transcripts are kept. Coming soon."
-            />
-          </div>
-        </div>
-      );
+      return <RecordingPrivacyPanel initialParticipantEmailsEnabled={initialParticipantEmailsEnabled} />;
     case 'ai':
       return (
         <AiSettingsPanel
@@ -360,8 +494,15 @@ export function WorkspaceSettingsClient(props: {
   initialPopupModelId: string | null;
   initialDashboardModelId: string | null;
   initialKnowledgeDocs: KnowledgeDocumentRow[];
+  initialParticipantEmailsEnabled: boolean;
 }) {
-  const { workspaceId, initialPopupModelId, initialDashboardModelId, initialKnowledgeDocs } = props;
+  const {
+    workspaceId,
+    initialPopupModelId,
+    initialDashboardModelId,
+    initialKnowledgeDocs,
+    initialParticipantEmailsEnabled,
+  } = props;
   const [section, setSection] = useState<SettingsSectionId>('ai');
 
   const mainProps = useMemo(
@@ -371,8 +512,9 @@ export function WorkspaceSettingsClient(props: {
       initialPopupModelId,
       initialDashboardModelId,
       initialKnowledgeDocs,
+      initialParticipantEmailsEnabled,
     }),
-    [section, workspaceId, initialPopupModelId, initialDashboardModelId, initialKnowledgeDocs]
+    [section, workspaceId, initialPopupModelId, initialDashboardModelId, initialKnowledgeDocs, initialParticipantEmailsEnabled]
   );
 
   return (

@@ -4,6 +4,7 @@ import { useParams } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { AgentThreadsProvider } from '@/components/dashboard/agent-threads-context';
 import { DashboardShell } from '@/components/dashboard/workspace-dashboard';
+import { MeetingsRecordingSearchProvider } from '@/components/dashboard/meetings-recording-search-context';
 
 /**
  * Keeps a single `DashboardShell` instance across `/dashboard` and `/w/[workspaceId]/*` so the sidebar
@@ -25,10 +26,12 @@ export function DashboardShellLayout({
   const workspaceId = typeof raw === 'string' && raw.length > 0 ? raw : fallbackWorkspaceId;
 
   return (
-    <AgentThreadsProvider workspaceId={workspaceId}>
-      <DashboardShell workspaceId={workspaceId} email={email} displayName={displayName}>
-        {children}
-      </DashboardShell>
-    </AgentThreadsProvider>
+    <MeetingsRecordingSearchProvider workspaceId={workspaceId}>
+      <AgentThreadsProvider workspaceId={workspaceId}>
+        <DashboardShell workspaceId={workspaceId} email={email} displayName={displayName}>
+          {children}
+        </DashboardShell>
+      </AgentThreadsProvider>
+    </MeetingsRecordingSearchProvider>
   );
 }
