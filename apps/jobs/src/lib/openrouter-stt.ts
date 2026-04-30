@@ -54,7 +54,7 @@ export async function transcribeWebmWithOpenRouter(
   const model =
     opts?.model?.trim() ||
     process.env.OPENROUTER_STT_MODEL?.trim() ||
-    'google/gemini-2.0-flash-001';
+    'google/gemini-3.1-pro-preview';
   if (buf.byteLength < 1) {
     return '';
   }
@@ -114,8 +114,8 @@ export async function transcribeWebmWithOpenRouter(
     throw new Error(
       `OpenRouter STT failed (${res.status}): ${t.slice(0, 1_200)}. ` +
         (hasVideo
-          ? 'Try OPENROUTER_STT_MODEL=google/gemini-2.0-flash-001 (video input).'
-          : 'For audio-only WebM, try a model with audio input (e.g. keep gemini-2.0) or set OPENROUTER_STT_MODEL.')
+          ? 'Try OPENROUTER_STT_MODEL=google/gemini-3.1-pro-preview (video input).'
+          : 'For audio-only WebM, try OPENROUTER_STT_MODEL with a model that supports input_audio/webm.')
     );
   }
   const j = (await res.json()) as {

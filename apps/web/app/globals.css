@@ -37,6 +37,31 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
   display: none;
 }
 
+/* Dashboard ask composer: strip UA chrome (iOS line, resize grip, inner shadows) */
+@layer components {
+  .paper-composer-textarea {
+    appearance: none;
+    -webkit-appearance: none;
+    resize: none !important;
+    @apply block bg-transparent;
+    background-clip: padding-box;
+    box-shadow: none !important;
+  }
+  .paper-composer-textarea:focus {
+    box-shadow: none;
+    outline: none;
+  }
+  .paper-composer-textarea::-webkit-resizer {
+    display: none;
+    -webkit-appearance: none;
+    width: 0;
+    height: 0;
+  }
+  .paper-composer-textarea::-ms-resize {
+    display: none;
+  }
+}
+
 ::selection {
   background: color-mix(in srgb, #171717 14%, transparent);
 }
@@ -66,4 +91,73 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
   );
   background-size: 200% 100%;
   animation: paper-shimmer 1.2s ease-in-out infinite;
+}
+
+/* Agent reply placeholder while waiting for first stream chunk (dashboard ask). */
+.paper-chat-shimmer-wave {
+  background: linear-gradient(
+    105deg,
+    #f4f4f5 0%,
+    #f4f4f5 38%,
+    #fafafa 50%,
+    #f4f4f5 62%,
+    #f4f4f5 100%
+  );
+  background-size: 220% 100%;
+  animation: paper-shimmer 1.35s ease-in-out infinite;
+}
+
+@keyframes paper-thinking-shimmer-rtl {
+  0% {
+    background-position: -240% 0;
+  }
+  100% {
+    background-position: 240% 0;
+  }
+}
+
+/* Dashboard agent: single “Thinking…” line; highlight sweeps right → left */
+.paper-thinking-label {
+  display: inline-block;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  letter-spacing: 0.02em;
+  background: linear-gradient(
+    105deg,
+    #737373 0%,
+    #737373 30%,
+    #d4d4d4 50%,
+    #737373 70%,
+    #737373 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: paper-thinking-shimmer-rtl 1.45s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .paper-thinking-label {
+    animation: none;
+    color: rgb(115 115 115);
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    background-clip: unset;
+  }
+}
+.paper-chat-stream-text {
+  background: linear-gradient(
+    105deg,
+    #171717 0%,
+    #171717 34%,
+    #737373 50%,
+    #171717 66%,
+    #171717 100%
+  );
+  background-size: 240% 100%;
+  animation: paper-shimmer 1.35s ease-in-out infinite;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }

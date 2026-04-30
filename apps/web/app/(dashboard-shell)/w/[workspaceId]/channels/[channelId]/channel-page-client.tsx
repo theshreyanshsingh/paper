@@ -59,85 +59,75 @@ export function ChannelPageClient({
   const [draft, setDraft] = useState('');
 
   const listRef = useRef<HTMLDivElement>(null);
-  const nearBottomRef = useRef(true);
+  const loadingOlderRef = useRef(false);
 
-  const base = `/api/workspaces/${encodeURIComponent(workspaceId)}/channels/${encodeURIComponent(channelId)}/messages`;
+  const messagesBase = useMemo(
+    () =>
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/channels/${encodeURIComponent(channelId)}/messages`,
+    [workspaceId, channelId]
+  );
 
-  const loadLatest = useCallback(async () => {
+  /** Initial fetch must depend only on route ids — never on callback identity (`loadLatest` churn retriggers endlessly). */
+  useEffect(() => {
+    const ac = new AbortController();
     setLoadErr(null);
-    const r = await fetch(`${base}?limit=80`);
-    if (!r.ok) {
-      setLoadErr('Could not load messages.');
-      return;
-    }
-    const d: { messages?: ChatMessage[]; hasMore?: boolean } = await r.json();
-    setMessages(d.messages ?? []);
-    setHasMore(Boolean(d.hasMore));
-    nearBottomRef.current = true;
-    requestAnimationFrame(() => {
-      const el = listRef.current;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
-      }
-    });
-  }, [base]);
 
-  const loadOlder = useCallback(async () => {
-    if (!messages.length || !hasMore) return;
-    const oldest = messages[0];
-    const el = listRef.current;
-    const prevH = el?.scrollHeight ?? 0;
-    const r = await fetch(`${base}?limit=40&before=${encodeURIComponent(String(oldest.createdAt))}`);
-    if (!r.ok) return;
-    const d: { messages?: ChatMessage[]; hasMore?: boolean } = await r.json();
-    const older = d.messages ?? [];
-    if (older.length === 0) {
-      setHasMore(false);
-      return;
-    }
-    setMessages((m) => [...older, ...m]);
-    setHasMore(Boolean(d.hasMore));
-    requestAnimationFrame(() => {
-      if (el) {
-        el.scrollTop = el.scrollHeight - prevH;
-      }
-    });
-  }, [base, hasMore, messages]);
-
-  useEffect(() => {
-    void loadLatest();
-  }, [loadLatest]);
-
-  useEffect(() => {
-    const t = window.setInterval(() => {
-      void (async () => {
-        if (!nearBottomRef.current) {
-          return;
-        }
-        const r = await fetch(`${base}?limit=80`);
+    void (async () => {
+      try {
+        const r = await fetch(`${messagesBase}?limit=80`, { signal: ac.signal });
         if (!r.ok) {
+          setLoadErr('Could not load messages.');
           return;
         }
         const d: { messages?: ChatMessage[]; hasMore?: boolean } = await r.json();
-        const next = d.messages ?? [];
+        setMessages(d.messages ?? []);
         setHasMore(Boolean(d.hasMore));
-        setMessages(next);
         requestAnimationFrame(() => {
           const el = listRef.current;
           if (el) {
             el.scrollTop = el.scrollHeight;
           }
         });
-      })();
-    }, 4000);
-    return () => window.clearInterval(t);
-  }, [base]);
+      } catch (e) {
+        if (ac.signal.aborted) return;
+        setLoadErr('Could not load messages.');
+      }
+    })();
+
+    return () => ac.abort();
+  }, [messagesBase]);
+
+  const loadOlder = useCallback(async () => {
+    if (loadingOlderRef.current) return;
+    if (!messages.length || !hasMore) return;
+    loadingOlderRef.current = true;
+    const oldest = messages[0];
+    const el = listRef.current;
+    const prevH = el?.scrollHeight ?? 0;
+    try {
+      const r = await fetch(`${messagesBase}?limit=40&before=${encodeURIComponent(String(oldest.createdAt))}`);
+      if (!r.ok) return;
+      const d: { messages?: ChatMessage[]; hasMore?: boolean } = await r.json();
+      const older = d.messages ?? [];
+      if (older.length === 0) {
+        setHasMore(false);
+        return;
+      }
+      setMessages((m) => [...older, ...m]);
+      setHasMore(Boolean(d.hasMore));
+      requestAnimationFrame(() => {
+        if (el) {
+          el.scrollTop = el.scrollHeight - prevH;
+        }
+      });
+    } finally {
+      loadingOlderRef.current = false;
+    }
+  }, [messagesBase, hasMore, messages]);
 
   const onScrollList = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
       const el = e.currentTarget;
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      nearBottomRef.current = dist < 120;
       if (el.scrollTop < 48 && hasMore) {
         void loadOlder();
       }
@@ -150,7 +140,7 @@ export function ChannelPageClient({
     if (!t || sending) return;
     setSending(true);
     try {
-      const r = await fetch(base, {
+      const r = await fetch(messagesBase, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ body: t }),
@@ -167,7 +157,6 @@ export function ChannelPageClient({
           return [...m, d.message!].sort((a, b) => a.createdAt - b.createdAt);
         });
         setDraft('');
-        nearBottomRef.current = true;
         requestAnimationFrame(() => {
           const el = listRef.current;
           if (el) {
@@ -178,7 +167,7 @@ export function ChannelPageClient({
     } finally {
       setSending(false);
     }
-  }, [base, draft, sending]);
+  }, [messagesBase, draft, sending]);
 
   const teamCandidates = useMemo(() => {
     const inChannel = new Set(members.map((m) => m.userId));

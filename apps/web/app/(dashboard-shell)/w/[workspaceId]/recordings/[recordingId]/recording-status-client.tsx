@@ -4,7 +4,8 @@ import { AiSummaryMarkdown } from '@/components/dashboard/ai-summary-markdown';
 import { CopyIcon, type CopyIconHandle } from '@/components/dashboard/icons/copy-icon';
 import { PencilIcon, type PencilIconHandle } from '@/components/dashboard/icons/pencil-icon';
 import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
-import { AnimatePresence, motion } from 'framer-motion';
+import { motion } from 'framer-motion';
+import { useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { buildRecordingAttendeeLists } from '@/lib/recording-attendees';
@@ -20,8 +21,8 @@ import {
   MEETING_LANGUAGE_STORAGE_KEY,
 } from '@/lib/meeting-language-options';
 import {
+  coercePopupSttModelId,
   DEFAULT_STT_MODEL_ID,
-  STT_MODEL_OPTIONS,
   STT_MODEL_STORAGE_KEY,
 } from '@/lib/stt-model-options';
 import { RecordingAttendeesModal } from './recording-attendees-modal';
@@ -216,8 +217,8 @@ function recordingPollSnapshot(r: Row): string {
 export function RecordingStatusClient(props: { workspaceId: string; recordingId: string }) {
   const { workspaceId, recordingId } = props;
   const { data: session } = useSession();
+  const router = useRouter();
   const [row, setRow] = useState<Row | null | false>(null);
-  const [aiChatOpen, setAiChatOpen] = useState(false);
   const [attendeesOpen, setAttendeesOpen] = useState(false);
   const [reprocessOpen, setReprocessOpen] = useState(false);
   const [reprocessBusy, setReprocessBusy] = useState(false);
@@ -256,8 +257,8 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   useEffect(() => {
     try {
       const s = localStorage.getItem(STT_MODEL_STORAGE_KEY);
-      if (s && STT_MODEL_OPTIONS.some((m) => m.id === s)) {
-        setPreferredSttModel(s);
+      if (s?.trim()) {
+        setPreferredSttModel(coercePopupSttModelId(s));
       }
       const lang = localStorage.getItem(MEETING_LANGUAGE_STORAGE_KEY);
       if (lang && MEETING_LANGUAGE_OPTIONS.some((m) => m.id === lang)) {
@@ -741,10 +742,14 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
             ) : null}
             <motion.button
               type="button"
-              onClick={() => setAiChatOpen(true)}
+              onClick={() => {
+                router.push(
+                  `/dashboard?attachRecording=${encodeURIComponent(recordingId)}&attachWorkspace=${encodeURIComponent(workspaceId)}`
+                );
+              }}
               className="inline-flex cursor-pointer items-center justify-center rounded-md px-2 py-1 text-neutral-800 transition hover:bg-neutral-100"
-              title="AI Chat"
-              aria-label="Open AI Chat"
+              title="Ask Paper about this meeting"
+              aria-label="Ask Paper about this meeting"
               whileTap={{ scale: 0.98 }}
             >
               <SparklesIcon size={18} className="text-neutral-700" />
@@ -1001,52 +1006,6 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         onHasVideoTrackChange={onHasVideoTrack}
       />
 
-      <AnimatePresence>
-        {aiChatOpen ? (
-          <>
-            <motion.button
-              key="ai-chat-backdrop"
-              type="button"
-              aria-label="Close AI chat"
-              className="fixed inset-0 z-50 cursor-pointer bg-neutral-950/20"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.18 }}
-              onClick={() => setAiChatOpen(false)}
-            />
-            <motion.aside
-              key="ai-chat-panel"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="ai-chat-title"
-              className="fixed inset-y-0 right-0 z-[60] flex w-[min(100vw,420px)] flex-col bg-white"
-              initial={{ x: '100%' }}
-              animate={{ x: 0 }}
-              exit={{ x: '100%' }}
-              transition={{ duration: 0.22, ease: [0.25, 0.1, 0.25, 1] }}
-            >
-              <div className="flex items-center justify-between gap-3 px-4 py-3">
-                <h2 id="ai-chat-title" className="text-xs font-semibold text-neutral-900">
-                  AI Chat
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setAiChatOpen(false)}
-                  className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900"
-                >
-                  Close
-                </button>
-              </div>
-              <div className="paper-scrollbar-hidden flex-1 overflow-y-auto px-4 py-4">
-                <p className="text-xs leading-relaxed text-neutral-600">
-                  Chat for this meeting will appear here once meeting Q&A is connected.
-                </p>
-              </div>
-            </motion.aside>
-          </>
-        ) : null}
-      </AnimatePresence>
     </div>
   );
 }

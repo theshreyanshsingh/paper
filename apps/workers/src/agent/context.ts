@@ -1,0 +1,33 @@
+import type { AgentWirePayload, AgentClientContext } from '@paper/shared';
+import type { PaperBindings } from '../types';
+
+export const DEFAULT_MAX_AGENT_TURNS = 12;
+/** Extra model↔tool rounds when dashboard enables “deep research”. */
+/** Planner + batched Tavily sweep + gap-fill turns + synthesis (Deep research UX may run minutes). */
+export const DEEP_RESEARCH_MAX_MODEL_TURNS = 48;
+export const DEFAULT_MAX_AGENT_DEPTH = 3;
+export const MAX_TOOL_OUTPUT_CHARS = 24_000;
+
+export type EmitFn = (
+  seq: number,
+  payload: AgentWirePayload,
+  persistedBeforeSend: Promise<void>
+) => Promise<void>;
+
+export type AgentExecutionContext = {
+  env: PaperBindings;
+  db: NonNullable<PaperBindings['DB']>;
+  workspaceId: string;
+  /** D1 users.id */
+  d1UserId: string;
+  threadId: string;
+  signal?: AbortSignal;
+  /** Delegate nesting guard */
+  depth: number;
+  parentThreadId: string | null;
+  continuationRevision: number;
+  /** Effective OpenRouter model id for this run */
+  openRouterChatModel: string;
+  /** Optional client-supplied clock for system prompt */
+  clientContext?: AgentClientContext;
+};

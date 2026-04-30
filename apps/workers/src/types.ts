@@ -27,4 +27,14 @@ export type PaperBindings = {
   R2_ACCOUNT_ID?: string;
   /** Bucket name; must match `paper` in wrangler.toml and your Cloudflare R2 bucket. */
   R2_BUCKET?: string;
+  /** OpenRouter API key for Cloudflare agent runtime (optional; agent routes 503 if absent). */
+  OPENROUTER_API_KEY?: string;
+  /** Default chat model id for `/v1/internal/agent` (e.g. `openai/gpt-4o-mini`). */
+  OPENROUTER_CHAT_MODEL?: string;
+  /** Optional smaller/cheaper model for agent thread titles (defaults to `openai/gpt-4o-mini`). */
+  OPENROUTER_TITLE_MODEL?: string;
+  /** Optional model for dashboard follow-up suggestion chips (defaults to TITLE_MODEL then `openai/gpt-4o-mini`). */
+  OPENROUTER_FOLLOWUPS_MODEL?: string;
+  /** Tavily API key for dashboard agent `paper_web_search` (optional; missing key returns a clear tool message). */
+  TAVILY_API_KEY?: string;
 };

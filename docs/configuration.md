@@ -38,6 +38,21 @@ Used by `apps/web`.
 | `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET` | Optional | Enables GitHub OAuth. |
 | `NEXT_PUBLIC_CHROME_EXTENSION_URL` | Optional | Public Chrome extension listing URL for marketing links. |
 
+### Dashboard Ask Paper (`/api/agent/*`)
+
+The **Ask Paper** chat uses authenticated Next.js routes that proxy to the Worker (**requires `PAPER_API_BASE`, `PAPER_INTERNAL_SECRET`**, session user, and **`OPENROUTER_API_KEY`** on the Worker):
+
+| Route (examples) | Purpose |
+| --- | --- |
+| `POST /api/agent/message` | Create or reuse a thread and stream SSE from Worker `POST /v1/internal/agent/threads/:id/messages`. |
+| `GET/POST /api/agent/threads`, `/api/agent/threads/:id`, `/api/agent/threads/:id/messages` | Thread list, rename, fetch transcript. |
+| `POST /api/agent/attachments` | R2-backed file refs for multimodal turns. |
+| `POST /api/agent/follow-up-suggestions` | LLM-authored follow-up questions (Worker `POST /v1/internal/agent/follow-up-suggestions`). Uses a small JSON completion (`OPENROUTER_TITLE_MODEL`, else `OPENROUTER_FOLLOWUPS_MODEL`, else `openai/gpt-4o-mini`). The UI renders **immediate heuristic** chips, then optionally **replaces** them when the LLM responds. |
+
+**Deep research:** When the user enables it for a message, `clientContext.deepResearch` is sent; the agent may call **`paper_web_search`** if **`TAVILY_API_KEY`** is set on the Worker.
+
+**Suggested follow-ups toggle** (workspace settings UI) persists per-device in `localStorage` until server-side preferences absorb it.
+
 ## Jobs
 
 Used by `apps/jobs`.
@@ -56,7 +71,7 @@ Used by `apps/jobs`.
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Transcript-ready emails. |
 | `PAPER_ENQUEUE_HTTP_PORT` | Optional but required for Worker→Redis enqueue | Starts `POST /enqueue` in jobs; pair with `PAPER_ENQUEUE_BASE_URL` in Worker env. |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | Required in jobs for STT | Same as Worker S3 path: jobs read `part-*.webm` from R2 for transcription. |
-| `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-2.0-flash-001` (must accept video input for `data:video/webm` URLs). |
+| `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-3.1-pro-preview` (must accept video input for `data:video/webm` URLs where used). |
 
 ## Worker Runtime
 
@@ -79,8 +94,19 @@ Runtime variables/secrets:
 | `PAPER_VERSION` | Optional | Returned by `/healthz`. |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Backend-owned auth mail from the Worker: OTP codes, welcome mail, and sign-in activity mail. If `RESEND_API_KEY` is absent in local dev, OTP codes are logged in the Worker terminal instead of being emailed. |
 | `PAPER_ENQUEUE_BASE_URL` | Required for finalize/queue routes that LPUSH | HTTP base of the jobs enqueue sidecar (e.g. `http://127.0.0.1:8790`). The Worker `fetch`es `POST /enqueue`; jobs use `REDIS_URL` + `ioredis` to `LPUSH`. Cloudflare Workers cannot open raw Redis TCP, so this bridges to the same Redis as `apps/jobs`. |
+| `OPENROUTER_API_KEY` | Yes for `/v1/internal/agent/*` (dashboard chat) | OpenRouter secret for the agent loop. In local dev, put it in the repo-root `.env`; `scripts/run-worker-with-root-env.mjs` copies it into `apps/workers/.dev.vars`. In production use `wrangler secret put OPENROUTER_API_KEY`. |
+| `OPENROUTER_CHAT_MODEL` | Optional | Fallback when the user has not saved a choice in **Settings → AI settings → Dashboard chat model** (must be an allowlisted id). Deployed default is `moonshotai/kimi-k2.6` in `wrangler.toml` `[vars]`. |
+| `TAVILY_API_KEY` | Optional | Tavily Search API key for dashboard agent **`paper_web_search`** (live web lookups). Omit locally if you don’t enable web search; the tool replies with “not configured” instead of failing the turn. |
+| `OPENROUTER_TITLE_MODEL` | Optional | Cheaper OpenRouter model id for **agent thread titles** (derived from first user message). Defaults to **`openai/gpt-4o-mini`**. Same model is preferred for **follow-up suggestions** unless `OPENROUTER_FOLLOWUPS_MODEL` is set. |
+| `OPENROUTER_FOLLOWUPS_MODEL` | Optional | Model id for **`/v1/internal/agent/follow-up-suggestions`** JSON output. Defaults to **`OPENROUTER_TITLE_MODEL`**, then **`openai/gpt-4o-mini`**. |
+
+Agent persistence (threads, streamed events, attachments metadata) lives in **D1**; apply migrations under `apps/workers/migrations` (includes `agent_threads` and related tables).
 
 Local Worker dev gets these values from the repo-root `.env` because `apps/workers/package.json` runs through `scripts/run-worker-with-root-env.mjs`.
+
+Secrets such as `OPENROUTER_API_KEY` are written to `apps/workers/.dev.vars` **whenever Wrangler runs via that script** (including `wrangler deploy --dry-run`). Restart `bun run dev:workers` after editing `.env` so `.dev.vars` is regenerated.
+
+**Note:** Values already present in the shell environment **before** Node loads are not overwritten by `.env` (same rule as typical dotenv tooling). Avoid exporting `OPENROUTER_API_KEY=` empty in your shell while debugging locally.
 
 **Default: `bun run dev:workers`**
 
@@ -102,6 +128,10 @@ Production Worker secrets should be set outside `wrangler.toml`:
 cd apps/workers
 bunx wrangler secret put PAPER_INTERNAL_SECRET
 bunx wrangler secret put PAPER_EXTENSION_JWT_SECRET
+# Agent dashboard chat (`/v1/internal/agent`): OpenRouter billing key — same jobs key is fine locally.
+bunx wrangler secret put OPENROUTER_API_KEY
+# Optional: Tavily (`paper_web_search` web lookup in dashboard agent)
+# bunx wrangler secret put TAVILY_API_KEY
 # If jobs enqueue is on a public URL in production (required for a deployed Worker):
 # bunx wrangler secret put PAPER_ENQUEUE_BASE_URL
 ```

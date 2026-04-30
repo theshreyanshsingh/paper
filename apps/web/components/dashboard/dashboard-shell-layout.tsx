@@ -2,6 +2,7 @@
 
 import { useParams } from 'next/navigation';
 import type { ReactNode } from 'react';
+import { AgentThreadsProvider } from '@/components/dashboard/agent-threads-context';
 import { DashboardShell } from '@/components/dashboard/workspace-dashboard';
 
 /**
@@ -24,8 +25,10 @@ export function DashboardShellLayout({
   const workspaceId = typeof raw === 'string' && raw.length > 0 ? raw : fallbackWorkspaceId;
 
   return (
-    <DashboardShell workspaceId={workspaceId} email={email} displayName={displayName}>
-      {children}
-    </DashboardShell>
+    <AgentThreadsProvider workspaceId={workspaceId}>
+      <DashboardShell workspaceId={workspaceId} email={email} displayName={displayName}>
+        {children}
+      </DashboardShell>
+    </AgentThreadsProvider>
   );
 }

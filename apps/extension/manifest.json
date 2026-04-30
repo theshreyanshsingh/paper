@@ -6,6 +6,11 @@
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com;"
   },
+  "icons": {
+    "16": "icons/paper.png",
+    "48": "icons/paper.png",
+    "128": "icons/paper.png"
+  },
   "permissions": [
     "storage",
     "tabCapture",
@@ -44,6 +49,11 @@
     "type": "module"
   },
   "action": {
-    "default_title": "Paper — show / hide in page"
+    "default_title": "Paper — show / hide in page",
+    "default_icon": {
+      "16": "icons/paper.png",
+      "48": "icons/paper.png",
+      "128": "icons/paper.png"
+    }
   }
 }

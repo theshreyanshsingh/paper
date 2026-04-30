@@ -1,5 +1,6 @@
 import { auth } from '@/auth';
 import { fetchUserPreferences, saveUserPreferences } from '@/lib/workspace-api';
+import { isAllowedDashboardChatModelId } from '@paper/shared';
 import { NextResponse } from 'next/server';
 
 export async function GET(): Promise<NextResponse> {
@@ -21,19 +22,40 @@ export async function PATCH(req: Request): Promise<NextResponse> {
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
-  let popupAiModelId: string | null = null;
+  let popupAiModelId: string | null | undefined;
+  let dashboardChatModelId: string | null | undefined;
   try {
     const raw: unknown = await req.json();
-    if (raw && typeof raw === 'object' && 'popupAiModelId' in raw) {
-      const v = (raw as { popupAiModelId?: unknown }).popupAiModelId;
-      if (v === null) popupAiModelId = null;
-      else if (typeof v === 'string') popupAiModelId = v;
+    if (raw && typeof raw === 'object') {
+      const r = raw as Record<string, unknown>;
+      if ('popupAiModelId' in r) {
+        const v = r.popupAiModelId;
+        if (v === null) popupAiModelId = null;
+        else if (typeof v === 'string') popupAiModelId = v;
+      }
+      if ('dashboardChatModelId' in r) {
+        const v = r.dashboardChatModelId;
+        if (v === null) dashboardChatModelId = null;
+        else if (typeof v === 'string') dashboardChatModelId = v;
+      }
     }
   } catch {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
   }
+  if (popupAiModelId === undefined && dashboardChatModelId === undefined) {
+    return NextResponse.json({ error: 'No preference fields supplied' }, { status: 400 });
+  }
+  if (dashboardChatModelId != null && dashboardChatModelId.trim()) {
+    if (!isAllowedDashboardChatModelId(dashboardChatModelId.trim())) {
+      return NextResponse.json({ error: 'Invalid dashboard chat model' }, { status: 400 });
+    }
+  }
   try {
-    await saveUserPreferences({ webUserId: session.user.id, popupAiModelId });
+    await saveUserPreferences({
+      webUserId: session.user.id,
+      ...(popupAiModelId !== undefined ? { popupAiModelId } : {}),
+      ...(dashboardChatModelId !== undefined ? { dashboardChatModelId } : {}),
+    });
     return NextResponse.json({ ok: true });
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Failed';

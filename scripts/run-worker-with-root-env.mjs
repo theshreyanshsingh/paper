@@ -11,6 +11,9 @@ const workerDevVarKeys = [
   'PAPER_INTERNAL_SECRET',
   'PAPER_EXTENSION_JWT_SECRET',
   'PAPER_APP_URL',
+  'OPENROUTER_API_KEY',
+  'TAVILY_API_KEY',
+  'OPENROUTER_CHAT_MODEL',
   'RESEND_API_KEY',
   'EMAIL_FROM',
   'PAPER_ENQUEUE_BASE_URL',
@@ -87,8 +90,11 @@ if (!command) {
 loadRootEnv();
 
 async function main() {
-  if (command === 'wrangler' && args[0] === 'dev') {
+  // Keep apps/workers/.dev.vars in sync whenever Wrangler runs through this harness (dev, deploy, d1, …).
+  if (command === 'wrangler') {
     syncWorkerDevVars();
+  }
+  if (command === 'wrangler' && args[0] === 'dev') {
     const skipMigrations =
       args.includes('--remote') ||
       process.env.PAPER_SKIP_D1_MIGRATIONS === '1' ||

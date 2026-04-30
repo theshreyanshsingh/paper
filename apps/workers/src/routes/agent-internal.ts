@@ -1,0 +1,537 @@
+import { Hono } from 'hono';
+import {
+  agentFollowUpSuggestionsBodySchema,
+  agentAppendMessageBodySchema,
+  agentContinueBodySchema,
+  agentCreateThreadBodySchema,
+  agentListThreadsQuerySchema,
+  agentPatchThreadBodySchema,
+  agentThreadIdQuerySchema,
+  agentUploadAttachmentBodySchema,
+  type AgentWirePayload,
+  type AgentAttachmentRef,
+  type AgentClientContext,
+} from '@paper/shared';
+import { requireInternal } from '../middleware/internal-auth';
+import type { PaperBindings } from '../types';
+import {
+  FOLLOW_UP_SUGGESTIONS_COUNT,
+  generateFollowUpSuggestionsLlm,
+} from '../agent/generate-follow-up-suggestions';
+import {
+  bumpContinuationRevision,
+  createAgentThread,
+  deleteAgentThreadForOwner,
+  getThreadRow,
+  loadUiChatTurns,
+  renameAgentThreadForOwner,
+} from '../agent/store';
+import { sseHeaders } from '../agent/stream/sse';
+import { runAgentTurnLoop } from '../agent/loop/runTurnLoop';
+import type { AgentExecutionContext } from '../agent/context';
+import { resolveOpenRouterChatModel } from '../agent/chat-model';
+import { fetchStreamEventsSince } from '../agent/recovery/replay';
+import { AGENT_ATTACHMENT_MAX_BYTES, isAllowedAgentAttachment, mimeBase } from '../agent/attachment-allowlist';
+import { putR2Object, hasWritableR2Storage } from '../lib/r2-put';
+import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
+
+const app = new Hono<{ Bindings: PaperBindings }>();
+
+async function resolveWebUserWorkspace(
+  db: D1Database,
+  webUserId: string,
+  workspaceId: string
+): Promise<{ ok: true; d1UserId: string } | { ok: false; msg: string }> {
+  const mapped = await db
+    .prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!mapped) {
+    return { ok: false, msg: 'Unknown web user' };
+  }
+  const mem = await db
+    .prepare('SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 LIMIT 1')
+    .bind(workspaceId, mapped.d1_user_id)
+    .first<{ ok: number }>();
+  if (!mem) {
+    return { ok: false, msg: 'Not a workspace member' };
+  }
+  return { ok: true, d1UserId: mapped.d1_user_id };
+}
+
+function sseJsonLine(threadId: string, seq: number, event: AgentWirePayload): string {
+  return `data: ${JSON.stringify({ seq, threadId, event })}\n\n`;
+}
+
+function decodeStdBase64ToUint8(raw: string): Uint8Array | null {
+  try {
+    const trimmed = raw.replace(/\s+/g, '');
+    const binary = atob(trimmed);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function safeAgentUploadFileName(fileName: string): string {
+  const base = fileName.replace(/\\/g, '/').split('/').pop()?.trim() ?? '';
+  const cleaned = base.replace(/[^a-zA-Z0-9_.\- ()%#]+/g, '_').trim().slice(0, 220);
+  return cleaned || 'file';
+}
+
+/** LLM-authored follow-up chips for the dashboard (no tools; JSON only). */
+app.post('/follow-up-suggestions', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  if (!c.env.OPENROUTER_API_KEY?.trim()) {
+    return c.json({ error: 'OPENROUTER_API_KEY is not configured' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = agentFollowUpSuggestionsBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+
+  const questions = await generateFollowUpSuggestionsLlm({
+    env: c.env,
+    lastUserMessage: b.lastUserMessage,
+    lastAssistantMessage: b.lastAssistantMessage,
+  });
+  return c.json({
+    questions: questions ?? [],
+    count: Math.min(FOLLOW_UP_SUGGESTIONS_COUNT, questions?.length ?? 0),
+  });
+});
+
+app.post('/attachments', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = agentUploadAttachmentBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  if (!hasWritableR2Storage(c.env)) {
+    return c.json({ error: 'Object storage is not configured' }, 503);
+  }
+
+  const uploaded = decodeStdBase64ToUint8(b.dataBase64);
+  if (!uploaded || uploaded.byteLength === 0) {
+    return c.json({ error: 'Invalid base64 payload' }, 400);
+  }
+  if (uploaded.byteLength > AGENT_ATTACHMENT_MAX_BYTES) {
+    return c.json({ error: 'File too large', maxBytes: AGENT_ATTACHMENT_MAX_BYTES }, 413);
+  }
+  if (!isAllowedAgentAttachment(b.contentType, b.fileName)) {
+    return c.json({ error: 'File type not allowed' }, 400);
+  }
+
+  const id = crypto.randomUUID();
+  const segment = safeAgentUploadFileName(b.fileName);
+  const objectKey = `agent-attachments/${b.workspaceId}/${id}/${segment}`;
+  const mimeNormalized = mimeBase(b.contentType);
+  try {
+    await putR2Object(c.env, objectKey, uploaded, { contentType: mimeNormalized });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: `Upload failed: ${msg.slice(0, 480)}` }, 502);
+  }
+
+  return c.json({
+    objectKey,
+    mimeType: mimeNormalized,
+    fileName: b.fileName,
+  });
+});
+
+app.post('/threads', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = agentCreateThreadBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const id = await createAgentThread(c.env.DB, b.workspaceId, resolved.d1UserId, b.title ?? null, null, now);
+  const row = await getThreadRow(c.env.DB, id, b.workspaceId, resolved.d1UserId);
+  return c.json({
+    threadId: id,
+    continuation_revision: row?.continuation_revision ?? 0,
+    status: row?.status ?? 'idle',
+    created_at: row?.created_at ?? now,
+  });
+});
+
+app.get('/threads', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const p = agentListThreadsQuerySchema.safeParse({
+    webUserId: c.req.query('webUserId'),
+    workspaceId: c.req.query('workspaceId'),
+    limit: c.req.query('limit'),
+  });
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  const lim = b.limit ?? 50;
+  const rows = await c.env.DB
+    .prepare(
+      `SELECT id, title, status, continuation_revision, created_at, updated_at
+       FROM agent_threads
+       WHERE workspace_id = ?1 AND created_by_user_id = ?2 AND parent_thread_id IS NULL
+       ORDER BY updated_at DESC
+       LIMIT ?3`
+    )
+    .bind(b.workspaceId, resolved.d1UserId, lim)
+    .all<{
+      id: string;
+      title: string | null;
+      status: string;
+      continuation_revision: number;
+      created_at: number;
+      updated_at: number;
+    }>();
+  return c.json({ threads: rows.results ?? [] });
+});
+
+async function pipeAgentTurnToSse(
+  c: { env: PaperBindings; json: (o: unknown, s?: number) => Response },
+  params: {
+    workspaceId: string;
+    threadId: string;
+    d1UserId: string;
+    userMessage?: {
+      text: string;
+      clientMessageId?: string;
+      attachments?: AgentAttachmentRef[];
+      recordingIds?: string[];
+    };
+    skipUserInsert?: boolean;
+    clientContext?: AgentClientContext;
+  }
+): Promise<Response> {
+  if (!c.env.OPENROUTER_API_KEY?.trim()) {
+    return c.json({ error: 'OPENROUTER_API_KEY is not configured' }, 503);
+  }
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+  const row = await getThreadRow(c.env.DB!, params.threadId, params.workspaceId, params.d1UserId);
+  if (!row) {
+    return c.json({ error: 'Thread not found' }, 404);
+  }
+  const prefRow = await c.env.DB!
+    .prepare('SELECT dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1')
+    .bind(params.d1UserId)
+    .first<{ dashboard_chat_model_id: string | null }>();
+  const openRouterChatModel = resolveOpenRouterChatModel(c.env, prefRow?.dashboard_chat_model_id);
+
+  const continuationRevision = row.continuation_revision;
+  const ctx: AgentExecutionContext = {
+    env: c.env,
+    db: c.env.DB!,
+    workspaceId: params.workspaceId,
+    d1UserId: params.d1UserId,
+    threadId: params.threadId,
+    depth: 0,
+    parentThreadId: row.parent_thread_id,
+    continuationRevision,
+    openRouterChatModel,
+    clientContext: params.clientContext,
+  };
+
+  void (async () => {
+    try {
+      await runAgentTurnLoop({
+        ctx,
+        sseWriter: writer,
+        userMessageToAppend: params.skipUserInsert ? undefined : params.userMessage,
+      });
+    } finally {
+      try {
+        await writer.close();
+      } catch {
+        /* noop */
+      }
+    }
+  })();
+
+  return new Response(readable, { headers: sseHeaders() });
+}
+
+/** Append user message and stream OpenRouter SSE (persist-before-send). */
+app.post('/threads/:tid/messages', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const threadId = c.req.param('tid');
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = agentAppendMessageBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  if (b.attachments?.length) {
+    const prefix = `agent-attachments/${b.workspaceId}/`;
+    for (const att of b.attachments) {
+      const key = att.objectKey.trim();
+      if (!key.startsWith(prefix)) {
+        return c.json({ error: 'Invalid attachment reference' }, 400);
+      }
+    }
+  }
+  if (b.recordingIds?.length && c.env.DB) {
+    for (const rid of b.recordingIds) {
+      const id = rid.trim();
+      const rec = await c.env.DB
+        .prepare(`SELECT user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
+        .bind(id, b.workspaceId)
+        .first<{ user_id: string }>();
+      if (!rec) {
+        return c.json({ error: 'Recording not found' }, 400);
+      }
+      const ok = await viewerCanAccessWorkspaceRecording(
+        c.env.DB,
+        b.workspaceId,
+        id,
+        rec.user_id,
+        resolved.d1UserId
+      );
+      if (!ok) return c.json({ error: 'Recording not accessible' }, 403);
+    }
+  }
+  return pipeAgentTurnToSse(c, {
+    workspaceId: b.workspaceId,
+    threadId,
+    d1UserId: resolved.d1UserId,
+    userMessage: {
+      text: b.text,
+      clientMessageId: b.clientMessageId,
+      ...(b.attachments?.length ? { attachments: b.attachments } : {}),
+      ...(b.recordingIds?.length ? { recordingIds: b.recordingIds.map((x) => x.trim()) } : {}),
+    },
+    ...(b.clientContext ? { clientContext: b.clientContext } : {}),
+  });
+});
+
+/** Persisted user + assistant turns for dashboard transcript replay. */
+app.get('/threads/:tid/messages', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const threadId = c.req.param('tid');
+  const webUserId = c.req.query('webUserId');
+  const workspaceId = c.req.query('workspaceId');
+  if (!webUserId || !workspaceId) {
+    return c.json({ error: 'webUserId and workspaceId required' }, 400);
+  }
+  const resolved = await resolveWebUserWorkspace(c.env.DB, webUserId, workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  const row = await getThreadRow(c.env.DB, threadId, workspaceId, resolved.d1UserId);
+  if (!row) {
+    return c.json({ error: 'Thread not found' }, 404);
+  }
+  const messages = await loadUiChatTurns(c.env.DB, threadId, workspaceId, resolved.d1UserId);
+  return c.json({ messages });
+});
+
+app.patch('/threads/:tid', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const threadId = c.req.param('tid');
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = agentPatchThreadBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const ok = await renameAgentThreadForOwner(
+    c.env.DB,
+    threadId,
+    b.workspaceId,
+    resolved.d1UserId,
+    b.title,
+    now
+  );
+  if (!ok) {
+    return c.json({ error: 'Thread not found' }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+app.delete('/threads/:tid', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const threadId = c.req.param('tid');
+  const qp = agentThreadIdQuerySchema.safeParse({
+    webUserId: c.req.query('webUserId'),
+    workspaceId: c.req.query('workspaceId'),
+  });
+  if (!qp.success) {
+    return c.json({ error: qp.error.flatten() }, 400);
+  }
+  const b = qp.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  const ok = await deleteAgentThreadForOwner(c.env.DB, threadId, b.workspaceId, resolved.d1UserId);
+  if (!ok) {
+    return c.json({ error: 'Thread not found' }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+app.post('/threads/:tid/continue', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const threadId = c.req.param('tid');
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = agentContinueBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const body = p.data;
+  const resolved = await resolveWebUserWorkspace(c.env.DB, body.webUserId, body.workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  const row = await getThreadRow(c.env.DB, threadId, body.workspaceId, resolved.d1UserId);
+  if (!row) {
+    return c.json({ error: 'Thread not found' }, 404);
+  }
+  if (
+    body.continuationRevision != null &&
+    body.continuationRevision !== row.continuation_revision
+  ) {
+    return c.json(
+      { error: 'stale_continuation_revision', expected: row.continuation_revision },
+      409
+    );
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await bumpContinuationRevision(c.env.DB, threadId, now);
+  return pipeAgentTurnToSse(c, {
+    workspaceId: body.workspaceId,
+    threadId,
+    d1UserId: resolved.d1UserId,
+    skipUserInsert: true,
+  });
+});
+
+/** Replay persisted stream events (same envelope as live SSE). */
+app.get('/threads/:tid/stream', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const threadId = c.req.param('tid');
+  const webUserId = c.req.query('webUserId');
+  const workspaceId = c.req.query('workspaceId');
+  if (!webUserId || !workspaceId) {
+    return c.json({ error: 'webUserId and workspaceId required' }, 400);
+  }
+  const resolved = await resolveWebUserWorkspace(c.env.DB, webUserId, workspaceId);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.msg }, 403);
+  }
+  const row = await getThreadRow(c.env.DB, threadId, workspaceId, resolved.d1UserId);
+  if (!row) {
+    return c.json({ error: 'Thread not found' }, 404);
+  }
+  const leid = c.req.header('Last-Event-ID') ?? c.req.header('last-event-id');
+  const qAfter = c.req.query('afterSeq');
+  let afterSeq = 0;
+  if (leid != null && leid !== '') {
+    const n = Number(leid);
+    if (Number.isFinite(n)) afterSeq = Math.max(0, Math.floor(n));
+  } else if (qAfter != null && qAfter !== '') {
+    const n = Number(qAfter);
+    if (Number.isFinite(n)) afterSeq = Math.max(0, Math.floor(n));
+  }
+
+  const events = await fetchStreamEventsSince(c.env.DB, threadId, afterSeq);
+  const enc = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const e of events) {
+        controller.enqueue(enc.encode(sseJsonLine(threadId, e.seq, e.payload)));
+      }
+      controller.close();
+    },
+  });
+  return new Response(body, { headers: sseHeaders() });
+});
+
+export { app as agentInternalRoutes };

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { parseDomainEvent, recordingTranscriptionRequestedSchema } from '@paper/shared';
+import { parseDomainEvent, recordingTranscriptionRequestedSchema, isAllowedDashboardChatModelId } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
 import { ensureDefaultGeneralChannel } from '../lib/workspace-default-channel';
@@ -14,9 +14,13 @@ import {
 import { sendRecordingSummaryReadyEmail } from '../lib/recording-ready-email';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { deleteR2Object, getR2Object, hasWritableR2Storage, putR2Object } from '../lib/r2-put';
+import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
 import type { PaperBindings } from '../types';
+import { agentInternalRoutes } from './agent-internal';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
+
+app.route('/agent', agentInternalRoutes);
 
 function recordingWallDurationSec(
   startedAt: number | null,
@@ -26,26 +30,6 @@ function recordingWallDurationSec(
     return null;
   }
   return endedAt - startedAt;
-}
-
-/** Recorder, or a teammate with an explicit row in `recording_shares`. */
-async function viewerCanAccessWorkspaceRecording(
-  db: NonNullable<PaperBindings['DB']>,
-  workspaceId: string,
-  recordingId: string,
-  recordingOwnerD1UserId: string,
-  viewerD1UserId: string
-): Promise<boolean> {
-  if (recordingOwnerD1UserId === viewerD1UserId) return true;
-  const row = await db
-    .prepare(
-      `SELECT 1 AS ok FROM recording_shares
-       WHERE recording_id = ?1 AND shared_with_user_id = ?2 AND workspace_id = ?3
-       LIMIT 1`
-    )
-    .bind(recordingId, viewerD1UserId, workspaceId)
-    .first<{ ok: number }>();
-  return row != null;
 }
 
 const ensureUserBodySchema = z.object({
@@ -1651,15 +1635,21 @@ app.post('/user/preferences-get', requireInternal, async (c) => {
   if (!map) {
     return c.json({ error: 'User not linked' }, 404);
   }
-  const row = await c.env.DB.prepare('SELECT popup_ai_model_id FROM user_preferences WHERE user_id = ?1')
+  const row = await c.env.DB.prepare('SELECT popup_ai_model_id, dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1')
     .bind(map.d1_user_id)
-    .first<{ popup_ai_model_id: string | null }>();
-  return c.json({ popupAiModelId: row?.popup_ai_model_id ?? null });
+    .first<{ popup_ai_model_id: string | null; dashboard_chat_model_id: string | null }>();
+  return c.json({
+    popupAiModelId: row?.popup_ai_model_id ?? null,
+    dashboardChatModelId: row?.dashboard_chat_model_id ?? null,
+  });
 });
 
 const userPrefsSetBody = z.object({
   webUserId: z.string().min(1),
-  popupAiModelId: z.string().max(256).nullable(),
+  popupAiModelId: z.string().max(256).nullable().optional(),
+  dashboardChatModelId: z.string().max(128).nullable().optional(),
+}).refine((b) => b.popupAiModelId !== undefined || b.dashboardChatModelId !== undefined, {
+  message: 'At least one preference field is required',
 });
 
 app.post('/user/preferences-set', requireInternal, async (c) => {
@@ -1677,16 +1667,33 @@ app.post('/user/preferences-set', requireInternal, async (c) => {
     return c.json({ error: p.error.flatten() }, 400);
   }
   const b = p.data;
+  if (b.dashboardChatModelId != null) {
+    const mid = typeof b.dashboardChatModelId === 'string' ? b.dashboardChatModelId.trim() : '';
+    if (mid.length > 0 && !isAllowedDashboardChatModelId(mid)) {
+      return c.json({ error: 'Invalid dashboardChatModelId' }, 400);
+    }
+  }
   const map = await d1UserForWeb(c.env.DB, b.webUserId);
   if (!map) {
     return c.json({ error: 'User not linked' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
-  await c.env.DB.prepare(
-    `INSERT INTO user_preferences (user_id, popup_ai_model_id, updated_at) VALUES (?1, ?2, ?3)
-     ON CONFLICT(user_id) DO UPDATE SET popup_ai_model_id = excluded.popup_ai_model_id, updated_at = excluded.updated_at`
+  const existing = await c.env.DB.prepare(
+    'SELECT popup_ai_model_id, dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1'
   )
-    .bind(map.d1_user_id, b.popupAiModelId, now)
+    .bind(map.d1_user_id)
+    .first<{ popup_ai_model_id: string | null; dashboard_chat_model_id: string | null }>();
+  const popup = b.popupAiModelId !== undefined ? b.popupAiModelId : existing?.popup_ai_model_id ?? null;
+  const dash =
+    b.dashboardChatModelId !== undefined ? b.dashboardChatModelId : existing?.dashboard_chat_model_id ?? null;
+  await c.env.DB.prepare(
+    `INSERT INTO user_preferences (user_id, popup_ai_model_id, dashboard_chat_model_id, updated_at) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(user_id) DO UPDATE SET
+       popup_ai_model_id = excluded.popup_ai_model_id,
+       dashboard_chat_model_id = excluded.dashboard_chat_model_id,
+       updated_at = excluded.updated_at`
+  )
+    .bind(map.d1_user_id, popup, dash, now)
     .run();
   return c.json({ ok: true });
 });

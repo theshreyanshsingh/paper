@@ -78,6 +78,9 @@ export function loadRootEnv(nodeEnv = process.env.NODE_ENV ?? 'development') {
   ].filter(Boolean);
   const loadedFiles = [];
 
+  /** If the shell/runtime exported an empty placeholder, still apply the repo `.env` value for these keys. */
+  const overrideEmptyFromFile = new Set(['OPENROUTER_API_KEY', 'TAVILY_API_KEY']);
+
   for (const relativePath of candidates) {
     const absolutePath = join(repoRoot, relativePath);
     if (!existsSync(absolutePath)) {
@@ -87,7 +90,11 @@ export function loadRootEnv(nodeEnv = process.env.NODE_ENV ?? 'development') {
     const parsed = parseDotEnv(readFileSync(absolutePath, 'utf8'), resolved);
     for (const [key, value] of Object.entries(parsed)) {
       if (systemEnvKeys.has(key)) {
-        continue;
+        const inherit = resolved[key];
+        const empty = inherit === undefined || inherit === '' || String(inherit).trim() === '';
+        if (!(overrideEmptyFromFile.has(key) && empty)) {
+          continue;
+        }
       }
       resolved[key] = value;
     }

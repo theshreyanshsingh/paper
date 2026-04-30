@@ -149,13 +149,15 @@ export async function updateWorkspacePolicies(input: {
 
 export async function fetchUserPreferences(input: { webUserId: string }): Promise<{
   popupAiModelId: string | null;
+  dashboardChatModelId: string | null;
 }> {
   return postInternal('/v1/internal/user/preferences-get', input);
 }
 
 export async function saveUserPreferences(input: {
   webUserId: string;
-  popupAiModelId: string | null;
+  popupAiModelId?: string | null;
+  dashboardChatModelId?: string | null;
 }): Promise<{ ok: boolean }> {
   return postInternal('/v1/internal/user/preferences-set', input);
 }
@@ -277,7 +279,10 @@ export async function fetchChannelMessages(input: {
   limit?: number;
   beforeCreatedAt?: number;
 }): Promise<{ messages: ChannelMessageRow[]; hasMore: boolean }> {
-  return postInternal('/v1/internal/workspace/channel-messages-list', input);
+  // Disabled in web — do not call workers `channel-messages-list` until re-enabled.
+  // return postInternal('/v1/internal/workspace/channel-messages-list', input);
+  void input;
+  return { messages: [], hasMore: false };
 }
 
 export async function postChannelMessage(input: {
@@ -286,7 +291,10 @@ export async function postChannelMessage(input: {
   channelId: string;
   body: string;
 }): Promise<{ message: ChannelMessageRow }> {
-  return postInternal('/v1/internal/workspace/channel-message-post', input);
+  // Disabled in web — do not call workers `channel-message-post` until re-enabled.
+  // return postInternal('/v1/internal/workspace/channel-message-post', input);
+  void input;
+  throw new Error('Channel messages API disabled');
 }
 
 export async function updateWorkspaceChannel(input: {

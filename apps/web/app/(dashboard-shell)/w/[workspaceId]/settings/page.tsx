@@ -25,7 +25,10 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
   }
 
   const [prefs, knowledge] = await Promise.all([
-    fetchUserPreferences({ webUserId: session.user.id }).catch(() => ({ popupAiModelId: null as string | null })),
+    fetchUserPreferences({ webUserId: session.user.id }).catch(() => ({
+      popupAiModelId: null as string | null,
+      dashboardChatModelId: null as string | null,
+    })),
     fetchKnowledgeDocuments({ webUserId: session.user.id, workspaceId }).catch(() => ({ documents: [] })),
   ]);
 
@@ -33,6 +36,7 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
     <WorkspaceSettingsClient
       workspaceId={workspaceId}
       initialPopupModelId={prefs.popupAiModelId}
+      initialDashboardModelId={prefs.dashboardChatModelId}
       initialKnowledgeDocs={knowledge.documents}
     />
   );

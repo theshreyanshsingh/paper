@@ -27,3 +27,5 @@ bucket_name = "paper"
 [vars]
 PAPER_VERSION = "0.0.0"
 PAPER_APP_URL = "http://localhost:3000"
+# Override via `wrangler secret` / dashboard for deployed Worker; defaults for local-only agent runs:
+OPENROUTER_CHAT_MODEL = "moonshotai/kimi-k2.6"

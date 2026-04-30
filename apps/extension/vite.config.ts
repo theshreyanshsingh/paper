@@ -37,6 +37,11 @@ export default defineConfig({
         if (existsSync(fontDir)) {
           cpSync(fontDir, fontOutDir, { recursive: true });
         }
+        const iconDir = resolve(__dirname, 'icons');
+        const iconOutDir = resolve(__dirname, 'dist/icons');
+        if (existsSync(iconDir)) {
+          cpSync(iconDir, iconOutDir, { recursive: true });
+        }
         writeFileSync(
           resolve(__dirname, 'dist/offscreen.html'),
           '<!doctype html><html><head><meta charset="utf-8"></head><body><script type="module" src="./offscreen.js"></script></body></html>\n'

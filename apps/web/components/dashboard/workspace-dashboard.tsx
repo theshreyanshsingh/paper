@@ -4,22 +4,27 @@ import type { ComponentType, ReactNode, Ref } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter } from 'next/navigation';
 import { AnimatePresence, motion } from 'framer-motion';
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { ChannelManageMenu } from '@/components/dashboard/channel-manage-menu';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, Suspense } from 'react';
 import { WorkspaceChannelMutationsProvider } from '@/components/dashboard/workspace-channel-mutations';
+// import { SidebarChannelsSection } from '@/components/dashboard/sidebar-channels-section';
 import { signOut } from 'next-auth/react';
-import { CreateChannelModal } from '@/components/dashboard/create-channel-modal';
-import { AutomationIcon } from '@/components/dashboard/icons/automation-icon';
+// import { CreateChannelModal } from '@/components/dashboard/create-channel-modal';
+// import { AutomationIcon } from '@/components/dashboard/icons/automation-icon';
 import { FolderOpenIcon } from '@/components/dashboard/icons/folder-open-icon';
 import { HouseIcon } from '@/components/dashboard/icons/house-icon';
-import { IntegrationIcon } from '@/components/dashboard/icons/integration-icon';
-import { SearchIcon } from '@/components/dashboard/icons/search-icon';
+// import { IntegrationIcon } from '@/components/dashboard/icons/integration-icon';
+import type { PlusIconHandle } from '@/components/dashboard/icons/plus-icon';
 import type { SettingsGearIconHandle } from '@/components/dashboard/icons/settings-gear-icon';
 import { SettingsGearIcon } from '@/components/dashboard/icons/settings-gear-icon';
 import type { SignOutIconHandle } from '@/components/dashboard/icons/sign-out-icon';
 import { SignOutIcon } from '@/components/dashboard/icons/sign-out-icon';
-import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
 import { UsersIcon } from '@/components/dashboard/icons/users-icon';
+import {
+  AgentConversationMenu,
+  DashboardAgentChatTitle,
+} from '@/components/dashboard/agent-conversation-menu';
+import { DashboardHomeAsk } from '@/components/dashboard/dashboard-home-ask';
+import { useAgentThreads } from '@/components/dashboard/agent-threads-context';
 import type { WorkspaceChannelListItem } from '@/lib/workspace-api';
 import { mktSerifTitle } from '@/lib/marketing';
 
@@ -85,18 +90,18 @@ const shellVariants = {
   hidden: {},
   visible: {
     transition: {
-      staggerChildren: 0.045,
-      delayChildren: 0.03,
+      staggerChildren: 0.028,
+      delayChildren: 0.02,
     },
   },
 };
 
 const riseVariants = {
-  hidden: { opacity: 0, y: 12 },
+  hidden: { opacity: 0, y: 8 },
   visible: {
     opacity: 1,
     y: 0,
-    transition: { duration: 0.42, ease: motionEase },
+    transition: { duration: 0.26, ease: motionEase },
   },
 };
 
@@ -160,42 +165,6 @@ function SidebarLink({
     >
       <Icon ref={iconRef} size={15} className={item.active ? 'text-neutral-900' : 'text-neutral-500'} />
       <span className={compact ? 'sr-only' : ''}>{item.label}</span>
-    </Link>
-  );
-}
-
-function ChannelLink({
-  href,
-  label,
-  compact,
-  active,
-  onClick,
-}: {
-  href: string;
-  label: string;
-  compact: boolean;
-  active: boolean;
-  onClick?: () => void;
-}) {
-  return (
-    <Link
-      href={href}
-      title={compact ? label : undefined}
-      onClick={onClick}
-      className={
-        compact
-          ? `flex h-8 w-8 items-center justify-center rounded-md px-2 py-1 text-xs transition ${
-              active
-                ? 'bg-neutral-100 font-medium text-neutral-900'
-                : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900'
-            }`
-          : active
-            ? 'flex w-full items-center gap-2 rounded-md bg-neutral-100 px-2 py-1 text-left text-xs font-medium text-neutral-900 transition'
-            : 'flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900'
-      }
-    >
-      <span className="font-mono text-[11px] text-neutral-400">#</span>
-      <span className={compact ? 'sr-only' : 'truncate'}>{label}</span>
     </Link>
   );
 }
@@ -274,17 +243,21 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
   const pathname = usePathname();
   const params = useParams();
   const router = useRouter();
+  const { threads: agentThreads, patchThreadTitle, refreshThreads, removeThread } = useAgentThreads();
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [compact, setCompact] = useState(false);
   const [brandHovered, setBrandHovered] = useState(false);
   const [recordingTopBar, setRecordingTopBar] = useState<DashboardRecordingTopBar | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const [createChannelOpen, setCreateChannelOpen] = useState(false);
+  // const [createChannelOpen, setCreateChannelOpen] = useState(false);
   const [channels, setChannels] = useState<WorkspaceChannelListItem[]>([]);
   const [channelLoadError, setChannelLoadError] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
+  const newChatMenuRef = useRef<HTMLDivElement>(null);
+  const [newChatMenuOpen, setNewChatMenuOpen] = useState(false);
   const settingsMenuIconRef = useRef<SettingsGearIconHandle | null>(null);
   const signOutMenuIconRef = useRef<SignOutIconHandle | null>(null);
+  const newChatMenuItemPlusRef = useRef<PlusIconHandle | null>(null);
   const initial = (displayName?.trim()[0] ?? email.trim()[0] ?? '?').toUpperCase();
 
   const channelParam = typeof params?.channelId === 'string' ? params.channelId : null;
@@ -307,6 +280,23 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
     }),
     [channelParam, router, workspaceId]
   );
+
+  useEffect(() => {
+    if (!newChatMenuOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (newChatMenuRef.current?.contains(e.target as Node)) return;
+      setNewChatMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNewChatMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [newChatMenuOpen]);
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -389,7 +379,7 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, pathname]);
+  }, [workspaceId]);
 
   const recordingBackHref = (() => {
     const m = pathname.match(/^\/w\/([^/]+)\/recordings\/[^/]+$/);
@@ -404,18 +394,18 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
       icon: FolderOpenIcon,
       active: resolvedView === 'meetings' || resolvedView === 'recording',
     },
-    {
-      label: 'Integration',
-      href: `/w/${workspaceId}/integrations`,
-      icon: IntegrationIcon,
-      active: resolvedView === 'integrations',
-    },
-    {
-      label: 'Automations',
-      href: `/w/${workspaceId}/automations`,
-      icon: AutomationIcon,
-      active: resolvedView === 'automations',
-    },
+    // {
+    //   label: 'Integration',
+    //   href: `/w/${workspaceId}/integrations`,
+    //   icon: IntegrationIcon,
+    //   active: resolvedView === 'integrations',
+    // },
+    // {
+    //   label: 'Automations',
+    //   href: `/w/${workspaceId}/automations`,
+    //   icon: AutomationIcon,
+    //   active: resolvedView === 'automations',
+    // },
   ];
 
   const bottomNav: NavItem[] = [
@@ -476,7 +466,23 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
           </button>
         ) : null}
 
-        <div className="mt-7 space-y-5">
+        {/* Sidebar search (hidden)
+        {!isCompact ? (
+          <div className="mt-3">
+            <label className="flex w-full min-w-0 items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2 py-1.5">
+              <SearchIcon size={13} className="shrink-0 text-neutral-400" />
+              <input
+                type="search"
+                placeholder="Search"
+                className="min-w-0 flex-1 border-0 bg-transparent py-0 text-xs leading-tight text-neutral-900 outline-none placeholder:text-neutral-400"
+                autoComplete="off"
+              />
+            </label>
+          </div>
+        ) : null}
+        */}
+
+        <div className="mt-5 space-y-5">
           <nav className={isCompact ? 'flex flex-col items-center space-y-1' : 'space-y-1'}>
             {primaryNav.map((item) => (
               <SidebarLink
@@ -488,105 +494,18 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
             ))}
           </nav>
 
-          <div>
-            <div
-              className={
-                isCompact
-                  ? 'mb-0 flex w-full items-center justify-center'
-                  : 'mb-0 flex w-full min-w-0 items-center justify-between gap-2 pl-2 pr-1.5'
-              }
-            >
-              <p
-                className={`text-[11px] font-medium uppercase tracking-[0.18em] text-neutral-400 ${
-                  isCompact ? 'sr-only' : ''
-                }`}
-              >
-                Channels
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setCreateChannelOpen(true);
-                  setMobileSidebarOpen(false);
-                }}
-                className={`inline-flex shrink-0 items-center justify-center rounded-md text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 ${
-                  isCompact ? 'size-8' : 'size-6'
-                }`}
-                aria-label="Create channel"
-                title="Create channel"
-              >
-                <svg
-                  className="h-3.5 w-3.5"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden
-                >
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-              </button>
-            </div>
-            <div className={isCompact ? 'flex flex-col items-center space-y-1' : 'mt-2 space-y-1'}>
-              {channels.length === 0 && !channelLoadError && !isCompact ? (
-                <p className="px-2 text-[11px] leading-snug text-neutral-400">No channels yet. Use + to create one.</p>
-              ) : null}
-              {channelLoadError && !isCompact ? (
-                <p className="px-2 text-[11px] text-neutral-400">Could not load channels.</p>
-              ) : null}
-              {channels.map((ch) => {
-                const href = `/w/${encodeURIComponent(workspaceId)}/channels/${encodeURIComponent(ch.id)}`;
-                const active =
-                  channelParam != null
-                    ? ch.id === channelParam
-                    : false;
-                if (isCompact) {
-                  return (
-                    <ChannelLink
-                      key={ch.id}
-                      href={href}
-                      label={ch.name}
-                      compact
-                      active={active}
-                      onClick={() => setMobileSidebarOpen(false)}
-                    />
-                  );
-                }
-                return (
-                  <div
-                    key={ch.id}
-                    className={
-                      active
-                        ? 'group flex w-full min-w-0 max-w-full items-center overflow-visible rounded-md bg-neutral-100'
-                        : 'group flex w-full min-w-0 max-w-full items-center overflow-visible rounded-md text-neutral-500 transition hover:bg-neutral-100'
-                    }
-                  >
-                    <Link
-                      href={href}
-                      onClick={() => setMobileSidebarOpen(false)}
-                      className={
-                        active
-                          ? 'flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs font-medium text-neutral-900 transition'
-                          : 'flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs transition group-hover:text-neutral-900'
-                      }
-                    >
-                      <span className="shrink-0 font-mono text-[11px] text-neutral-400">#</span>
-                      <span className="min-w-0 flex-1 truncate">{ch.name}</span>
-                    </Link>
-                    <ChannelManageMenu
-                      workspaceId={workspaceId}
-                      channelId={ch.id}
-                      channelName={ch.name}
-                      triggerVariant="sidebarRow"
-                      className="pr-0.5"
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          {/* Channels (hidden for now). Re-enable: import SidebarChannelsSection + CreateChannelModal, setCreateChannelOpen state, then:
+              <SidebarChannelsSection
+                isCompact={isCompact}
+                workspaceId={workspaceId}
+                channelParam={channelParam}
+                channels={channels}
+                channelLoadError={channelLoadError}
+                onCreateChannelClick={() => setCreateChannelOpen(true)}
+                onCloseMobileSidebar={() => setMobileSidebarOpen(false)}
+              />
+          */}
+
         </div>
 
         <div className={isCompact ? 'mt-auto flex flex-col items-center space-y-1 pt-6' : 'mt-auto space-y-1 pt-6'}>
@@ -598,9 +517,9 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
               onClick={() => setMobileSidebarOpen(false)}
             />
           ))}
-          <div className={isCompact ? 'w-full pt-1' : 'pt-0.5'}>
+          {/* <div className={isCompact ? 'w-full pt-1' : 'pt-0.5'}>
             <PlanStatusRow compact={isCompact} workspaceId={workspaceId} />
-          </div>
+          </div> */}
         </div>
       </div>
     );
@@ -633,73 +552,130 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
           variants={shellVariants}
           initial="hidden"
           animate="visible"
-          className="flex min-h-0 min-w-0 flex-1 flex-col bg-white"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white"
         >
           <motion.header variants={riseVariants} className="relative z-20 shrink-0 overflow-visible bg-white px-4 py-3 sm:px-6 lg:px-8">
-            <div className="flex min-h-8 w-full flex-nowrap items-center gap-2 sm:gap-3">
-              <button
-                type="button"
-                onClick={() => setMobileSidebarOpen((open) => !open)}
-                className="inline-flex shrink-0 rounded-md border border-neutral-200 bg-white px-2 py-1 text-neutral-700 transition hover:bg-neutral-50 lg:hidden"
-                aria-expanded={mobileSidebarOpen}
-                aria-label={mobileSidebarOpen ? 'Close sidebar' : 'Open sidebar'}
-              >
-                <SidebarPanelIcon size={16} className="text-neutral-700" />
-              </button>
-
-              {onSettingsRoute ? (
-                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Settings</h1>
-              ) : onTeamsRoute ? (
-                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Teams</h1>
-              ) : resolvedView === 'integrations' ? (
-                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Integration</h1>
-              ) : resolvedView === 'automations' ? (
-                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Automations</h1>
-              ) : resolvedView === 'channel' ? (
-                <h1
-                  className={`${mktSerifTitle} min-w-0 max-w-[min(12rem,40vw)] shrink-0 truncate text-xl leading-tight sm:max-w-xs sm:text-2xl`}
-                  title={channelHeaderTitle ?? undefined}
+            <div className="flex min-h-8 w-full min-w-0 flex-nowrap items-center justify-between gap-2 sm:gap-3">
+              <div className="flex min-h-8 min-w-0 flex-1 items-center gap-2 sm:gap-3">
+                <button
+                  type="button"
+                  onClick={() => setMobileSidebarOpen((open) => !open)}
+                  className="inline-flex shrink-0 rounded-md border border-neutral-200 bg-white px-2 py-1 text-neutral-700 transition hover:bg-neutral-50 lg:hidden"
+                  aria-expanded={mobileSidebarOpen}
+                  aria-label={mobileSidebarOpen ? 'Close sidebar' : 'Open sidebar'}
                 >
-                  {channelHeaderTitle ? `# ${channelHeaderTitle}` : 'Channel'}
-                </h1>
-              ) : resolvedView === 'meetings' ? (
-                <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Meetings</h1>
-              ) : null}
+                  <SidebarPanelIcon size={16} className="text-neutral-700" />
+                </button>
 
-              {recordingBackHref ? (
-                <Link
-                  href={recordingBackHref}
-                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium leading-none text-neutral-500 transition hover:text-black"
-                >
-                  <svg
-                    className="h-3.5 w-3.5 shrink-0 text-current"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden
-                  >
-                    <path d="M15 6l-6 6 6 6" />
-                  </svg>
-                  Back to meetings
-                </Link>
-              ) : null}
-
-              <div className="min-w-0 flex-1">
-                {recordingTopBar ? (
-                  <p
-                    className="truncate text-xs text-neutral-900"
-                    title={`${recordingTopBar.title} · ${recordingTopBar.subtitle}`}
-                  >
-                    <span className="font-semibold tracking-tight">{recordingTopBar.title}</span>
-                    <span className="font-normal text-neutral-500"> · {recordingTopBar.subtitle}</span>
-                  </p>
+                {resolvedView === 'dashboard' ? (
+                  <div className="relative shrink-0" ref={newChatMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => setNewChatMenuOpen((o) => !o)}
+                      className="inline-flex max-w-[min(100%,22rem)] items-center gap-1.5 border-0 bg-transparent p-0 text-xs font-semibold text-neutral-900 shadow-none outline-none ring-0"
+                      aria-haspopup="menu"
+                      aria-expanded={newChatMenuOpen}
+                    >
+                      <Suspense fallback={<span className="truncate">New chat</span>}>
+                        <DashboardAgentChatTitle threads={agentThreads} />
+                      </Suspense>
+                      <svg
+                        className="h-3 w-3 shrink-0 text-neutral-500"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden
+                      >
+                        <path d="M6 9l6 6 6-6" />
+                      </svg>
+                    </button>
+                    <AnimatePresence>
+                      {newChatMenuOpen && (
+                        <motion.div
+                          key="newchat-menu"
+                          role="menu"
+                          initial={{ opacity: 0, y: -4, scale: 0.99 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={{ opacity: 0, y: -4, scale: 0.99 }}
+                          transition={{ duration: 0.08, ease: motionEase }}
+                          className="z-[210] max-h-80 min-w-0 origin-top overflow-y-auto overflow-x-hidden rounded-xl border border-neutral-200 bg-white py-1 text-left text-xs shadow-lg max-lg:fixed max-lg:inset-x-3 max-lg:top-16 max-lg:w-auto max-lg:max-w-none lg:absolute lg:inset-x-auto lg:left-0 lg:right-auto lg:top-full lg:mt-1.5 lg:w-72 lg:max-w-[min(20rem,calc(100vw-2rem))] lg:origin-top-left"
+                        >
+                          <Suspense
+                            fallback={<span className="block px-2.5 py-4 text-[11px] text-neutral-500">Loading chats…</span>}
+                          >
+                            <AgentConversationMenu
+                              threads={agentThreads}
+                              onNavigate={() => setNewChatMenuOpen(false)}
+                              plusIconRef={newChatMenuItemPlusRef}
+                              patchThreadTitle={patchThreadTitle}
+                              refreshThreads={refreshThreads}
+                              removeThread={removeThread}
+                            />
+                          </Suspense>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
                 ) : null}
+
+                {onSettingsRoute ? (
+                  <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Settings</h1>
+                ) : onTeamsRoute ? (
+                  <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Teams</h1>
+                ) : resolvedView === 'integrations' ? (
+                  <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Integration</h1>
+                ) : resolvedView === 'automations' ? (
+                  <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Automations</h1>
+                ) : resolvedView === 'channel' ? (
+                  <h1
+                    className={`${mktSerifTitle} min-w-0 max-w-[min(12rem,40vw)] shrink-0 truncate text-xl leading-tight sm:max-w-xs sm:text-2xl`}
+                    title={channelHeaderTitle ?? undefined}
+                  >
+                    {channelHeaderTitle ? `# ${channelHeaderTitle}` : 'Channel'}
+                  </h1>
+                ) : resolvedView === 'meetings' ? (
+                  <h1 className={`${mktSerifTitle} shrink-0 text-xl leading-tight sm:text-2xl`}>Meetings</h1>
+                ) : null}
+
+                {recordingBackHref ? (
+                  <Link
+                    href={recordingBackHref}
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium leading-none text-neutral-500 transition hover:text-black"
+                  >
+                    <svg
+                      className="h-3.5 w-3.5 shrink-0 text-current"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden
+                    >
+                      <path d="M15 6l-6 6 6 6" />
+                    </svg>
+                    Back to meetings
+                  </Link>
+                ) : null}
+
+                <div className="min-w-0 flex-1">
+                  {recordingTopBar ? (
+                    <p
+                      className="truncate text-xs text-neutral-900"
+                      title={`${recordingTopBar.title} · ${recordingTopBar.subtitle}`}
+                    >
+                      <span className="font-semibold tracking-tight">{recordingTopBar.title}</span>
+                      <span className="font-normal text-neutral-500"> · {recordingTopBar.subtitle}</span>
+                    </p>
+                  ) : null}
+                </div>
               </div>
 
-              <div className="ml-auto flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
+                {/* Top-right search (hidden)
                 {resolvedView !== 'recording' ? (
                   <label className="hidden max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2 py-1 sm:flex">
                     <SearchIcon size={13} className="shrink-0 text-neutral-400" />
@@ -710,6 +686,7 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
                     />
                   </label>
                 ) : null}
+                */}
                 <div className="relative shrink-0" ref={accountMenuRef}>
                   <button
                     type="button"
@@ -791,13 +768,13 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
             </div>
           </motion.header>
 
-          <div className="paper-scrollbar-hidden flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-smooth bg-white">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white">
             {children}
           </div>
         </motion.main>
       </div>
     </div>
-      <CreateChannelModal
+      {/* <CreateChannelModal
         open={createChannelOpen}
         workspaceId={workspaceId}
         onClose={() => setCreateChannelOpen(false)}
@@ -811,65 +788,24 @@ export function DashboardShell({ currentView, workspaceId, email, displayName, c
             return next;
           });
         }}
-      />
+      /> */}
       </SetDashboardRecordingTopBarContext.Provider>
     </WorkspaceChannelMutationsProvider>
   );
 }
 
-export function DashboardHome() {
-  const promptSuggestions = [
-    'Summarize the last meeting in one clear update.',
-    'Pull out every follow-up and who owns it.',
-    'Find decisions, blockers, and deadlines across my calls.',
-  ];
-
+export function DashboardHome({
+  greetingName = null,
+}: {
+  greetingName?: string | null;
+}) {
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-5xl flex-col px-4 pb-6 pt-2 sm:px-6 lg:px-8">
-      <motion.section
-        id="ask"
-        variants={riseVariants}
-        className="flex flex-1 flex-col justify-center py-10 sm:py-16"
-      >
-        <div className="mx-auto w-full max-w-3xl text-center">
-          <h1 className="mx-auto max-w-2xl text-3xl font-semibold tracking-tight text-neutral-900 sm:text-[48px] sm:leading-[1.04]">
-            What should we ask Paper today?
-          </h1>
-          <p className="mx-auto mt-3 max-w-2xl text-sm leading-7 text-neutral-600">
-            Search meetings, summaries, action items, decisions, and blockers from one calm workspace.
-          </p>
-
-          <div className="mx-auto mt-8 w-full max-w-2xl rounded-2xl border border-neutral-200 bg-white p-3 text-left">
-            <textarea
-              rows={3}
-              placeholder="Ask anything about your meetings, notes, follow-ups, or recordings."
-              className="paper-scrollbar-hidden w-full resize-none rounded-md bg-transparent px-2 py-1 text-sm leading-7 text-neutral-900 outline-none placeholder:text-neutral-400"
-            />
-            <div className="mt-3 flex justify-end">
-              <button
-                type="button"
-                className="inline-flex items-center justify-center gap-2 rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
-              >
-                <SparklesIcon size={14} className="text-neutral-600" />
-                Ask Paper
-              </button>
-            </div>
-          </div>
-
-          <div className="mx-auto mt-6 w-full max-w-2xl space-y-2 text-left">
-            {promptSuggestions.map((prompt) => (
-              <button
-                key={prompt}
-                type="button"
-                className="flex w-full items-start gap-2 rounded-md px-2 py-1 text-left text-xs text-neutral-700 transition hover:bg-neutral-50 sm:text-sm"
-              >
-                <SparklesIcon size={14} className="mt-0.5 text-neutral-400" />
-                <span className="leading-6">{prompt}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      </motion.section>
-    </div>
+    <Suspense
+      fallback={<div className="mx-auto h-full min-h-0 w-full max-w-5xl flex-1 shrink-0" aria-hidden />}
+    >
+      <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+        <DashboardHomeAsk greetingName={greetingName} />
+      </div>
+    </Suspense>
   );
 }

@@ -1,12 +1,14 @@
-import { dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { FlatCompat } from '@eslint/eslintrc';
+import coreWebVitals from 'eslint-config-next/core-web-vitals';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const compat = new FlatCompat({ baseDirectory: __dirname });
-
-/** @type {import('eslint').Linter.Config[]} */
-export default [
-  { ignores: ['.next/**', 'out/**', 'node_modules/**'] },
-  ...compat.extends('next/core-web-vitals'),
+/** eslint-plugin-react-hooks v7 (via Next 16) flags common fetch/sync patterns; relax until refactors. */
+const config = [
+  ...coreWebVitals,
+  {
+    rules: {
+      'react-hooks/error-boundaries': 'off',
+      'react-hooks/set-state-in-effect': 'off',
+    },
+  },
 ];
+
+export default config;
