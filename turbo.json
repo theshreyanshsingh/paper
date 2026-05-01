@@ -55,9 +55,7 @@
     "TAVILY_API_KEY",
     "PAPER_ENQUEUE_BASE_URL",
     "PAPER_ENQUEUE_HTTP_PORT",
-    "NODE_ENV",
-    "VERCEL",
-    "VERCEL_ENV"
+    "NODE_ENV"
   ],
   "tasks": {
     "build": {
