@@ -33,7 +33,7 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 
 ## First-run flow
 
-1. **Origins** — The extension uses the compiled defaults in `@paper/shared` (`PAPER_DEFAULT_APP_BASE` / `PAPER_DEFAULT_API_BASE`). To change them for development, edit those constants (and `manifest.json` `externally_connectable`) and rebuild — there is no URL editor in the popup.
+1. **Origins** — Defaults are **production** in `@paper/shared` (`https://paper.nearzero.dev` / `https://papi.nearzero.dev`). For local dev, set `paper:appBaseUrlV1` and `paper:apiBaseUrlV1` in extension storage (or load a dev build that changes the shared defaults) and ensure `externally_connectable` includes your dev origin.
 2. **Sign in** — Click **Continue in your browser**. The extension opens the normal web `/login` flow and receives a short-lived extension token through `/extension/connect`.
 3. **Recording mode** — Choose **audio only** or **video + audio**.
 4. **Start capture** — Pick a detected meeting tab (uses `tabCapture`) or choose another tab/window/screen through Chrome’s native picker (uses `desktopCapture`). Chunks upload directly to the Worker, which stores media in R2 and progress in D1.
