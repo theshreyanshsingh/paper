@@ -346,6 +346,16 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   const rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
   media.getTracks().forEach((track) => {
     track.onended = () => {
+      /** Any captured track ending stops MediaRecorder — often only a few chunks exist if this fires early (tab nav, Meet ended, or Chrome capture glitch). */
+      console.warn(
+        '[paper] capture track ended (MediaRecorder will stop)',
+        JSON.stringify({
+          kind: track.kind,
+          label: track.label,
+          muted: track.muted,
+          recordingId: m.recordingId,
+        })
+      );
       if (rec.state !== 'inactive') {
         rec.stop();
       }
