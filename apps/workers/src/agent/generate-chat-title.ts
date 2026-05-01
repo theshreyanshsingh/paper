@@ -116,6 +116,20 @@ export async function maybeGenerateAgentThreadTitleAfterFirstMessage(
 
   if (!row || row.title != null) return null;
 
+  /** Avoid a full OpenRouter round-trip when the first line is only “hi” / “hello” (title is deterministic). */
+  const instant = deriveFallbackTitle(firstUserText);
+  if (instant && isBareGreetingLine(firstUserText.replace(/\s+/g, ' ').trim().split('\n')[0] ?? '')) {
+    const now = Math.floor(Date.now() / 1000);
+    await ctx.db
+      .prepare(
+        `UPDATE agent_threads SET title = ?1, updated_at = ?2
+         WHERE id = ?3 AND workspace_id = ?4 AND created_by_user_id = ?5 AND title IS NULL`
+      )
+      .bind(instant, now, ctx.threadId, ctx.workspaceId, ctx.d1UserId)
+      .run();
+    return instant;
+  }
+
   const titleFromLlm = await generateAgentChatTitleLlm(ctx.env, firstUserText);
   const title = (titleFromLlm?.trim() || deriveFallbackTitle(firstUserText) || '').trim();
   if (!title) return null;

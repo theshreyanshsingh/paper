@@ -284,10 +284,11 @@ export function buildWebSearchTool(opts?: {
         const citationSection = [
           '',
           '## Citation URLs (critical)',
-          'Use **only these full https URLs** in your final assistant `Sources:` line (comma-separated). Paste verbatim when present:',
+          'These are **candidates only**. Before each URL appears in your final `Sources:` line, you MUST run `paper_verify_web_source` for that URL with the exact person/agency/business name you are confirming.',
+          'After verification passes (`supported`, or carefully explained `partial` only), use **only those full https URLs** in `Sources:` (comma-separated). Paste verbatim when present:',
           globalUrls.length > 0 ? globalUrls.join(', ') : '_Collect URLs from the hit lines above._',
           '',
-          '_If batches were truncated, still cite URLs you actually relied on from the snippets above._',
+          '_If batches were truncated, still verify and cite only URLs you actually relied on._',
         ];
 
         const out = [...header, ...allBlocks, ...citationSection].join('\n');
@@ -340,7 +341,7 @@ export function buildWebSearchTool(opts?: {
       lines.push('');
       lines.push(
         '## Citation URLs (critical)',
-        'Use **only these full https URLs** in your final assistant `Sources:` line (comma-separated, no shortening to registrable domains alone). Paste verbatim:'
+        'Candidates only — call `paper_verify_web_source` per URL before listing under `Sources:`. Then use **only verified full https URLs** (comma-separated, no shortening to registrable domains alone). Paste verbatim:'
       );
       lines.push(citationUrls.length > 0 ? citationUrls.join(', ') : '_No urls in payload_');
 

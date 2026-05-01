@@ -150,19 +150,6 @@
   color: var(--paper-subtle);
 }
 
-.paper-row {
-  display: flex;
-  gap: 8px;
-  margin-top: 8px;
-  align-items: stretch;
-}
-
-.paper-field-stack {
-  display: grid;
-  gap: 7px;
-  margin: 14px 0;
-}
-
 .paper-label {
   margin-top: 4px;
   font-size: 11px;

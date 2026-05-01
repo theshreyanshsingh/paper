@@ -30,6 +30,18 @@ export async function lpushDomainEvent(
     const t = await r.text();
     return { ok: false, configured: true, error: `enqueue HTTP ${r.status}: ${t}` };
   } catch (e) {
-    return { ok: false, configured: true, error: e instanceof Error ? e.message : String(e) };
+    const raw = e instanceof Error ? e.message : String(e);
+    const connFail =
+      /fetch failed|ECONNREFUSED|ECONNRESET|connection refused|NetworkError|network.*fail|Network connection lost/i.test(
+        raw
+      );
+    if (connFail) {
+      return {
+        ok: false,
+        configured: true,
+        error: `Enqueue unreachable (${raw}). Is apps/jobs running with PAPER_ENQUEUE_HTTP_PORT set (same port as Worker PAPER_ENQUEUE_BASE_URL)?`,
+      };
+    }
+    return { ok: false, configured: true, error: raw };
   }
 }

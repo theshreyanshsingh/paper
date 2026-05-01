@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { WorkerTool } from './types';
 import { buildRecordingTools } from './recordingTools';
 import { buildWebSearchTool } from './webSearchTool';
+import { buildVerifyWebSourceTool } from './verifyWebSourceTool';
 
 /** JSON Schema fragments for OpenAI tools list (passed to providers as-is). */
 const echoSchema = {
@@ -20,7 +21,7 @@ const delegateSchema = {
 
 export function buildAgentTools(opts: {
   runDelegate: (task: string) => Promise<string>;
-  /** Dashboard “Deep research” — injects Tavily-backed `paper_web_search`. */
+  /** Dashboard “Deep research” — Tavily `paper_web_search` + `paper_verify_web_source`. */
   enableWebSearch?: boolean;
 }): WorkerTool[] {
   const recording = buildRecordingTools();
@@ -31,6 +32,7 @@ export function buildAgentTools(opts: {
             defaultMaxResults: 12,
             defaultSearchDepth: 'advanced',
           }),
+          buildVerifyWebSourceTool(),
         ]
       : [];
 

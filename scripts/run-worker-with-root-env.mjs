@@ -32,7 +32,13 @@ function usage() {
 function syncWorkerDevVars() {
   const lines = ['# Generated from the repo-root .env by scripts/run-worker-with-root-env.mjs'];
   for (const key of workerDevVarKeys) {
-    const value = process.env[key];
+    let value = process.env[key];
+    // Local dev: wrangler.toml sets a production enqueue host for deploy parity. Without this line in
+    // .dev.vars, wrangler dev would hit that URL and enqueue often 502s (Worker → internet → jobs).
+    // Override with PAPER_ENQUEUE_BASE_URL in .env when you need a non-local sidecar.
+    if (key === 'PAPER_ENQUEUE_BASE_URL' && (!value || !String(value).trim())) {
+      value = 'http://127.0.0.1:8790';
+    }
     if (!value) continue;
     lines.push(`${key}=${JSON.stringify(value)}`);
   }

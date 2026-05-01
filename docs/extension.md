@@ -33,8 +33,8 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 
 ## First-run flow
 
-1. **App URL** — Save the Paper web origin (e.g. `http://localhost:3000`) only if you are not using the default.
-2. **Sign in** — Click **Sign in in browser**. The extension opens the normal web `/login` flow and receives a short-lived extension token through `/extension/connect`.
+1. **Origins** — The extension uses the compiled defaults in `@paper/shared` (`PAPER_DEFAULT_APP_BASE` / `PAPER_DEFAULT_API_BASE`). To change them for development, edit those constants (and `manifest.json` `externally_connectable`) and rebuild — there is no URL editor in the popup.
+2. **Sign in** — Click **Continue in your browser**. The extension opens the normal web `/login` flow and receives a short-lived extension token through `/extension/connect`.
 3. **Recording mode** — Choose **audio only** or **video + audio**.
 4. **Start capture** — Pick a detected meeting tab (uses `tabCapture`) or choose another tab/window/screen through Chrome’s native picker (uses `desktopCapture`). Chunks upload directly to the Worker, which stores media in R2 and progress in D1.
 5. **Stop & finish** — The recording page opens immediately while final chunks upload and transcription starts.

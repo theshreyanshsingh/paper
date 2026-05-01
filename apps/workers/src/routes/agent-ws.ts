@@ -16,11 +16,12 @@ app.get(
     }
     const workspaceId = c.req.param('ws');
     const meetingId = c.req.param('m');
-    const m = await c.env.DB.prepare(
+    const row = await c.env.DB.prepare(
       'SELECT id, title, workspace_id FROM meetings WHERE id = ?1 AND workspace_id = ?2'
     )
       .bind(meetingId, workspaceId)
-      .first<{ id: string; title: string | null; workspace_id: string }>();
+      .first();
+    const m = row as { id: string; title: string | null; workspace_id: string } | null;
     if (!m) {
       return c.json({ error: 'Meeting not found' }, 404);
     }

@@ -74,6 +74,9 @@ export async function processRecordingTranscription(
     return;
   }
 
+  // eslint-disable-next-line no-console
+  console.log('[recording-stt] start', ev.recordingId);
+
   const wallClockMs =
     ev.recordingWallClockSec != null && ev.recordingWallClockSec > 0
       ? Math.round(ev.recordingWallClockSec * 1000)

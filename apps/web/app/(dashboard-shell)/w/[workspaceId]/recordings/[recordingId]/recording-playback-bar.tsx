@@ -36,27 +36,6 @@ function readMediaDurationSeconds(el: HTMLMediaElement): number | null {
   return null;
 }
 
-/**
- * Chunked MediaRecorder WebM often has no finite `duration` until EOF; `TimeRanges` still advances during playback.
- */
-function readApproxPlaybackEndSeconds(el: HTMLMediaElement): number | null {
-  const fromMeta = readMediaDurationSeconds(el);
-  if (fromMeta != null && fromMeta > 0) {
-    return fromMeta;
-  }
-  try {
-    if (el.buffered.length > 0) {
-      const end = el.buffered.end(el.buffered.length - 1);
-      if (Number.isFinite(end) && end > 0.05) {
-        return end;
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  return null;
-}
-
 function partIndexFromVideoSrc(el: HTMLVideoElement): number | null {
   const u = el.currentSrc || el.src || '';
   const m = u.match(/\/part\/(\d+)(?:\?|#|$)/);
@@ -385,8 +364,10 @@ const RecordingPlaybackBarInner = forwardRef<RecordingPlaybackBarHandle, Props>(
     onPlaybackPosition?.(sum + el.currentTime);
 
     /**
-     * MediaRecorder chunk WebMs sometimes omit a reliable `ended` event; advance when we sit at the
-     * decoded end of the current part so part 1..N still play (STT already merged all parts server-side).
+     * Multi-part playback: advance only when **finite `duration`** says we are near EOF.
+     * Do not use `buffered.end` here — for progressive WebM chunks it stays ~one MediaRecorder segment
+     * ahead (~3–4s) and fires false “end of part” while the rest of the file is still loading.
+     * When `duration` stays `Infinity`, rely on `ended` / `onEnded` instead.
      */
     if (
       nParts > 1 &&
@@ -395,8 +376,8 @@ const RecordingPlaybackBarInner = forwardRef<RecordingPlaybackBarHandle, Props>(
       !partAdvanceFromTimeupdateRef.current &&
       mediaPartIndexRef.current === partIndex
     ) {
-      const d = readApproxPlaybackEndSeconds(el);
-      if (d != null && d > 0.25 && el.currentTime >= d - 0.18) {
+      const d = el.duration;
+      if (Number.isFinite(d) && d > 0.25 && d !== Infinity && el.currentTime >= d - 0.18) {
         partAdvanceFromTimeupdateRef.current = true;
         tryAdvanceToNextPart();
       }

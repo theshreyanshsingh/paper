@@ -21,12 +21,10 @@ export const PAPER_OAUTH_STATE_KEY = 'paper:oauthStateV1' as const;
 
 /** Matches `0002_seed_dev.sql` — personal workspace. */
 export const PAPER_DEFAULT_WORKSPACE_ID = '00000000-0000-4000-8000-000000000003';
-/** Production Paper web app (Nearzero). Override via extension popup → Advanced for local dev. */
-export const PAPER_DEFAULT_APP_BASE = 'https://paper.nearzero.dev';
-/** Production Worker API (`paper-api`). Override via extension popup → Advanced for local dev. */
-export const PAPER_DEFAULT_API_BASE = 'https://papi.nearzero.dev';
-/** Local Wrangler — use Advanced URLs in the popup when developing against `apps/workers`. */
-export const PAPER_LOCAL_DEV_API_BASE = 'http://127.0.0.1:8787';
+/** Default Paper web app (local Next.js). Change in code or clear `paper:appBaseUrlV1` in extension storage to pick this up. */
+export const PAPER_DEFAULT_APP_BASE = 'http://localhost:3000';
+/** Default Worker API (local wrangler). Change in code or clear `paper:apiBaseUrlV1` in extension storage. */
+export const PAPER_DEFAULT_API_BASE = 'http://127.0.0.1:8787';
 /** Seeded demo meeting for SSE tests. */
 export const PAPER_DEMO_MEETING_ID = '00000000-0000-4000-8000-000000000004';
 

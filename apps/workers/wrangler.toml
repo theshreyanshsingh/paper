@@ -44,4 +44,7 @@ PAPER_APP_URL = "https://paper.nearzero.dev"
 # Override via `wrangler secret` / dashboard for deployed Worker; defaults for local-only agent runs:
 OPENROUTER_CHAT_MODEL = "moonshotai/kimi-k2.6"
 # Declared here so deploy does not wipe the dashboard-only copy (Worker POSTs `{base}/enqueue`).
+# Local `wrangler dev` should override via apps/workers/.dev.vars: run the dev script from the repo root
+# (`bun run dev` / `node scripts/run-worker-with-root-env.mjs wrangler dev`) so `PAPER_ENQUEUE_BASE_URL`
+# defaults to http://127.0.0.1:8790, or set it in root `.env`.
 PAPER_ENQUEUE_BASE_URL = "https://jobs.nearzero.dev"

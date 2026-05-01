@@ -56,6 +56,8 @@ export function startEnqueueHttpServer(port: number, redis: Redis): void {
     }
     const ev = parsed.data;
     await redis.lpush(queueKey(ev.type), JSON.stringify(ev));
+    // eslint-disable-next-line no-console
+    console.log(`paper-jobs: enqueued ${ev.type} → ${queueKey(ev.type)}`);
     res.writeHead(202);
     res.end('ok');
   });

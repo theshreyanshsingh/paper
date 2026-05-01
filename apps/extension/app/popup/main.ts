@@ -1,11 +1,8 @@
 import {
   MAX_RECORDING_PARTICIPANT_EMAILS,
   normalizeParticipantEmail,
-  PAPER_DEFAULT_API_BASE,
-  PAPER_DEFAULT_APP_BASE,
   PAPER_EXT_MIC_PRIMER_KEY,
   PAPER_SESSION_KEY,
-  PAPER_LOCAL_DEV_API_BASE,
   paperUiCopy,
   recordingModeSchema,
   type RecordingMode,
@@ -15,13 +12,10 @@ import { PAPER_INPAGE_HOST_ID, PAPER_EXT_ROOT_ID } from '../../src/lib/inpage-id
 import {
   fetchExtensionParticipantEmailsEnabled,
   getApiBaseUrl,
-  getAppBaseUrl,
   getExtMicPrimer,
   getIncludeMicrophone,
   getRecordingMode,
   getSession,
-  setApiBaseUrl,
-  setAppBaseUrl,
   setIncludeMicrophone,
   setRecordingMode,
   setWorkspaceId,
@@ -386,31 +380,11 @@ function renderSignIn(): void {
       <h1 class="paper-title">Continue with your account</h1>
       <p class="paper-lead">${paperUiCopy.tagline} Record this tab to capture the meeting, then get a transcript and summary in your workspace once you’re signed in.</p>
       <button type="button" class="paper-btn paper-btn--primary paper-signin-cta" id="openLogin">Continue in your browser</button>
-      <details class="paper-dev-details" style="margin-top:12px">
-        <summary class="paper-hint" style="cursor:pointer">Advanced (override URLs — local dev uses ${PAPER_LOCAL_DEV_API_BASE})</summary>
-        <div class="paper-field-stack" style="margin-top:8px">
-          <label class="paper-label" for="base">App URL</label>
-          <input class="paper-input" type="url" id="base" placeholder="${PAPER_DEFAULT_APP_BASE}" />
-          <label class="paper-label" for="apiBase">API URL</label>
-          <input class="paper-input" type="url" id="apiBase" placeholder="${PAPER_DEFAULT_API_BASE}" />
-        </div>
-        <button type="button" class="paper-btn" id="saveBase" style="margin-top:8px">Save URLs</button>
-      </details>
     </div>
   `);
   getRoot().replaceChildren(wrap);
-  void (async () => {
-    (wrap.querySelector('#base') as HTMLInputElement).value = await getAppBaseUrl();
-    (wrap.querySelector('#apiBase') as HTMLInputElement).value = await getApiBaseUrl();
-  })();
   wrap.querySelector('#openLogin')?.addEventListener('click', async () => {
     await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.OPEN_EXTENSION_LOGIN });
-  });
-  wrap.querySelector('#saveBase')?.addEventListener('click', async () => {
-    const u = (wrap.querySelector('#base') as HTMLInputElement).value.trim() || PAPER_DEFAULT_APP_BASE;
-    const api = (wrap.querySelector('#apiBase') as HTMLInputElement).value.trim() || (await getApiBaseUrl());
-    await setAppBaseUrl(u);
-    await setApiBaseUrl(api);
   });
 }
 

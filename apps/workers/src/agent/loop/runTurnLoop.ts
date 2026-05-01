@@ -45,6 +45,12 @@ function firstCitationUrlFromWebSearchResult(full: string): string | undefined {
 
 function previewForWireToolResult(toolName: string, rawResult: string): string {
   const trimmedBase = trimOut(rawResult).slice(0, 520);
+  if (toolName === 'paper_verify_web_source') {
+    const url = rawResult.match(/^\s*-\s*url:\s*(.+)$/im)?.[1]?.trim();
+    const verdict = rawResult.match(/\*\*(supported|partial|not_found|fetch_failed|blocked_url)\*\*/i)?.[1]?.toLowerCase();
+    const one = [url, verdict ? `verdict: ${verdict}` : null].filter(Boolean).join('\n');
+    return one ? `${one}\n${trimmedBase}`.slice(0, 720) : trimmedBase;
+  }
   if (toolName !== 'paper_web_search') return trimmedBase;
   const firstUrl = firstCitationUrlFromWebSearchResult(rawResult);
   if (!firstUrl) return trimmedBase;
@@ -53,6 +59,9 @@ function previewForWireToolResult(toolName: string, rawResult: string): string {
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const DELEGATE_SUB_TURNS = 4;
+/** Batch streamed assistant tokens so we don't await a D1 write per chunk (that serializes the whole OpenRouter stream). */
+const ASSISTANT_DELTA_FLUSH_CHARS = 384;
+const ASSISTANT_DELTA_FLUSH_MS = 85;
 
 function trimOut(s: string): string {
   if (s.length <= MAX_TOOL_OUTPUT_CHARS) return s;
@@ -331,6 +340,16 @@ export async function runAgentTurnLoop(
 
       let accText = '';
       const toolPieces = new Map<number, { id: string; name: string; arguments: string }>();
+      let deltaBuf = '';
+      let lastDeltaFlushAt = Date.now();
+
+      const flushAssistantDeltas = async () => {
+        if (deltaBuf.length === 0) return;
+        const chunk = deltaBuf;
+        deltaBuf = '';
+        lastDeltaFlushAt = Date.now();
+        await persistLocal({ kind: 'assistant_delta', text: chunk });
+      };
 
       try {
         for await (const part of parseOpenAiSseBody(resp.body)) {
@@ -339,10 +358,18 @@ export async function runAgentTurnLoop(
           if (deltaText) {
             accText += deltaText;
             lastPreview = (lastPreview + deltaText).slice(-280);
-            await persistLocal({ kind: 'assistant_delta', text: deltaText });
+            deltaBuf += deltaText;
+            const t = Date.now();
+            if (
+              deltaBuf.length >= ASSISTANT_DELTA_FLUSH_CHARS ||
+              (deltaBuf.length > 0 && t - lastDeltaFlushAt >= ASSISTANT_DELTA_FLUSH_MS)
+            ) {
+              await flushAssistantDeltas();
+            }
           }
           mergeToolPieces(toolPieces, deltaToolPieces);
         }
+        await flushAssistantDeltas();
       } catch (streamErr) {
         const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
         await persistInterrupted(true, msg);

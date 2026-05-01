@@ -44,6 +44,7 @@ export default function OnboardingPage() {
   const [error, setError] = useState<string | null>(null);
 
   const goNext = useCallback(() => {
+    if (submitting) return;
     setError(null);
     if (step === 0) {
       if (!displayName.trim()) {
@@ -238,8 +239,14 @@ export default function OnboardingPage() {
             onClick={goNext}
             disabled={submitting}
             aria-busy={submitting}
-            className="min-w-[8rem] rounded border border-neutral-900 bg-neutral-900 px-2 py-1 text-sm font-medium text-white transition hover:bg-neutral-800 disabled:opacity-60"
+            className="inline-flex min-w-[8rem] items-center justify-center gap-2 rounded border border-neutral-900 bg-neutral-900 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-neutral-800 disabled:opacity-60"
           >
+            {submitting && step === steps - 1 ? (
+              <span
+                className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-white border-t-transparent"
+                aria-hidden
+              />
+            ) : null}
             <span>{step === steps - 1 ? (submitting ? 'Saving…' : 'Continue') : 'Continue'}</span>
           </button>
         </div>

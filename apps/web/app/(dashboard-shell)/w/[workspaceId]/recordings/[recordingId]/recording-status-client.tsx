@@ -3,6 +3,7 @@
 import { AiSummaryMarkdown } from '@/components/dashboard/ai-summary-markdown';
 import { CopyIcon, type CopyIconHandle } from '@/components/dashboard/icons/copy-icon';
 import { PencilIcon, type PencilIconHandle } from '@/components/dashboard/icons/pencil-icon';
+import { RegenerateIcon, type RegenerateIconHandle } from '@/components/dashboard/icons/regenerate-icon';
 import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
 import { motion } from 'framer-motion';
 import Link from 'next/link';
@@ -229,6 +230,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   const [attendeesOpen, setAttendeesOpen] = useState(false);
   const [reprocessOpen, setReprocessOpen] = useState(false);
   const [reprocessBusy, setReprocessBusy] = useState(false);
+  const [reprocessError, setReprocessError] = useState<string | null>(null);
   const [preferredSttModel, setPreferredSttModel] = useState(DEFAULT_STT_MODEL_ID);
   const [preferredMeetingLanguage, setPreferredMeetingLanguage] = useState(DEFAULT_MEETING_LANGUAGE_ID);
   const [summaryEditing, setSummaryEditing] = useState(false);
@@ -255,6 +257,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   const blockRowToEditedSummaryUntilSnapshotChangesRef = useRef(false);
   const rowSnapshotAtEditCloseRef = useRef('');
   const pencilIconRef = useRef<PencilIconHandle | null>(null);
+  const regenerateIconRef = useRef<RegenerateIconHandle | null>(null);
   const copyIconRef = useRef<CopyIconHandle | null>(null);
   const playbackBarRef = useRef<RecordingPlaybackBarHandle>(null);
   const [playbackDurationSec, setPlaybackDurationSec] = useState<number | null>(null);
@@ -284,6 +287,50 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
       /* ignore */
     }
   }, []);
+
+  const runReprocess = useCallback(async (): Promise<boolean> => {
+    setReprocessError(null);
+    setReprocessBusy(true);
+    try {
+      const res = await fetch(
+        `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/reprocess`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ openRouterSttModel: preferredSttModel }),
+          credentials: 'same-origin',
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        const msg =
+          (typeof data.error === 'string' && data.error.trim()) ||
+          (res.status === 502
+            ? 'Could not queue transcription (502). Start apps/jobs (e.g. root `bun dev` or `bun run --cwd apps/jobs dev`) with PAPER_ENQUEUE_HTTP_PORT=8790 in .env so POST /enqueue is listening.'
+            : `Could not reprocess (${res.status}).`);
+        setReprocessError(msg);
+        console.warn('[reprocess]', msg);
+        return false;
+      }
+      summaryDirty.current = false;
+      setSummaryEditing(false);
+      setRow((r) => {
+        if (r == null || r === false || r === 'accessDenied') return r;
+        return {
+          ...r,
+          status: 'processing',
+          transcriptSegments: [],
+          summaryMarkdown: null,
+          transcriptMarkdown: null,
+          aiSummaryMarkdown: null,
+        };
+      });
+      setPollKick((k) => k + 1);
+      return true;
+    } finally {
+      setReprocessBusy(false);
+    }
+  }, [workspaceId, recordingId, preferredSttModel]);
 
   const meetingLanguageLabel = useMemo(
     () =>
@@ -366,6 +413,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     prevTranscriptFingerprintRef.current = '';
     blockRowToEditedSummaryUntilSnapshotChangesRef.current = false;
     rowSnapshotAtEditCloseRef.current = '';
+    setReprocessError(null);
   }, [workspaceId, recordingId]);
 
   useEffect(() => {
@@ -394,6 +442,9 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     setHasRecordingVideo((prev) => prev || v);
   }, []);
 
+  const rowStatusForPoll =
+    row != null && row !== false && row !== 'accessDenied' ? row.status : null;
+
   useEffect(() => {
     let cancelled = false;
     let intervalId: ReturnType<typeof setInterval> | null = null;
@@ -408,6 +459,9 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     };
 
     const url = `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}`;
+
+    const pollIntervalMs =
+      rowStatusForPoll === 'processing' || rowStatusForPoll === 'uploading' ? 2_000 : 8_000;
 
     async function fetchOnce() {
       const res = await fetch(url, { credentials: 'same-origin' });
@@ -453,13 +507,13 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     void fetchOnce();
     intervalId = setInterval(() => {
       void fetchOnce();
-    }, 8_000);
+    }, pollIntervalMs);
 
     return () => {
       cancelled = true;
       stopPolling();
     };
-  }, [workspaceId, recordingId, pollKick, pathname, router]);
+  }, [workspaceId, recordingId, pollKick, pathname, router, rowStatusForPoll]);
 
   useEffect(() => {
     setPlaybackDurationSec(null);
@@ -622,7 +676,10 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
               {canMutateRecording ? (
                 <button
                   type="button"
-                  onClick={() => setReprocessOpen(true)}
+                  onClick={() => {
+                    setReprocessError(null);
+                    setReprocessOpen(true);
+                  }}
                   className="inline-flex max-w-[min(100%,14rem)] cursor-pointer items-center gap-0.5 rounded-md border-0 bg-transparent px-2 py-1 text-left text-xs text-neutral-600 transition hover:bg-neutral-100 hover:text-neutral-900"
                   aria-label="Meeting language and transcription"
                   title="Meeting language and re-run transcription"
@@ -690,40 +747,72 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
           </div>
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
             {canMutateRecording ? (
-              <motion.button
-                type="button"
-                onClick={() => {
-                  const openEditor = () => {
-                    if (summaryEditing) {
-                      rowSnapshotAtEditCloseRef.current = recordingPollSnapshot(row);
-                      blockRowToEditedSummaryUntilSnapshotChangesRef.current = true;
-                      setEditedSummary(editSessionBaselineRef.current);
-                      setSummaryEditing(false);
+              <>
+                <motion.button
+                  type="button"
+                  onClick={() => {
+                    const openEditor = () => {
+                      if (summaryEditing) {
+                        rowSnapshotAtEditCloseRef.current = recordingPollSnapshot(row);
+                        blockRowToEditedSummaryUntilSnapshotChangesRef.current = true;
+                        setEditedSummary(editSessionBaselineRef.current);
+                        setSummaryEditing(false);
+                        return;
+                      }
+                      const sessionMd = normalizeSavedSummaryMarkdown(editedSummary);
+                      editSessionBaselineRef.current = sessionMd;
+                      openEditMarkdownRef.current = sessionMd;
+                      setEditorMountKey((k) => k + 1);
+                      setSummaryEditing(true);
+                    };
+                    if (recordingContentTab === 'transcript') {
+                      setRecordingContentTab('summary');
+                      queueMicrotask(openEditor);
                       return;
                     }
-                    const sessionMd = normalizeSavedSummaryMarkdown(editedSummary);
-                    editSessionBaselineRef.current = sessionMd;
-                    openEditMarkdownRef.current = sessionMd;
-                    setEditorMountKey((k) => k + 1);
-                    setSummaryEditing(true);
-                  };
-                  if (recordingContentTab === 'transcript') {
-                    setRecordingContentTab('summary');
-                    queueMicrotask(openEditor);
-                    return;
+                    openEditor();
+                  }}
+                  className={`inline-flex cursor-pointer items-center rounded-md px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-100 ${summaryEditing ? '' : 'gap-1'}`}
+                  whileTap={{ scale: 0.98 }}
+                  onMouseEnter={() => {
+                    if (!summaryEditing) pencilIconRef.current?.startAnimation();
+                  }}
+                  onMouseLeave={() => pencilIconRef.current?.stopAnimation()}
+                >
+                  {summaryEditing ? null : <PencilIcon ref={pencilIconRef} size={14} className="text-neutral-600" />}
+                  {summaryEditing ? 'Cancel' : 'Edit'}
+                </motion.button>
+                <motion.button
+                  type="button"
+                  title="Regenerate AI summary and transcript from the recording"
+                  aria-label="Regenerate summary and transcript"
+                  aria-busy={reprocessBusy}
+                  disabled={
+                    reprocessBusy ||
+                    summaryEditing ||
+                    row.status === 'processing' ||
+                    row.status === 'uploading'
                   }
-                  openEditor();
-                }}
-                className={`inline-flex cursor-pointer items-center rounded-md px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-100 ${summaryEditing ? '' : 'gap-1'}`}
-                whileTap={{ scale: 0.98 }}
-                onMouseEnter={() => {
-                  if (!summaryEditing) pencilIconRef.current?.startAnimation();
-                }}
-                onMouseLeave={() => pencilIconRef.current?.stopAnimation()}
-              >
-                {summaryEditing ? null : <PencilIcon ref={pencilIconRef} size={14} className="text-neutral-600" />}
-                {summaryEditing ? 'Cancel' : 'Edit'}
-              </motion.button>
+                  onClick={() => {
+                    void runReprocess();
+                  }}
+                  className="inline-flex h-8 min-w-8 cursor-pointer items-center justify-center rounded-md px-2 py-1 text-neutral-700 transition hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-45"
+                  whileTap={{ scale: 0.98 }}
+                  onMouseEnter={() => {
+                    if (!reprocessBusy && !summaryEditing) regenerateIconRef.current?.startAnimation();
+                  }}
+                  onMouseLeave={() => regenerateIconRef.current?.stopAnimation()}
+                >
+                  {reprocessBusy ? (
+                    <span
+                      className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-neutral-500 border-t-transparent"
+                      aria-hidden
+                    />
+                  ) : (
+                    <RegenerateIcon ref={regenerateIconRef} size={14} className="text-neutral-600" />
+                  )}
+                </motion.button>
+              </>
             ) : null}
             <motion.button
               type="button"
@@ -785,6 +874,11 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
             </motion.button>
           </div>
         </div>
+        {reprocessError ? (
+          <p className="mt-3 text-xs leading-relaxed text-red-600" role="alert">
+            {reprocessError}
+          </p>
+        ) : null}
       </header>
 
       <div className="paper-scrollbar-hidden relative min-h-0 flex-1 overflow-y-auto pt-3">
@@ -987,31 +1081,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         onSelectLanguageId={persistMeetingLanguage}
         onClose={() => setReprocessOpen(false)}
         busy={reprocessBusy}
-        onReprocess={async () => {
-          setReprocessBusy(true);
-          try {
-            const res = await fetch(
-              `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/reprocess`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ openRouterSttModel: preferredSttModel }),
-                credentials: 'same-origin',
-              }
-            );
-            const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-            if (!res.ok || !data.ok) {
-              console.warn('[reprocess]', data.error ?? res.status);
-              return false;
-            }
-            summaryDirty.current = false;
-            setSummaryEditing(false);
-            setPollKick((k) => k + 1);
-            return true;
-          } finally {
-            setReprocessBusy(false);
-          }
-        }}
+        onReprocess={runReprocess}
       />
 
       {attendeeModel != null ? (

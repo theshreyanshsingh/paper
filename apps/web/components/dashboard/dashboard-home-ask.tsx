@@ -61,6 +61,8 @@ function agentToolActivityHeadline(toolName: string): string {
   switch (toolName) {
     case 'paper_web_search':
       return RESEARCHING_HEADLINE;
+    case 'paper_verify_web_source':
+      return 'Verifying sources';
     case 'paper_list_recordings_for_date':
       return 'Looking up meetings';
     case 'paper_get_recording_transcript':
