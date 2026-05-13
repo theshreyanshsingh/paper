@@ -1697,20 +1697,13 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /** Stable identity for follow-up suggestions tied to one assistant bubble (per thread). */
-function followUpsApiCacheKey(
-  threadId: string | null | undefined,
-  last: Extract<ChatTurn, { role: 'assistant' }>
-): string {
-  const t = threadId?.trim() ?? '';
-  const sid = last.serverMessageId?.trim();
-  if (sid && UUID_RE.test(sid)) return `${t}|id|${sid}`;
-  const ts = last.createdAt ?? 0;
+function followUpsApiCacheKey(last: Extract<ChatTurn, { role: 'assistant' }>): string {
   const body = last.text;
   let h = 2166136261;
   for (let i = 0; i < body.length; i++) {
     h = Math.imul(h ^ body.charCodeAt(i), 16777619);
   }
-  return `${t}|h|${ts}|${body.length}|${h}`;
+  return `h|${body.length}|${h}`;
 }
 
 function normalizeWireResearchQueries(raw: unknown): string[] | undefined {
@@ -1908,10 +1901,18 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
   /** Bumps when follow-up scheduling restarts so stale timers or responses never apply. */
   const followUpsScheduleSerial = useRef(0);
   const followUpsInflightAbortRef = useRef<AbortController | null>(null);
+  const followUpsInflightKeyRef = useRef<string | null>(null);
   /** Avoid repeat follow-up LLM calls when revisiting the same assistant reply. */
   const followUpsFinalCacheRef = useRef<Map<string, string[]>>(new Map());
 
   useEffect(() => {
+    const cancelInflightFollowUps = () => {
+      followUpsInflightAbortRef.current?.abort();
+      followUpsInflightAbortRef.current = null;
+      followUpsInflightKeyRef.current = null;
+      followUpsScheduleSerial.current += 1;
+    };
+
     const branchWaitingFirstTurnOnly =
       branchInheritedTurnCount !== null &&
       transcript.length <= branchInheritedTurnCount;
@@ -1924,22 +1925,25 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       streamingAssistant.trim() ||
       branchWaitingFirstTurnOnly
     ) {
+      cancelInflightFollowUps();
       setFollowUpPrompts([]);
       return;
     }
 
     const last = transcript[transcript.length - 1];
     if (!last || last.role !== 'assistant' || !last.text.trim()) {
+      cancelInflightFollowUps();
       setFollowUpPrompts([]);
       return;
     }
 
-    const activeThreadId = threadFromUrl?.trim() || threadId?.trim() || null;
-    const assistantKey = followUpsApiCacheKey(activeThreadId, last);
+    const assistantKey = followUpsApiCacheKey(last);
 
-    const cached = followUpsFinalCacheRef.current.get(assistantKey);
-    if (cached && cached.length > 0) {
-      setFollowUpPrompts(cached);
+    if (followUpsFinalCacheRef.current.has(assistantKey)) {
+      setFollowUpPrompts(followUpsFinalCacheRef.current.get(assistantKey) ?? []);
+      return;
+    }
+    if (followUpsInflightKeyRef.current === assistantKey) {
       return;
     }
 
@@ -1957,6 +1961,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         lastAssistant: last.text,
       })
     ) {
+      cancelInflightFollowUps();
       setFollowUpPrompts([]);
       return;
     }
@@ -1980,6 +1985,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       followUpsInflightAbortRef.current?.abort();
       const ac = new AbortController();
       followUpsInflightAbortRef.current = ac;
+      followUpsInflightKeyRef.current = assistantKey;
 
       void (async () => {
         try {
@@ -2029,15 +2035,23 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
             return;
           }
           followUpsFinalCacheRef.current.set(assistantKey, instantSnapshot);
+        } finally {
+          if (followUpsInflightKeyRef.current === assistantKey) {
+            followUpsInflightKeyRef.current = null;
+            followUpsInflightAbortRef.current = null;
+          }
         }
       })();
     }, 140);
 
     return () => {
       window.clearTimeout(timerId);
-      followUpsInflightAbortRef.current?.abort();
-      followUpsInflightAbortRef.current = null;
-      followUpsScheduleSerial.current += 1;
+      const sameInflight = followUpsInflightKeyRef.current === assistantKey;
+      if (!sameInflight) {
+        followUpsInflightAbortRef.current?.abort();
+        followUpsInflightAbortRef.current = null;
+        followUpsScheduleSerial.current += 1;
+      }
     };
   }, [
     agentBusy,
@@ -2046,8 +2060,6 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     followUpsPreference,
     historyLoading,
     streamingAssistant,
-    threadFromUrl,
-    threadId,
     transcript,
   ]);
 
