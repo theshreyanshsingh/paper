@@ -1164,13 +1164,14 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const rec = await c.env.DB.prepare(
-    'SELECT id, user_id, r2_prefix, started_at, ended_at, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, r2_prefix, expected_parts, started_at, ended_at, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{
       id: string;
       user_id: string;
       r2_prefix: string | null;
+      expected_parts: number | null;
       started_at: number | null;
       ended_at: number | null;
       status: string;
@@ -1217,6 +1218,7 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
     r2Prefix: rec.r2_prefix,
     idempotencyKey: `rec-tx-${b.recordingId}-re-${now}`,
     occurredAt: new Date().toISOString(),
+    ...(rec.expected_parts != null ? { expectedParts: rec.expected_parts } : {}),
     ...(wallClockSec != null ? { recordingWallClockSec: wallClockSec } : {}),
     ...(b.openRouterSttModel != null ? { openRouterSttModel: b.openRouterSttModel } : {}),
   });

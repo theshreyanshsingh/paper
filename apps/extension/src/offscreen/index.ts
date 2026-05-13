@@ -68,10 +68,9 @@ function settleStopPromise(h: RecordingHandle, err?: Error): void {
 }
 
 /**
- * For tab/screen capture, a single getUserMedia with both `video` and `audio` often yields
- * video with **no** audio track in extension/offscreen contexts. Requesting the same
- * `chromeMediaSourceId` in separate calls, then merging, matches reliable capture patterns
- * and fixes silent WebM → STT (Google) INVALID_ARGUMENT on video-only input.
+ * Desktop/window capture is split because a single getUserMedia with video+audio can yield
+ * video-only streams in extension/offscreen contexts. Tab capture is handled separately below:
+ * its stream id is consumed by one combined video+audio request so tab audio is not lost.
  */
 function captureSplitConstraints(
   streamId: string,
@@ -101,6 +100,23 @@ function captureSplitConstraints(
   };
 }
 
+function captureTabVideoConstraints(streamId: string): MediaStreamConstraints {
+  return {
+    audio: {
+      mandatory: {
+        chromeMediaSource: 'tab',
+        chromeMediaSourceId: streamId,
+      },
+    } as MediaTrackConstraints,
+    video: {
+      mandatory: {
+        chromeMediaSource: 'tab',
+        chromeMediaSourceId: streamId,
+      },
+    } as MediaTrackConstraints,
+  };
+}
+
 async function mixSystemAndMic(
   systemAudio: MediaStream,
   micStream: MediaStream
@@ -123,14 +139,25 @@ async function mixSystemAndMic(
   return { out: dest.stream, context: ctx };
 }
 
+async function playCapturedTabAudio(tabAudio: MediaStream): Promise<AudioContext> {
+  const ctx = new AudioContext();
+  ctx.createMediaStreamSource(tabAudio).connect(ctx.destination);
+  try {
+    await ctx.resume();
+  } catch {
+    // ignore
+  }
+  return ctx;
+}
+
 type Acquired = {
   stream: MediaStream;
   release: () => void;
 };
 
 /**
- * Tab/system capture uses split GUM for reliable tracks. Optionally mix a device **microphone** with
- * system audio for the recording mix (see `PAPER_INCLUDE_MIC` in the popup).
+ * Capture tab/system media and optionally mix a device **microphone** into the recording
+ * (see `PAPER_INCLUDE_MIC` in the popup).
  */
 async function acquireCaptureStream(
   streamId: string,
@@ -140,7 +167,12 @@ async function acquireCaptureStream(
 ): Promise<Acquired> {
   const toStop: MediaStream[] = [];
   let mixCtx: AudioContext | null = null;
+  let tabPlaybackCtx: AudioContext | null = null;
   const release = (): void => {
+    if (tabPlaybackCtx) {
+      void tabPlaybackCtx.close();
+      tabPlaybackCtx = null;
+    }
     if (mixCtx) {
       void mixCtx.close();
       mixCtx = null;
@@ -175,6 +207,9 @@ async function acquireCaptureStream(
         };
       }
       const tabOnly = new MediaStream(tabAT);
+      if (sourceKind === 'tab') {
+        tabPlaybackCtx = await playCapturedTabAudio(tabOnly);
+      }
       if (!includeMicrophone) {
         return {
           stream: new MediaStream([...tabAT]),
@@ -187,6 +222,51 @@ async function acquireCaptureStream(
       mixCtx = context;
       return {
         stream: out,
+        release,
+      };
+    }
+
+    if (sourceKind === 'tab') {
+      const tabStream = await navigator.mediaDevices.getUserMedia(captureTabVideoConstraints(streamId));
+      toStop.push(tabStream);
+      const vTracks = tabStream.getVideoTracks();
+      if (vTracks.length < 1) {
+        throw new Error('No video in the shared source. Try another tab or pick a window that includes the meeting.');
+      }
+      const tabAT = tabStream.getAudioTracks();
+      if (tabAT.length < 1) {
+        if (!includeMicrophone) {
+          throw new Error('No tab audio. Make sure the tab is playing sound and is not muted, then try again.');
+        }
+        const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+        toStop.push(mic);
+        if (mic.getAudioTracks().length < 1) {
+          throw new Error('The microphone is unavailable. Check permissions and try again.');
+        }
+        return {
+          stream: new MediaStream([...vTracks, ...mic.getAudioTracks()]),
+          release,
+        };
+      }
+      const tabOnly = new MediaStream(tabAT);
+      tabPlaybackCtx = await playCapturedTabAudio(tabOnly);
+      if (!includeMicrophone) {
+        return {
+          stream: new MediaStream([...vTracks, ...tabAT]),
+          release,
+        };
+      }
+
+      const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+      toStop.push(mic);
+      const { out, context } = await mixSystemAndMic(tabOnly, mic);
+      mixCtx = context;
+      const mixedOut = out.getAudioTracks();
+      if (mixedOut.length < 1) {
+        throw new Error('Could not mix tab and microphone audio.');
+      }
+      return {
+        stream: new MediaStream([...vTracks, mixedOut[0]!]),
         release,
       };
     }

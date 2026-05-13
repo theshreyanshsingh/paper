@@ -489,7 +489,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
           </div>
           <div class="paper-recorder-stage">
             <button type="button" class="paper-recorder-stop" id="stop" title="Stop recording" aria-label="Stop recording"></button>
-            <button type="button" class="paper-recorder-openbtn" id="openRecording" title="Open recording page">
+            <button type="button" class="paper-recorder-openbtn" id="openRecording" title="Open recording page" hidden>
               <span class="paper-recorder-openbtn-ico" aria-hidden="true">${IC.open}</span>
               <span class="paper-recorder-openbtn-label">Open recording</span>
             </button>
@@ -589,6 +589,11 @@ async function renderReady(mode: RecordingMode): Promise<void> {
   const syncRecMenuPressed = () => {
     const minimal = recordingView.dataset.panel === 'minimal';
     recMenuBtn.setAttribute('aria-pressed', minimal ? 'true' : 'false');
+  };
+
+  const hideOpenRecordingButton = () => {
+    openRecordingBtn.hidden = true;
+    openRecordingBtn.disabled = true;
   };
 
   const collapseToDock = () => {
@@ -763,7 +768,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
       !recordingView.hidden && root.classList.contains('paper--recording') && opts?.animate !== true;
     if (alreadyShowing) {
       activeRecordingUrl = recordingPageUrl ?? activeRecordingUrl;
-      openRecordingBtn.disabled = !activeRecordingUrl;
+      hideOpenRecordingButton();
       if (typeof startedAt === 'number') {
         recTimer.textContent = formatElapsed(startedAt);
       }
@@ -772,7 +777,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     }
     clearCaptureFlowTimer();
     activeRecordingUrl = recordingPageUrl ?? activeRecordingUrl;
-    openRecordingBtn.disabled = !activeRecordingUrl;
+    hideOpenRecordingButton();
     recordingView.dataset.phase = 'recording';
     recordingView.dataset.panel = 'full';
     syncRecMenuPressed();
@@ -808,7 +813,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
       expandFromDock();
     }
     activeRecordingUrl = undefined;
-    openRecordingBtn.disabled = true;
+    hideOpenRecordingButton();
     recordingView.dataset.phase = 'recording';
     recordingView.dataset.panel = 'full';
     syncRecMenuPressed();

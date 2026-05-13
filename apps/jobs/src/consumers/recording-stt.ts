@@ -17,6 +17,12 @@ import { getObjectBytes } from '../lib/r2-s3-read';
 const synthMeetingId = (recordingId: string) => `rec:${recordingId}`;
 
 const RECORDING_SEGMENT_TEXT_MAX = 64_000;
+const PART_STT_WAIT_MAX_MS = 90_000;
+const PART_STT_WAIT_INTERVAL_MS = 1_500;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function formatMsClock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -130,6 +136,37 @@ async function fetchRecordingPartStt(
   return Array.isArray(j.parts) ? j.parts : [];
 }
 
+async function waitForExpectedPartStt(
+  base: string,
+  secret: string,
+  recordingId: string,
+  expectedParts: number
+): Promise<{ partIndex: number; text: string }[]> {
+  let rows = await fetchRecordingPartStt(base, secret, recordingId);
+  if (expectedParts <= 0 || rows.length >= expectedParts) {
+    return rows;
+  }
+
+  const deadline = Date.now() + PART_STT_WAIT_MAX_MS;
+  while (Date.now() < deadline) {
+    console.log('[recording-stt] waiting for part STT rows', recordingId, rows.length, '/', expectedParts);
+    await sleep(PART_STT_WAIT_INTERVAL_MS);
+    rows = await fetchRecordingPartStt(base, secret, recordingId);
+    if (rows.length >= expectedParts) {
+      return rows;
+    }
+  }
+
+  console.warn(
+    '[recording-stt] timed out waiting for part STT rows; merging available rows',
+    recordingId,
+    rows.length,
+    '/',
+    expectedParts
+  );
+  return rows;
+}
+
 function segmentsFromPartStt(
   parts: { partIndex: number; text: string }[],
   wallClockMs: number | undefined
@@ -182,7 +219,10 @@ export async function processRecordingTranscription(
   const rawCol = await resolveBrowserSpeechPayload(base, secret, ev.recordingId);
   const parsedRaw = parseBrowserSpeechRawColumn(rawCol);
   const useBrowserSpeech = parsedRaw.plainTextForModel.trim().length > 0;
-  const partRows = await fetchRecordingPartStt(base, secret, ev.recordingId);
+  const partRows =
+    ev.expectedParts != null
+      ? await waitForExpectedPartStt(base, secret, ev.recordingId, ev.expectedParts)
+      : await fetchRecordingPartStt(base, secret, ev.recordingId);
 
   let segments: SttSegment[] = [];
   let transcriptMarkdown = '';

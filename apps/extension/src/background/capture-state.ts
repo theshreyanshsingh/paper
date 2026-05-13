@@ -32,7 +32,7 @@ async function ensureOffscreenDocument(): Promise<void> {
   }
   await chrome.offscreen.createDocument({
     url: 'offscreen.html',
-    reasons: [chrome.offscreen.Reason.USER_MEDIA],
+    reasons: [chrome.offscreen.Reason.USER_MEDIA, chrome.offscreen.Reason.AUDIO_PLAYBACK],
     justification: 'Record desktop, tab, or window audio/video and upload to Paper.',
   });
 }

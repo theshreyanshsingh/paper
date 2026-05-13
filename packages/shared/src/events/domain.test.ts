@@ -10,10 +10,12 @@ describe('parseDomainEvent', () => {
       r2Prefix: 'recordings/ws/rec-1',
       idempotencyKey: 'k1',
       occurredAt: new Date().toISOString(),
+      expectedParts: 3,
     });
     expect(r.success).toBe(true);
     if (r.success && r.data.type === 'recording.transcription.requested') {
       expect(r.data.recordingId).toBe('rec-1');
+      expect(r.data.expectedParts).toBe(3);
     }
   });
 

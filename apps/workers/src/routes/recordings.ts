@@ -431,6 +431,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     r2Prefix: rec.r2_prefix,
     idempotencyKey: `rec-tx-${rid}`,
     occurredAt: new Date().toISOString(),
+    expectedParts: p.data.expectedParts,
     ...(wallClockSec != null ? { recordingWallClockSec: wallClockSec } : {}),
   });
   if (!ev.success) {
