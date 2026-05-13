@@ -1,13 +1,12 @@
 import type { RecordingMode } from '@paper/shared';
 
-const CHUNK_MS = 4_000;
+const CHUNK_MS = 20_000;
 
 /** Device mic: match `app/mic-grant/embed.ts` (same gUM + primer key). */
 const MIC_GUM: MediaStreamConstraints = {
   audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   video: false,
 };
-const MAX_IN_FLIGHT_UPLOADS = 3;
 const MAX_UPLOAD_ATTEMPTS = 3;
 
 type StartRecordingMessage = {
@@ -27,7 +26,9 @@ type StartRecordingMessage = {
 type RecordingHandle = {
   media: MediaStream;
   releaseCapture: () => void;
-  recorder: MediaRecorder;
+  recorder: MediaRecorder | null;
+  segmentTimer: number | null;
+  stopping: boolean;
   uploadPromises: Promise<void>[];
   inFlightUploads: number;
   apiBase: string;
@@ -444,31 +445,15 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     throw error;
   }
   const mimeType = pickMime(m.mode);
-  const rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
-  media.getTracks().forEach((track) => {
-    track.onended = () => {
-      /** Any captured track ending stops MediaRecorder — often only a few chunks exist if this fires early (tab nav, Meet ended, or Chrome capture glitch). */
-      console.warn(
-        '[paper] capture track ended (MediaRecorder will stop)',
-        JSON.stringify({
-          kind: track.kind,
-          label: track.label,
-          muted: track.muted,
-          recordingId: m.recordingId,
-        })
-      );
-      if (rec.state !== 'inactive') {
-        rec.stop();
-      }
-    };
-  });
   const partIndex = { n: 0 };
   const uploadPromises: Promise<void>[] = [];
 
   const handle: RecordingHandle = {
     media,
     releaseCapture,
-    recorder: rec,
+    recorder: null,
+    segmentTimer: null,
+    stopping: false,
     uploadPromises,
     inFlightUploads: 0,
     apiBase: m.apiBase.replace(/\/$/, ''),
@@ -481,8 +466,15 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   };
   current = handle;
 
-  rec.ondataavailable = (e) => {
-    if (e.data.size < 1) {
+  const clearSegmentTimer = (): void => {
+    if (handle.segmentTimer != null) {
+      clearTimeout(handle.segmentTimer);
+      handle.segmentTimer = null;
+    }
+  };
+
+  const uploadPart = (blob: Blob): void => {
+    if (blob.size < 1) {
       return;
     }
     const part = partIndex.n++;
@@ -492,12 +484,9 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
       handle.workspaceId,
       handle.recordingId,
       part,
-      e.data
+      blob
     );
     handle.inFlightUploads++;
-    if (handle.inFlightUploads >= MAX_IN_FLIGHT_UPLOADS && handle.recorder.state === 'recording') {
-      handle.recorder.pause();
-    }
     uploadPromises.push(
       p
         .then(() => {
@@ -505,19 +494,12 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
         })
         .finally(() => {
           handle.inFlightUploads = Math.max(0, handle.inFlightUploads - 1);
-          if (handle.inFlightUploads < MAX_IN_FLIGHT_UPLOADS && handle.recorder.state === 'paused') {
-            handle.recorder.resume();
-          }
         })
     );
   };
 
-  rec.onerror = (ev) => {
-    console.error('paper: MediaRecorder error', (ev as ErrorEvent).message);
-  };
-
-  rec.onstop = () => {
-    const mediaEndedAtMs = Date.now();
+  const finishRecording = (mediaEndedAtMs: number): void => {
+    clearSegmentTimer();
     void (async () => {
       let err: Error | undefined;
       try {
@@ -525,14 +507,10 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
         const n = partIndex.n;
         const startSec = Math.max(0, Math.floor(handle.mediaStartedAtMs / 1000));
         const endSec = Math.max(startSec, Math.floor(mediaEndedAtMs / 1000));
-        await postFinalize(
-          handle.apiBase,
-          handle.accessToken,
-          handle.workspaceId,
-          handle.recordingId,
-          n,
-          { startSec, endSec }
-        );
+        await postFinalize(handle.apiBase, handle.accessToken, handle.workspaceId, handle.recordingId, n, {
+          startSec,
+          endSec,
+        });
       } catch (e) {
         err = e instanceof Error ? e : new Error(String(e));
         console.error('paper: finish recording failed', err);
@@ -543,9 +521,64 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     })();
   };
 
+  const startSegmentRecorder = (): void => {
+    if (handle.stopping || current !== handle) {
+      return;
+    }
+    const rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
+    handle.recorder = rec;
+    const chunks: Blob[] = [];
+    rec.ondataavailable = (e) => {
+      if (e.data.size > 0) {
+        chunks.push(e.data);
+      }
+    };
+    rec.onerror = (ev) => {
+      console.error('paper: MediaRecorder error', (ev as ErrorEvent).message);
+    };
+    rec.onstop = () => {
+      clearSegmentTimer();
+      if (chunks.length > 0) {
+        uploadPart(new Blob(chunks, { type: chunks[0]?.type || mimeType || 'video/webm' }));
+      }
+      if (handle.stopping || current !== handle) {
+        finishRecording(Date.now());
+        return;
+      }
+      startSegmentRecorder();
+    };
+    rec.start();
+    handle.segmentTimer = window.setTimeout(() => {
+      if (rec.state !== 'inactive') {
+        rec.stop();
+      }
+    }, CHUNK_MS);
+  };
+
+  media.getTracks().forEach((track) => {
+    track.onended = () => {
+      console.warn(
+        '[paper] capture track ended (MediaRecorder will stop)',
+        JSON.stringify({
+          kind: track.kind,
+          label: track.label,
+          muted: track.muted,
+          recordingId: m.recordingId,
+        })
+      );
+      handle.stopping = true;
+      clearSegmentTimer();
+      if (handle.recorder && handle.recorder.state !== 'inactive') {
+        handle.recorder.stop();
+      } else {
+        finishRecording(Date.now());
+      }
+    };
+  });
+
   const startedAt = Date.now();
   handle.mediaStartedAtMs = startedAt;
-  rec.start(CHUNK_MS);
+  startSegmentRecorder();
 }
 
 /**
@@ -558,7 +591,7 @@ async function stopRecorderAndWaitForR2(): Promise<void> {
   if (!h) {
     return;
   }
-  if (h.recorder.state === 'inactive') {
+  if (!h.recorder || h.recorder.state === 'inactive') {
     return;
   }
   h.pipelineSettled = false;
@@ -566,9 +599,12 @@ async function stopRecorderAndWaitForR2(): Promise<void> {
     h.awaitStop = { resolve, reject };
   });
   try {
-    if (typeof h.recorder.requestData === 'function') {
-      h.recorder.requestData();
+    h.stopping = true;
+    if (h.segmentTimer != null) {
+      clearTimeout(h.segmentTimer);
+      h.segmentTimer = null;
     }
+    h.recorder.requestData();
   } catch (e) {
     console.warn('paper: MediaRecorder.requestData', e);
   }

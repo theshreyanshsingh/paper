@@ -1,7 +1,7 @@
 import { getOpenRouterBaseUrl, getOpenRouterJsonHeaders } from './openrouter-client';
 
 /** Must match extension `CHUNK_MS` in `offscreen/index.ts` (MediaRecorder time slice). */
-export const RECORDING_TIMESLICE_MS = 4_000;
+export const RECORDING_TIMESLICE_MS = 20_000;
 
 type ChatContent = Array<
   | { type: 'text'; text: string }

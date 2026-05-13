@@ -301,48 +301,69 @@ export async function processRecordingTranscription(
     ];
   };
 
-  const fullRecordingStt = await transcribeConcatenatedRecording(ev, wallClockMs).catch((e) => {
-    console.warn('[recording-stt] full recording STT failed; falling back', ev.recordingId, e);
-    return null;
-  });
+  const partRows =
+    ev.expectedParts != null
+      ? await waitForExpectedPartStt(base, secret, ev.recordingId, ev.expectedParts)
+      : await fetchRecordingPartStt(base, secret, ev.recordingId);
+  const partRowsComplete = ev.expectedParts != null ? partRows.length >= ev.expectedParts : partRows.length > 0;
 
-  if (fullRecordingStt) {
-    console.log('[recording-stt] using full recording STT', ev.recordingId);
-    segments = fullRecordingStt.segments;
-    transcriptMarkdown = fullRecordingStt.transcriptMarkdown;
-  } else if (useBrowserSpeech) {
-    console.log('[recording-stt] full STT unavailable; using browser speech only', ev.recordingId);
-    if (parsedRaw.payload) {
-      const timed = mergeTimedSegmentsForCap(
-        browserSpeechPayloadToTimedSegments(parsedRaw.payload, {
-          wallClockMs,
-          textMax: BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX,
-        }),
-        BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
-        BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
-      );
-      if (timed.length > 0) {
-        segments = timed.map((s) => ({
-          text: s.text,
-          startMs: s.startMs,
-          endMs: s.endMs,
-          speakerLabel: s.speakerLabel,
-        }));
-        transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
+  if (partRowsComplete) {
+    console.log('[recording-stt] using standalone part STT rows', ev.recordingId, partRows.length);
+    const raw = segmentsFromPartStt(partRows, wallClockMs);
+    const timed = mergeTimedSegmentsForCap(
+      raw.map((s) => ({
+        text: s.text,
+        startMs: s.startMs,
+        endMs: s.endMs,
+        speakerLabel: s.speakerLabel,
+      })),
+      BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
+      BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
+    );
+    segments = timed.map((s) => ({
+      text: s.text,
+      startMs: s.startMs,
+      endMs: s.endMs,
+      speakerLabel: s.speakerLabel,
+    }));
+    transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
+  } else {
+    const fullRecordingStt = await transcribeConcatenatedRecording(ev, wallClockMs).catch((e) => {
+      console.warn('[recording-stt] full recording STT failed; falling back', ev.recordingId, e);
+      return null;
+    });
+
+    if (fullRecordingStt) {
+      console.log('[recording-stt] using full recording STT', ev.recordingId);
+      segments = fullRecordingStt.segments;
+      transcriptMarkdown = fullRecordingStt.transcriptMarkdown;
+    } else if (useBrowserSpeech) {
+      console.log('[recording-stt] full STT unavailable; using browser speech only', ev.recordingId);
+      if (parsedRaw.payload) {
+        const timed = mergeTimedSegmentsForCap(
+          browserSpeechPayloadToTimedSegments(parsedRaw.payload, {
+            wallClockMs,
+            textMax: BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX,
+          }),
+          BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
+          BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
+        );
+        if (timed.length > 0) {
+          segments = timed.map((s) => ({
+            text: s.text,
+            startMs: s.startMs,
+            endMs: s.endMs,
+            speakerLabel: s.speakerLabel,
+          }));
+          transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
+        } else {
+          legacyBrowserSpeechSingleSegment();
+        }
       } else {
         legacyBrowserSpeechSingleSegment();
       }
-    } else {
-      legacyBrowserSpeechSingleSegment();
-    }
-  } else if (ALLOW_FRAGMENT_STT_FALLBACK) {
-    const partRows =
-      ev.expectedParts != null
-        ? await waitForExpectedPartStt(base, secret, ev.recordingId, ev.expectedParts)
-        : await fetchRecordingPartStt(base, secret, ev.recordingId);
-
-    if (partRows.length > 0) {
-      console.warn('[recording-stt] using fragment STT fallback', ev.recordingId, partRows.length);
+    } else if (ALLOW_FRAGMENT_STT_FALLBACK && partRows.length > 0) {
+      console.warn('[recording-stt] using partial part STT fallback', ev.recordingId, partRows.length);
       const raw = segmentsFromPartStt(partRows, wallClockMs);
       const timed = mergeTimedSegmentsForCap(
         raw.map((s) => ({
@@ -362,16 +383,13 @@ export async function processRecordingTranscription(
       }));
       transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
     } else {
-      console.warn('[recording-stt] fragment fallback enabled but no part STT rows', ev.recordingId);
+      console.warn(
+        '[recording-stt] no complete part STT, full STT unavailable, and browser speech missing — empty transcript',
+        ev.recordingId,
+        ev.r2Prefix
+      );
       transcriptMarkdown = '';
     }
-  } else {
-    console.warn(
-      '[recording-stt] full STT unavailable and fragment STT fallback disabled — empty transcript',
-      ev.recordingId,
-      ev.r2Prefix
-    );
-    transcriptMarkdown = '';
   }
 
   const fullText = segments.map((s) => s.text).join(' ').trim();
