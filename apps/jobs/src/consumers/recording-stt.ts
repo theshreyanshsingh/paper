@@ -1,11 +1,22 @@
 import type { RecordingTranscriptionRequestedEvent } from '@paper/shared';
-import { embedEventSchema } from '@paper/shared';
+import {
+  BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
+  BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX,
+  browserSpeechPayloadToTimedSegments,
+  embedEventSchema,
+  mergeTimedSegmentsForCap,
+  parseBrowserSpeechRawColumn,
+} from '@paper/shared';
 import type Redis from 'ioredis';
 import { generateRecordingAiSummaryLlm } from '../lib/openrouter-recording-summary';
 import { generateRecordingTitleLlm } from '../lib/openrouter-recording-title';
-import { transcribeSource, type SttSegment } from './stt-provider';
+import { RECORDING_TIMESLICE_MS } from '../lib/openrouter-stt';
+import type { SttSegment } from './stt-provider';
+import { getObjectBytes } from '../lib/r2-s3-read';
 
 const synthMeetingId = (recordingId: string) => `rec:${recordingId}`;
+
+const RECORDING_SEGMENT_TEXT_MAX = 64_000;
 
 function formatMsClock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -59,6 +70,93 @@ async function postCompleteStt(base: string, secret: string, payload: CompleteSt
   return true;
 }
 
+async function resolveBrowserSpeechPayload(
+  base: string,
+  secret: string,
+  recordingId: string
+): Promise<string | null> {
+  const r = await fetch(`${base}/v1/internal/recording/${encodeURIComponent(recordingId)}/browser-speech`, {
+    method: 'GET',
+    headers: { 'X-Paper-Internal': secret },
+  });
+  let apiHost = '';
+  try {
+    apiHost = new URL(base).host;
+  } catch {
+    /* ignore */
+  }
+  if (r.status === 404) {
+    console.warn('[recording-stt] browser-speech GET 404', { recordingId, apiHost });
+    return null;
+  }
+  if (!r.ok) {
+    console.warn('[recording-stt] browser-speech GET failed', r.status, apiHost, await r.text());
+    return null;
+  }
+  const j = (await r.json()) as { raw?: string | null; r2Key?: string | null };
+  const inline = j.raw?.trim() ?? '';
+  if (inline.length > 0) {
+    return j.raw ?? null;
+  }
+  const key = j.r2Key?.trim();
+  if (!key) {
+    console.warn(
+      '[recording-stt] browser-speech empty (inline + r2Key missing). Same API as extension PUT + PAPER_API_BASE?',
+      { recordingId, apiHost }
+    );
+    return null;
+  }
+  const buf = await getObjectBytes(key);
+  if ('error' in buf) {
+    console.warn('[recording-stt] browser-speech R2 read failed', key, buf.error);
+    return null;
+  }
+  return buf.toString('utf8');
+}
+
+async function fetchRecordingPartStt(
+  base: string,
+  secret: string,
+  recordingId: string
+): Promise<{ partIndex: number; text: string }[]> {
+  const r = await fetch(`${base}/v1/internal/recording/${encodeURIComponent(recordingId)}/part-stt`, {
+    headers: { 'X-Paper-Internal': secret },
+  });
+  if (!r.ok) {
+    console.warn('[recording-stt] part-stt GET failed', recordingId, r.status, await r.text().catch(() => ''));
+    return [];
+  }
+  const j = (await r.json()) as { parts?: { partIndex: number; text: string }[] };
+  return Array.isArray(j.parts) ? j.parts : [];
+}
+
+function segmentsFromPartStt(
+  parts: { partIndex: number; text: string }[],
+  wallClockMs: number | undefined
+): SttSegment[] {
+  const slice = RECORDING_TIMESLICE_MS;
+  const sorted = [...parts].sort((a, b) => a.partIndex - b.partIndex);
+  return sorted.map((p) => {
+    const startMs = p.partIndex * slice;
+    let endMs = (p.partIndex + 1) * slice;
+    if (wallClockMs != null && endMs > wallClockMs) {
+      endMs = Math.max(startMs + 1, wallClockMs);
+    }
+    const body = p.text.trim().length > 0 ? p.text.trim() : '.';
+    return { text: body, startMs, endMs, speakerLabel: undefined };
+  });
+}
+
+/** Plain text for title/embeddings from markdown-ish segment body. */
+function flattenForTitle(s: string): string {
+  return s
+    .replace(/#{1,6}\s+/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /** Writes recording transcript rows in D1 and queues embedding chunks. */
 export async function processRecordingTranscription(
   ev: RecordingTranscriptionRequestedEvent,
@@ -74,82 +172,235 @@ export async function processRecordingTranscription(
     return;
   }
 
-  // eslint-disable-next-line no-console
   console.log('[recording-stt] start', ev.recordingId);
 
   const wallClockMs =
     ev.recordingWallClockSec != null && ev.recordingWallClockSec > 0
       ? Math.round(ev.recordingWallClockSec * 1000)
       : undefined;
-  const segments = await transcribeSource({
-    kind: 'recording',
-    r2Prefix: ev.r2Prefix,
-    ...(wallClockMs != null ? { wallClockMs } : {}),
-    ...(ev.openRouterSttModel != null ? { openRouterSttModel: ev.openRouterSttModel } : {}),
-  });
-  if (segments.length === 0) {
+
+  const rawCol = await resolveBrowserSpeechPayload(base, secret, ev.recordingId);
+  const parsedRaw = parseBrowserSpeechRawColumn(rawCol);
+  const useBrowserSpeech = parsedRaw.plainTextForModel.trim().length > 0;
+  const partRows = await fetchRecordingPartStt(base, secret, ev.recordingId);
+
+  let segments: SttSegment[] = [];
+  let transcriptMarkdown = '';
+
+  const legacyBrowserSpeechSingleSegment = (): void => {
+    const displayMd = `## Transcript\n\n${parsedRaw.plainTextForModel.trim()}`;
+    transcriptMarkdown = displayMd;
+    const sliceTotal = Math.max(4_000, wallClockMs ?? 60_000);
+    const endMs = wallClockMs != null ? wallClockMs : sliceTotal;
+    const segmentBody =
+      flattenForTitle(displayMd).slice(0, RECORDING_SEGMENT_TEXT_MAX) ||
+      displayMd.slice(0, RECORDING_SEGMENT_TEXT_MAX);
+    segments = [
+      {
+        text: segmentBody,
+        startMs: 0,
+        endMs,
+        speakerLabel: undefined,
+      },
+    ];
+  };
+
+  if (partRows.length > 0) {
+    console.log('[recording-stt] merge incremental part STT rows', ev.recordingId, partRows.length);
+    const raw = segmentsFromPartStt(partRows, wallClockMs);
+    /**
+     * Coarsen to ≤ `BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS` segments. A 3-hour recording at 4 s
+     * parts emits ~2 700 raw rows; the cap merges adjacent rows into ~500 longer windows so
+     * downstream D1 inserts, embedding jobs, and Postgres writes are bounded regardless of
+     * meeting length. Timestamps remain monotonic.
+     */
+    const timed = mergeTimedSegmentsForCap(
+      raw.map((s) => ({
+        text: s.text,
+        startMs: s.startMs,
+        endMs: s.endMs,
+        speakerLabel: s.speakerLabel,
+      })),
+      BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
+      BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
+    );
+    segments = timed.map((s) => ({
+      text: s.text,
+      startMs: s.startMs,
+      endMs: s.endMs,
+      speakerLabel: s.speakerLabel,
+    }));
+    transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
+  } else if (useBrowserSpeech) {
+    console.log('[recording-stt] no part STT rows yet; using browser speech only', ev.recordingId);
+    if (parsedRaw.payload) {
+      const timed = mergeTimedSegmentsForCap(
+        browserSpeechPayloadToTimedSegments(parsedRaw.payload, {
+          wallClockMs,
+          textMax: BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX,
+        }),
+        BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
+        BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
+      );
+      if (timed.length > 0) {
+        segments = timed.map((s) => ({
+          text: s.text,
+          startMs: s.startMs,
+          endMs: s.endMs,
+          speakerLabel: s.speakerLabel,
+        }));
+        transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
+      } else {
+        legacyBrowserSpeechSingleSegment();
+      }
+    } else {
+      legacyBrowserSpeechSingleSegment();
+    }
+  } else {
     console.warn(
-      '[recording-stt] no STT text (0 R2 parts, or empty model output). r2Prefix=%j — see [stt] lines above. completing recording anyway.',
+      '[recording-stt] no part STT and no browser speech — empty transcript',
+      ev.recordingId,
       ev.r2Prefix
     );
+    transcriptMarkdown = '';
   }
 
   const fullText = segments.map((s) => s.text).join(' ').trim();
-  const transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
-  const [suggestedTitle, aiSummaryMarkdown] = await Promise.all([
-    generateRecordingTitleLlm(fullText),
-    generateRecordingAiSummaryLlm(
-      fullText.length >= 100 ? fullText : transcriptMarkdown.replace(/\s+/g, ' ').trim()
-    ),
+  const browserSpeechSummaryText = parsedRaw.payload
+    ? parsedRaw.payload.segments
+        .map((s) => s.text.trim())
+        .filter(Boolean)
+        .join(' ')
+        .trim()
+    : parsedRaw.plainTextForModel.trim();
+  const markdownForLlm = transcriptMarkdown.replace(/\s+/g, ' ').trim();
+  const combinedForLlm = [browserSpeechSummaryText, fullText].filter((s) => s.length > 0).join('\n\n').trim();
+  const titleSource =
+    combinedForLlm.length >= 20
+      ? combinedForLlm
+      : fullText.length >= 20
+        ? fullText
+        : browserSpeechSummaryText.length >= 20
+          ? browserSpeechSummaryText
+          : markdownForLlm;
+  const summarySource =
+    combinedForLlm.length >= 100
+      ? combinedForLlm
+      : fullText.length >= 100
+        ? fullText
+        : browserSpeechSummaryText.length >= 100
+          ? browserSpeechSummaryText
+          : markdownForLlm;
+  /**
+   * Kick off LLM title + summary in parallel **without awaiting**. They run alongside the segment
+   * writes and embed enqueues below, so the user sees the transcript long before the (slow) LLM
+   * summary call finishes. For a 3-hour meeting this turns a 30–60 s wall-clock wait into a
+   * sub-second transcript appearance, with the summary arriving as a delta update once ready.
+   */
+  const llmsPromise: Promise<[string | undefined, string | undefined]> = Promise.all([
+    generateRecordingTitleLlm(titleSource).catch((e) => {
+      console.warn('[recording-stt] title LLM error', e);
+      return undefined;
+    }),
+    generateRecordingAiSummaryLlm(summarySource).catch((e) => {
+      console.warn('[recording-stt] summary LLM error', e);
+      return undefined;
+    }),
   ]);
 
-  for (const segment of segments) {
-    const r = await fetch(
-      `${base}/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/recordings/${encodeURIComponent(
-        ev.recordingId
-      )}/segments`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
-        body: JSON.stringify(segment),
-      }
-    );
-    if (!r.ok) {
-      console.error('[recording-stt] segment append failed', r.status, await r.text());
-      await postCompleteStt(base, secret, { recordingId: ev.recordingId, suggestedTitle });
-      return;
-    }
-    const row = (await r.json()) as { id: string; sequence: number; text: string; startMs?: number; endMs?: number };
+  /**
+   * Bulk write segments via D1 batch (one HTTP call instead of N) and pipeline the matching
+   * embedding LPUSHes. For a 3-hour recording this turns ~500 sequential round trips (~50–100 s)
+   * into one Worker call + one Redis pipeline (~hundreds of ms total).
+   */
+  if (segments.length > 0) {
     const meetingId = synthMeetingId(ev.recordingId);
-    const embedPayload = {
-      type: 'embedding.queued' as const,
-      workspaceId: ev.workspaceId,
-      meetingId,
-      segmentId: row.id,
-      idempotencyKey: `embed-rec-${row.id}`,
-      segmentText: row.text,
-      startMs: row.startMs ?? 0,
-      endMs: row.endMs ?? 1500,
-      occurredAt: new Date().toISOString(),
-    };
-    const evp = embedEventSchema.safeParse(embedPayload);
-    if (!evp.success) {
-      console.error('[recording-stt] invalid embed event', evp.error);
-      await postCompleteStt(base, secret, { recordingId: ev.recordingId, suggestedTitle });
-      return;
+    const BATCH = 500;
+    for (let off = 0; off < segments.length; off += BATCH) {
+      const slice = segments.slice(off, off + BATCH);
+      const r = await fetch(
+        `${base}/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/recordings/${encodeURIComponent(
+          ev.recordingId
+        )}/segments-bulk`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
+          body: JSON.stringify({ segments: slice }),
+        }
+      );
+      if (!r.ok) {
+        console.error('[recording-stt] segments-bulk failed', r.status, await r.text());
+        const [titleOnFail] = await llmsPromise;
+        await postCompleteStt(base, secret, { recordingId: ev.recordingId, suggestedTitle: titleOnFail });
+        return;
+      }
+      const j = (await r.json()) as {
+        segments: { id: string; sequence: number; text: string; startMs: number; endMs: number }[];
+      };
+      const pipe = ctx.redis.pipeline();
+      let queuedCount = 0;
+      for (const row of j.segments) {
+        const evp = embedEventSchema.safeParse({
+          type: 'embedding.queued' as const,
+          workspaceId: ev.workspaceId,
+          meetingId,
+          segmentId: row.id,
+          idempotencyKey: `embed-rec-${row.id}`,
+          segmentText: row.text,
+          startMs: row.startMs,
+          endMs: row.endMs,
+          occurredAt: new Date().toISOString(),
+        });
+        if (!evp.success) {
+          console.warn('[recording-stt] invalid embed event (skipping)', evp.error.flatten());
+          continue;
+        }
+        pipe.lpush('paper:queue:embedding', JSON.stringify(evp.data));
+        queuedCount++;
+      }
+      if (queuedCount > 0) {
+        await pipe.exec();
+      }
+      console.log(
+        '[recording-stt] bulk segments + embed pipeline',
+        ev.recordingId,
+        'inserted',
+        j.segments.length,
+        'embeds',
+        queuedCount
+      );
     }
-    await ctx.redis.lpush('paper:queue:embedding', JSON.stringify(evp.data));
-    console.log('[recording-stt] segment + embed queued', ev.recordingId, row.id);
   }
 
+  /**
+   * Phase 1 — transcript visible now. complete-stt with `status='ready'` + `transcriptMarkdown`.
+   * Title and summary are *not* sent yet; they update as a delta when the LLM finishes (Phase 2).
+   * Per `complete-stt` route, title is only set if currently empty, so the Phase 2 update is
+   * additive and safe.
+   */
+  await postCompleteStt(base, secret, {
+    recordingId: ev.recordingId,
+    transcriptMarkdown,
+  });
+  console.log('[recording-stt] phase 1 ready (transcript visible)', ev.recordingId);
+
+  /** Phase 2 — wait for LLM, push title + summary as a follow-up update. */
+  const [suggestedTitle, aiSummaryMarkdown] = await llmsPromise;
   const completeOk = await postCompleteStt(base, secret, {
     recordingId: ev.recordingId,
     suggestedTitle,
-    transcriptMarkdown,
     ...(aiSummaryMarkdown != null && aiSummaryMarkdown.length > 0
       ? { aiSummaryMarkdown }
       : {}),
   });
+  console.log(
+    '[recording-stt] phase 2 done (summary)',
+    ev.recordingId,
+    'titleSet',
+    !!suggestedTitle,
+    'summaryLen',
+    aiSummaryMarkdown?.length ?? 0
+  );
   if (completeOk) {
     void fetch(`${base}/v1/internal/recording/ready-email`, {
       method: 'POST',

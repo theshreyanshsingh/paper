@@ -231,7 +231,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   const [reprocessOpen, setReprocessOpen] = useState(false);
   const [reprocessBusy, setReprocessBusy] = useState(false);
   const [reprocessError, setReprocessError] = useState<string | null>(null);
-  const [preferredSttModel, setPreferredSttModel] = useState(DEFAULT_STT_MODEL_ID);
+  const [preferredSttModel, setPreferredSttModel] = useState<string>(DEFAULT_STT_MODEL_ID);
   const [preferredMeetingLanguage, setPreferredMeetingLanguage] = useState(DEFAULT_MEETING_LANGUAGE_ID);
   const [summaryEditing, setSummaryEditing] = useState(false);
   const [editorMountKey, setEditorMountKey] = useState(0);

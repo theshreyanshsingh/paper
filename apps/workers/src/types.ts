@@ -35,6 +35,8 @@ export type PaperBindings = {
   OPENROUTER_TITLE_MODEL?: string;
   /** Optional model for dashboard follow-up suggestion chips (defaults to TITLE_MODEL then `openai/gpt-4o-mini`). */
   OPENROUTER_FOLLOWUPS_MODEL?: string;
+  /** OpenRouter model for extension live tab-audio chunk STT (e.g. `google/gemini-2.0-flash-001`). */
+  OPENROUTER_STT_MODEL?: string;
   /** Tavily API key for dashboard agent `paper_web_search` (optional; missing key returns a clear tool message). */
   TAVILY_API_KEY?: string;
 };

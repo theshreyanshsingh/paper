@@ -19,6 +19,8 @@ import {
 } from '../lib/sync-participant-shares';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { deleteR2Object, getR2Object, hasWritableR2Storage, putR2Object } from '../lib/r2-put';
+import { chainLazyReadableByteStreams } from '../lib/r2-stream-chain';
+import { isStreamSentinelKey } from '../lib/recording-merge';
 import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
 import type { PaperBindings } from '../types';
 import { agentInternalRoutes } from './agent-internal';
@@ -262,6 +264,78 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
   return c.json({ ok: true });
 });
 
+/** Jobs: raw Web Speech from D1 and/or R2 (large captures). */
+app.get('/recording/:recordingId/browser-speech', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const recordingId = c.req.param('recordingId');
+  const row = await c.env.DB.prepare(
+    'SELECT browser_speech_raw, browser_speech_r2_key FROM recordings WHERE id = ?1'
+  )
+    .bind(recordingId)
+    .first<{ browser_speech_raw: string | null; browser_speech_r2_key: string | null }>();
+  if (!row) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  return c.json({ raw: row.browser_speech_raw, r2Key: row.browser_speech_r2_key });
+});
+
+const recordingPartSttBody = z.object({
+  partIndex: z.number().int().min(0),
+  text: z.string(),
+});
+
+/** Jobs: UPSERT one incremental part STT row (OpenRouter on single WebM chunk). */
+app.post('/recording/:recordingId/part-stt', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const recordingId = c.req.param('recordingId');
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingPartSttBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const rec = await c.env.DB.prepare('SELECT id FROM recordings WHERE id = ?1')
+    .bind(recordingId)
+    .first<{ id: string }>();
+  if (!rec) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    `INSERT INTO recording_part_stt (recording_id, part_index, text, updated_at)
+     VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(recording_id, part_index) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at`
+  )
+    .bind(recordingId, p.data.partIndex, p.data.text, now)
+    .run();
+  return c.json({ ok: true });
+});
+
+/** Jobs: list incremental part STT rows for merge (ordered by part_index). */
+app.get('/recording/:recordingId/part-stt', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const recordingId = c.req.param('recordingId');
+  const q = await c.env.DB.prepare(
+    'SELECT part_index, text FROM recording_part_stt WHERE recording_id = ?1 ORDER BY part_index ASC'
+  )
+    .bind(recordingId)
+    .all<{ part_index: number; text: string }>();
+  const rows = q.results ?? [];
+  return c.json({
+    parts: rows.map((r) => ({ partIndex: r.part_index, text: r.text })),
+  });
+});
+
 const recordingReadyEmailBody = z.object({
   recordingId: z.string().min(1).max(128),
 });
@@ -407,8 +481,27 @@ app.post('/recording/list', requireInternal, async (c) => {
     }
     sharedBinds.push(fetchLimit);
 
-    const sharedRows = await c.env.DB.prepare(
-      `SELECT
+    /**
+     * Workspace-total count for the meetings header label. Separate query so the page slice does
+     * not lose its cursor and `transcriptSegmentCount` aggregates, but kept cursor-free so the
+     * number reflects the entire scope (matched by search if present, ignoring pagination).
+     */
+    const sharedCountWhereFragments: string[] = [];
+    const sharedCountBinds: unknown[] = [d1UserId];
+    if (searchNeedle.length > 0) {
+      sharedCountWhereFragments.push(
+        `AND (
+          instr(lower(coalesce(r.title,'')), lower(?)) > 0
+          OR instr(lower(coalesce(r.source_tab_title,'')), lower(?)) > 0
+          OR instr(lower(coalesce(r.source_url,'')), lower(?)) > 0
+        )`
+      );
+      sharedCountBinds.push(searchNeedle, searchNeedle, searchNeedle);
+    }
+
+    const [sharedRows, sharedCountRow] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT
        r.id, r.workspace_id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
        r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.created_at,
        r.merged_r2_key, r.merged_at,
@@ -430,29 +523,39 @@ app.post('/recording/list', requireInternal, async (c) => {
      GROUP BY r.id, r.workspace_id, r.user_id, u.name, u.email
      ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
      LIMIT ?`
-    )
-      .bind(...sharedBinds)
-      .all<{
-        id: string;
-        workspace_id: string;
-        title: string | null;
-        source_tab_title: string | null;
-        source_url: string | null;
-        status: string;
-        capture_mode: string;
-        expected_parts: number | null;
-        uploaded_parts: number;
-        started_at: number | null;
-        ended_at: number | null;
-        created_at: number;
-        merged_r2_key: string | null;
-        merged_at: number | null;
-        owner_name: string | null;
-        owner_email: string | null;
-        transcript_segment_count: number;
-        transcript_end_ms: number | null;
-        speaker_labels_csv: string | null;
-      }>();
+      )
+        .bind(...sharedBinds)
+        .all<{
+          id: string;
+          workspace_id: string;
+          title: string | null;
+          source_tab_title: string | null;
+          source_url: string | null;
+          status: string;
+          capture_mode: string;
+          expected_parts: number | null;
+          uploaded_parts: number;
+          started_at: number | null;
+          ended_at: number | null;
+          created_at: number;
+          merged_r2_key: string | null;
+          merged_at: number | null;
+          owner_name: string | null;
+          owner_email: string | null;
+          transcript_segment_count: number;
+          transcript_end_ms: number | null;
+          speaker_labels_csv: string | null;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS total
+         FROM recordings r
+         INNER JOIN recording_shares sh ON sh.recording_id = r.id AND sh.workspace_id = r.workspace_id
+         WHERE sh.shared_with_user_id = ?
+           ${sharedCountWhereFragments.join('\n           ')}`
+      )
+        .bind(...sharedCountBinds)
+        .first<{ total: number }>(),
+    ]);
 
     const rawShared = sharedRows.results ?? [];
     const sharedMore = rawShared.length > pageLimit;
@@ -490,6 +593,7 @@ app.post('/recording/list', requireInternal, async (c) => {
         recordedByEmail: r.owner_email,
       })),
       nextCursor: sharedNext,
+      totalCount: Math.max(0, Number(sharedCountRow?.total ?? 0)),
     });
   }
 
@@ -516,8 +620,27 @@ app.post('/recording/list', requireInternal, async (c) => {
   }
   mineBinds.push(fetchLimit);
 
-  const mineRows = await c.env.DB.prepare(
-    `SELECT
+  /**
+   * Cursor-free workspace-total count for the meetings header (search filter is respected so the
+   * label tracks the search box; pagination is intentionally ignored so the number reflects the
+   * full scope, not just the loaded page).
+   */
+  const mineCountWhereFragments: string[] = [];
+  const mineCountBinds: unknown[] = [b.workspaceId, d1UserId];
+  if (searchNeedle.length > 0) {
+    mineCountWhereFragments.push(
+      `AND (
+        instr(lower(coalesce(r.title,'')), lower(?)) > 0
+        OR instr(lower(coalesce(r.source_tab_title,'')), lower(?)) > 0
+        OR instr(lower(coalesce(r.source_url,'')), lower(?)) > 0
+      )`
+    );
+    mineCountBinds.push(searchNeedle, searchNeedle, searchNeedle);
+  }
+
+  const [mineRows, mineCountRow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT
        r.id, r.workspace_id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
        r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.created_at,
        r.merged_r2_key, r.merged_at,
@@ -535,27 +658,36 @@ app.post('/recording/list', requireInternal, async (c) => {
      GROUP BY r.id, r.workspace_id
      ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
      LIMIT ?`
-  )
-    .bind(...mineBinds)
-    .all<{
-      id: string;
-      workspace_id: string;
-      title: string | null;
-      source_tab_title: string | null;
-      source_url: string | null;
-      status: string;
-      capture_mode: string;
-      expected_parts: number | null;
-      uploaded_parts: number;
-      started_at: number | null;
-      ended_at: number | null;
-      created_at: number;
-      merged_r2_key: string | null;
-      merged_at: number | null;
-      transcript_segment_count: number;
-      transcript_end_ms: number | null;
-      speaker_labels_csv: string | null;
-    }>();
+    )
+      .bind(...mineBinds)
+      .all<{
+        id: string;
+        workspace_id: string;
+        title: string | null;
+        source_tab_title: string | null;
+        source_url: string | null;
+        status: string;
+        capture_mode: string;
+        expected_parts: number | null;
+        uploaded_parts: number;
+        started_at: number | null;
+        ended_at: number | null;
+        created_at: number;
+        merged_r2_key: string | null;
+        merged_at: number | null;
+        transcript_segment_count: number;
+        transcript_end_ms: number | null;
+        speaker_labels_csv: string | null;
+      }>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) AS total
+       FROM recordings r
+       WHERE r.workspace_id = ? AND r.user_id = ?
+         ${mineCountWhereFragments.join('\n         ')}`
+    )
+      .bind(...mineCountBinds)
+      .first<{ total: number }>(),
+  ]);
 
   const rawMine = mineRows.results ?? [];
   const mineMore = rawMine.length > pageLimit;
@@ -591,6 +723,7 @@ app.post('/recording/list', requireInternal, async (c) => {
       recordedByEmail: null,
     })),
     nextCursor: mineNext,
+    totalCount: Math.max(0, Number(mineCountRow?.total ?? 0)),
   });
 });
 
@@ -851,10 +984,10 @@ app.post('/recording/delete', requireInternal, async (c) => {
   const d1UserId = map.d1_user_id;
   for (const recordingId of b.recordingIds) {
     const rec = await c.env.DB.prepare(
-      'SELECT id, merged_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2 AND user_id = ?3'
+      'SELECT id, merged_r2_key, browser_speech_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2 AND user_id = ?3'
     )
       .bind(recordingId, b.workspaceId, d1UserId)
-      .first<{ id: string; merged_r2_key: string | null }>();
+      .first<{ id: string; merged_r2_key: string | null; browser_speech_r2_key: string | null }>();
     if (!rec) continue;
     const parts = await c.env.DB.prepare('SELECT r2_key FROM recording_parts WHERE recording_id = ?1')
       .bind(recordingId)
@@ -869,6 +1002,13 @@ app.post('/recording/delete', requireInternal, async (c) => {
     if (rec.merged_r2_key) {
       try {
         await deleteR2Object(c.env, rec.merged_r2_key);
+      } catch {
+        /* best-effort */
+      }
+    }
+    if (rec.browser_speech_r2_key) {
+      try {
+        await deleteR2Object(c.env, rec.browser_speech_r2_key);
       } catch {
         /* best-effort */
       }
@@ -1224,6 +1364,53 @@ app.post('/recording/full', requireInternal, async (c) => {
   if (!rec.merged_r2_key) {
     return c.json({ error: 'Merged recording not ready yet' }, 404);
   }
+
+  /**
+   * Stream sentinel: no merged WebM exists in R2. Stream-concat ordered `recording_parts` on the
+   * fly using a lazy chain (one R2 fetch open at a time). Total `Content-Length` comes from
+   * `recording_parts.size_bytes` so the browser progress bar is accurate. Range/seek is not
+   * supported in v1 — the browser plays linearly. Legacy recordings with a real
+   * `merged_r2_key` still play via the R2 GET branch below.
+   */
+  if (isStreamSentinelKey(rec.merged_r2_key)) {
+    const rows = await c.env.DB.prepare(
+      `SELECT r2_key, size_bytes, part_index FROM recording_parts
+       WHERE recording_id = ?1 AND upload_status = 'uploaded'
+       ORDER BY part_index ASC`
+    )
+      .bind(rec.id)
+      .all<{ r2_key: string; size_bytes: number | null; part_index: number }>();
+    const list = rows.results ?? [];
+    if (list.length === 0) {
+      return c.json({ error: 'No uploaded parts' }, 404);
+    }
+    let totalBytes = 0;
+    let allSizesKnown = true;
+    for (const row of list) {
+      if (row.size_bytes != null && Number.isFinite(row.size_bytes) && row.size_bytes >= 0) {
+        totalBytes += row.size_bytes;
+      } else {
+        allSizesKnown = false;
+        break;
+      }
+    }
+    const env = c.env;
+    const factories = list.map((row) => async () => {
+      const o = await getR2Object(env, row.r2_key);
+      return o?.body ?? null;
+    });
+    const stream = chainLazyReadableByteStreams(factories);
+    const headers: Record<string, string> = {
+      'Content-Type': 'video/webm',
+      'Cache-Control': 'private, max-age=300',
+      'Accept-Ranges': 'none',
+    };
+    if (allSizesKnown && totalBytes > 0) {
+      headers['Content-Length'] = String(totalBytes);
+    }
+    return new Response(stream, { headers });
+  }
+
   const obj = await getR2Object(c.env, rec.merged_r2_key);
   if (!obj) {
     return c.json({ error: 'Object missing' }, 404);

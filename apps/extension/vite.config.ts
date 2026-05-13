@@ -7,7 +7,8 @@ export default defineConfig({
   publicDir: false,
   build: {
     outDir: 'dist',
-    emptyOutDir: true,
+    /** When unset, first build wipes `dist` (clean). Set `EXTENSION_WATCH_ALL=1` for parallel multi-config watch. */
+    emptyOutDir: process.env.EXTENSION_WATCH_ALL === '1' ? false : true,
     rollupOptions: {
       input: {
         background: resolve(__dirname, 'src/background/index.ts'),

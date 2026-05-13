@@ -98,9 +98,21 @@ export async function listWorkspaceRecordingsPage(input: {
   scope?: 'mine' | 'shared';
   cursor?: RecordingListCursor | null;
   search?: string;
-}): Promise<{ recordings: RecordingListItem[]; nextCursor: RecordingListCursor | null }> {
+}): Promise<{
+  recordings: RecordingListItem[];
+  nextCursor: RecordingListCursor | null;
+  /**
+   * Total recordings in this scope on the server (respects `search`, ignores pagination).
+   * Drives the "N Recordings" header label so it doesn't grow as the user scrolls.
+   */
+  totalCount: number;
+}> {
   const search = input.search?.trim();
-  const data = await postInternal<{ recordings: RecordingListItem[]; nextCursor: RecordingListCursor | null }>(
+  const data = await postInternal<{
+    recordings: RecordingListItem[];
+    nextCursor: RecordingListCursor | null;
+    totalCount?: number;
+  }>(
     '/v1/internal/recording/list',
     {
       webUserId: input.webUserId,
@@ -112,7 +124,16 @@ export async function listWorkspaceRecordingsPage(input: {
       ...(search ? { search } : {}),
     }
   );
-  return { recordings: data.recordings, nextCursor: data.nextCursor ?? null };
+  return {
+    recordings: data.recordings,
+    nextCursor: data.nextCursor ?? null,
+    totalCount: Math.max(
+      0,
+      typeof data.totalCount === 'number' && Number.isFinite(data.totalCount)
+        ? Math.floor(data.totalCount)
+        : data.recordings.length
+    ),
+  };
 }
 
 export async function listWorkspaceRecordings(input: {

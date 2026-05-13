@@ -47,7 +47,18 @@ export const recordingTranscriptionRequestedSchema = eventEnvelopeBaseSchema.ext
   occurredAt: z.string().datetime().optional(),
   /** Wall-clock capture length (seconds); caps STT segment endMs when part time-slices overestimate. */
   recordingWallClockSec: z.number().nonnegative().optional(),
-  /** Per-run OpenRouter model id (e.g. google/gemini-3.1-pro-preview). */
+  /** Per-run OpenRouter model id (e.g. google/gemini-2.5-flash). */
+  openRouterSttModel: z.string().min(1).max(160).optional(),
+});
+
+/** After each extension WebM part upload; jobs STT this object only (incremental pipeline). */
+export const recordingPartTranscriptionQueuedSchema = eventEnvelopeBaseSchema.extend({
+  type: z.literal('recording.part.transcription.queued'),
+  recordingId: z.string().min(1),
+  partIndex: z.number().int().min(0),
+  r2ObjectKey: z.string().min(1),
+  idempotencyKey: z.string().min(1),
+  occurredAt: z.string().datetime().optional(),
   openRouterSttModel: z.string().min(1).max(160).optional(),
 });
 
@@ -57,6 +68,7 @@ export const domainEventSchema = z.discriminatedUnion('type', [
   emailDeliveryEventSchema,
   agentUserMessageEventSchema,
   recordingTranscriptionRequestedSchema,
+  recordingPartTranscriptionQueuedSchema,
 ]);
 
 export const parseDomainEvent = (value: unknown) => {
@@ -74,5 +86,6 @@ export type EmbedEvent = z.infer<typeof embedEventSchema>;
 export type EmailDeliveryEvent = z.infer<typeof emailDeliveryEventSchema>;
 export type AgentUserMessageEvent = z.infer<typeof agentUserMessageEventSchema>;
 export type RecordingTranscriptionRequestedEvent = z.infer<typeof recordingTranscriptionRequestedSchema>;
+export type RecordingPartTranscriptionQueuedEvent = z.infer<typeof recordingPartTranscriptionQueuedSchema>;
 export type DomainEvent = z.infer<typeof domainEventSchema>;
 export type ChatRequestBody = z.infer<typeof chatRequestBodySchema>;

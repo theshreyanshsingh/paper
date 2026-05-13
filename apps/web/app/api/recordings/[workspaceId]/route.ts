@@ -25,7 +25,7 @@ export async function GET(req: Request, { params }: Ctx): Promise<NextResponse> 
     }
   }
   try {
-    const { recordings, nextCursor } = await listWorkspaceRecordingsPage({
+    const { recordings, nextCursor, totalCount } = await listWorkspaceRecordingsPage({
       webUserId: session.user.id,
       workspaceId,
       limit,
@@ -33,7 +33,7 @@ export async function GET(req: Request, { params }: Ctx): Promise<NextResponse> 
       cursor,
       search: q,
     });
-    return NextResponse.json({ recordings, nextCursor });
+    return NextResponse.json({ recordings, nextCursor, totalCount });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Recording list failed' },

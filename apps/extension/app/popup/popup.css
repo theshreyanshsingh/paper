@@ -993,6 +993,52 @@
   color: var(--paper-subtle);
 }
 
+.paper-recorder-transcript {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--paper-border);
+}
+
+.paper-recorder-transcript-kicker {
+  margin: 0 0 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--paper-subtle);
+}
+
+.paper-recorder-transcript-hint {
+  margin: 0 0 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--paper-muted);
+}
+
+.paper-recorder-transcript-body {
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: var(--paper-radius);
+  border: 1px solid var(--paper-border);
+  background: var(--paper-surface);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--paper-text-secondary);
+}
+
+.paper-recorder-transcript-line {
+  margin: 0 0 6px;
+}
+
+.paper-recorder-transcript-line:last-child {
+  margin-bottom: 0;
+}
+
+.paper-recorder-view[data-panel='minimal'] .paper-recorder-transcript {
+  display: none;
+}
+
 .paper-recorder-statusrail {
   display: grid;
   gap: 8px;

@@ -66,7 +66,10 @@ export async function putR2Object(
   if (!env.AUDIO_BUCKET) {
     throw new Error('AUDIO_BUCKET binding is not available');
   }
-  await env.AUDIO_BUCKET.put(key, data, {
+  /** R2 binding rejects unknown-length streams; buffer like the S3 path (see recording-merge chained parts). */
+  const bodyForPut: ArrayBuffer | Uint8Array | string =
+    data instanceof ReadableStream ? await new Response(data).arrayBuffer() : data;
+  await env.AUDIO_BUCKET.put(key, bodyForPut, {
     httpMetadata: options.contentType ? { contentType: options.contentType } : undefined,
   });
 }

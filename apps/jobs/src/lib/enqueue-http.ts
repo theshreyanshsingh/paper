@@ -12,7 +12,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 }
 
 function queueKey(t: string): string {
-  if (t === 'transcription.queued' || t === 'recording.transcription.requested') {
+  if (t === 'transcription.queued' || t === 'recording.transcription.requested' || t === 'recording.part.transcription.queued') {
     return 'paper:queue:transcription';
   }
   if (t === 'embedding.queued') {
@@ -60,6 +60,10 @@ export function startEnqueueHttpServer(port: number, redis: Redis): void {
     console.log(`paper-jobs: enqueued ${ev.type} → ${queueKey(ev.type)}`);
     res.writeHead(202);
     res.end('ok');
+  });
+  srv.on('error', (err) => {
+    // eslint-disable-next-line no-console
+    console.error(`paper-jobs: enqueue HTTP failed to listen on :${port}`, err);
   });
   srv.listen(port, '0.0.0.0', () => {
     // eslint-disable-next-line no-console

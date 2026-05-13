@@ -121,8 +121,8 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 /**
- * Tab capture: if the user closes the tab we were recording, stop the recorder and finalize uploads
- * (same as explicit Stop). Desktop/window capture has no `capturedSourceTabId`, so this does not run.
+ * Recording anchor tab: the captured tab (tab capture) or the tab used to anchor the desktop picker +
+ * Web Speech injection. Closing this tab while recording finalizes uploads (same as explicit Stop).
  */
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (getCaptureState() !== 'capturing') {

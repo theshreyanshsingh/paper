@@ -18,7 +18,6 @@ async function main(): Promise<void> {
   }
 
   const redis = createRedis();
-  const blockingRedis = redis.duplicate();
   try {
     await redis.ping();
   } catch (err) {
@@ -36,6 +35,18 @@ async function main(): Promise<void> {
     throw err;
   }
 
+  /**
+   * `PAPER_JOBS_CONCURRENCY` — number of concurrent BRPOP loops (each holds one blocking Redis
+   * connection). Defaults to 4: enough to parallelize part-STT for long meetings without
+   * starving a 4 GB host. Each loop's peak working set is one R2 chunk buffer + STT API state.
+   */
+  const rawConcurrency = Number(process.env.PAPER_JOBS_CONCURRENCY ?? 4);
+  const concurrency = Math.max(
+    1,
+    Math.min(16, Number.isFinite(rawConcurrency) ? Math.floor(rawConcurrency) : 4)
+  );
+  const blockingClients = Array.from({ length: concurrency }, () => redis.duplicate());
+
   const enqueuePort = process.env.PAPER_ENQUEUE_HTTP_PORT;
   if (enqueuePort) {
     const p = Number(enqueuePort);
@@ -43,18 +54,26 @@ async function main(): Promise<void> {
       startEnqueueHttpServer(p, redis);
     }
   }
-  const registry = createWorkerRegistry({ redis, blockingRedis });
+  const registry = createWorkerRegistry({ redis, blockingClients });
   await registry.start();
   const shutdown = async () => {
     await registry.stop();
-    blockingRedis.disconnect();
+    for (const client of blockingClients) {
+      client.disconnect();
+    }
     await redis.quit();
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
   // eslint-disable-next-line no-console
-  console.log('paper-jobs: workers online (Redis', redisUrl.replace(/:[^:@/]+@/g, ':***@'), ')');
+  console.log(
+    'paper-jobs: workers online',
+    `concurrency=${concurrency}`,
+    '(Redis',
+    redisUrl.replace(/:[^:@/]+@/g, ':***@'),
+    ')'
+  );
 }
 
 void main().catch((err) => {

@@ -1,18 +1,17 @@
 import type { RecordingMode } from '@paper/shared';
 import { MAX_RECORDING_PARTICIPANT_EMAILS } from '@paper/shared';
-import { chooseDesktopStreamId } from '../lib/desktop-pick';
 import { getApiBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
 
 type ActiveRecording = { recordingId: string; recordingPageUrl: string; startedAt: number };
 type OffscreenResponse = { ok: true } | { ok: false; error: string } | undefined;
 export type MeetingCandidate = { id: number; title: string; url: string; score: number };
-type CaptureSource =
-  | { kind: 'tab'; tabId: number; title?: string; url?: string }
-  | { kind: 'desktop' };
 
 let state: 'idle' | 'capturing' = 'idle';
 let active: ActiveRecording | null = null;
-/** Set only for `pickedKind: 'tab'` — closing this tab should stop the recording and finalize. */
+/**
+ * Tab we anchored capture on (tab capture or desktop picker). Closing this tab while recording
+ * finalizes uploads (same as explicit Stop). No raw transcript / browser-speech is collected.
+ */
 let capturedSourceTabId: number | null = null;
 
 export function getCaptureState(): 'idle' | 'capturing' {
@@ -190,8 +189,7 @@ export async function startCaptureWithMode(
     await abortRecording(apiBase, session.accessToken, workspaceId, started.recordingId);
     throw new Error(response?.error ?? 'Offscreen failed to start recording');
   }
-  capturedSourceTabId =
-    pickedKind === 'tab' && typeof pickedTabInfo?.id === 'number' ? pickedTabInfo.id : null;
+  capturedSourceTabId = typeof pickedTabInfo?.id === 'number' ? pickedTabInfo.id : null;
   active = {
     recordingId: started.recordingId,
     recordingPageUrl: started.recordingPageUrl,
@@ -205,6 +203,7 @@ export async function stopCapture(): Promise<void> {
     return;
   }
   const recordingPageUrl = active?.recordingPageUrl;
+
   let errMsg: string | undefined;
   try {
     const response = (await chrome.runtime.sendMessage({

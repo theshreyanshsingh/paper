@@ -30,4 +30,10 @@ export type AgentExecutionContext = {
   openRouterChatModel: string;
   /** Optional client-supplied clock for system prompt */
   clientContext?: AgentClientContext;
+  /**
+   * Optional `ExecutionContext.waitUntil` from the Worker route. Lets us continue D1 writes
+   * (e.g. background chat-title generation) after the SSE response body is closed without
+   * blocking the user-visible stream. Safe to leave undefined for sub-agent runs.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
 };

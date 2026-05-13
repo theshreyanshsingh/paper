@@ -261,13 +261,16 @@ This is the current extension-to-backend path.
 6. Each chunk is uploaded to:
    - `PUT /v1/workspaces/:ws/recordings/:rid/parts/:part`
 7. Worker stores bytes in R2 and part metadata in D1 `recording_parts`
-8. When recording stops, offscreen recorder calls:
+8. **Per part (when enqueue is configured):** Worker LPUSHes `recording.part.transcription.queued` (via `PAPER_ENQUEUE_BASE_URL` → jobs `/enqueue` → Redis). Jobs download **that part only** from R2, OpenRouter STT, and UPSERT `recording_part_stt` (`GET`/`POST` `/v1/internal/recording/:recordingId/part-stt`).
+9. **Browser speech (timed raw text):** before finalize, the extension accumulates Web Speech / tab STT lines, then:
+   - `PUT /v1/workspaces/:ws/recordings/:rid/browser-speech` (small JSON → D1 `browser_speech_raw`), or
+   - `PUT /v1/workspaces/:ws/recordings/:rid/browser-speech-r2` (large / long sessions → R2 `…/browser-speech-raw.json` + D1 `browser_speech_r2_key`)
+10. When recording stops, offscreen recorder calls:
    - `POST /v1/workspaces/:ws/recordings/:rid/finalize`
-9. Worker checks expected part count, marks recording `processing`, and enqueues transcription
-10. Jobs process the transcription event
-11. Jobs write transcript segments back to Worker internal APIs
-12. Worker stores rows in `recording_transcript_segments`
-13. Web page polls for status and transcript rows
+11. Worker checks expected part count, marks recording `processing`, and enqueues `recording.transcription.requested` (**merge phase**)
+12. Jobs load incremental `recording_part_stt` rows (ordered by `part_index`) + browser-speech; build display segments (≈4s windows from part STT; browser-speech + chunk text combined for LLM title/summary); write transcript segments; enqueue embeddings
+13. Jobs call internal `recording/complete-stt`
+14. Web page polls for status and transcript rows
 
 Worker route file:
 
@@ -277,6 +280,11 @@ Related migrations:
 
 - `apps/workers/migrations/0004_recordings.sql`
 - `apps/workers/migrations/0005_recording_transcript_segments.sql`
+- `apps/workers/migrations/0020_browser_speech_raw.sql` (`browser_speech_raw` on `recordings`)
+- `apps/workers/migrations/0021_browser_speech_r2_key.sql` (optional `browser_speech_r2_key` for large captures in R2)
+- `apps/workers/migrations/0022_recording_part_stt.sql` (incremental per-part STT text for merge)
+
+Jobs read raw capture via internal `GET /v1/internal/recording/:recordingId/browser-speech` and per-part STT via `GET /v1/internal/recording/:recordingId/part-stt`.
 
 ## Recording page flow
 
@@ -357,22 +365,27 @@ Important event contracts:
 
 - `packages/shared/src/events/domain.ts`
 
-Relevant recording event:
+Relevant recording events:
 
-- `recording.transcription.requested`
+- `recording.part.transcription.queued` (per uploaded WebM part)
+- `recording.transcription.requested` (finalize / merge)
 
 ### Recording transcription path
 
-Consumer:
+Consumers:
 
-- `apps/jobs/src/consumers/recording-stt.ts`
+- `apps/jobs/src/consumers/recording-part-stt.ts` — one part: R2 GET → OpenRouter STT → internal `POST .../part-stt`
+- `apps/jobs/src/consumers/recording-stt.ts` — finalize: `GET .../part-stt` + `GET .../browser-speech` → segments + LLM → `complete-stt`
 
-Current behavior:
+Behavior (merge job):
 
 1. receive `recording.transcription.requested`
-2. call `transcribeSource({ kind: 'recording', r2Prefix })` — lists `part-*.webm` in R2 (same keys for **audio** and **video** capture), OpenRouter STT per part
-3. for **each** segment: `POST` to Worker `recordings/.../segments`, then LPUSH embedding
-4. call internal `recording/complete-stt` after all segments
+2. load ordered rows from `recording_part_stt` (incremental STT). If none, fall back to browser-speech-only segments when `browser_speech_raw` / R2 ref exists
+3. segment timeline from part indices × ~4s slice duration; LLM title/summary uses **combined** browser-speech text + part STT text
+4. for **each** segment: `POST` to Worker `recordings/.../segments`, then LPUSH embedding
+5. call internal `recording/complete-stt` after all segments
+
+Note: monolithic `transcribeSource({ kind: 'recording', r2Prefix })` (merge-all WebM in jobs) has been removed; multi-part media STT runs incrementally via `recording.part.transcription.queued`.
 
 ### Embedding path
 

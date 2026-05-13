@@ -11,7 +11,7 @@ The codebase is Apache-2.0 licensed — see [LICENSE](LICENSE) and [NOTICE](NOTI
 - `apps/web` — Next.js marketing site + app (`/login`, `/dashboard`, `/w/[workspaceId]`). Production hosting is commonly **Vercel** (see [Deployment](#deployment)).
 - `apps/workers` — Cloudflare Workers API (Hono), SSE transcripts, internal routes. Deploy with **Wrangler**.
 - `apps/jobs` — Redis-backed consumers (STT, embeddings, email, LangGraph). Often run as a **long-lived Docker** or VM process next to Postgres/Redis.
-- `apps/extension` — Chrome MV3 (Meet, Teams, Zoom web). Ship as an unpacked folder or zipped `dist/` for Chrome Web Store / manual install.
+- `apps/extension` — Chrome MV3 (Meet, Teams, Zoom web). Ship unpacked or zip **`apps/extension/dist`**. From **`apps/extension`**, **`bun run dev`** runs **`scripts/watch-all.mjs`** (initial build + parallel **`vite build --watch`** for main and inpage). Production bundles use HTTPS defaults from **`@paper/shared`** and drop stale **`localhost` / `127.0.0.1`** app/API overrides left in **`chrome.storage.local`** so browser login targets production; watch mode opts into keeping loopback overrides via **`VITE_ALLOW_LOOPBACK_APP_STORAGE`**. More: [`docs/extension.md`](docs/extension.md).
 - `packages/shared` — Shared types and contracts (Zod).
 - `apps/workers/migrations` — D1 SQL; apply with `wrangler d1 migrations apply`.
 - `migrations/postgres` — Web auth tables, pgvector, LangGraph checkpoints; run `bun run migrate:pg` with `DATABASE_URL`.
@@ -36,6 +36,10 @@ Local configuration:
 - Deployed Worker secrets (`PAPER_INTERNAL_SECRET`, `PAPER_EXTENSION_JWT_SECRET`, etc.) are set with `wrangler secret put …`.
 
 `bun dev` runs the monorepo via Turbo. Run apps individually when needed: `bun run dev --filter=@paper/web`, `bun run dev --filter=@paper/jobs`, `cd apps/workers && bun run dev`. See `docs/self-hosting.md` for D1 migrations and Worker setup.
+
+**Chrome extension:** ship/load **`apps/extension/dist`** after **`bun run build --filter=@paper/extension`** (or a full monorepo **`bun run build`**). See [`docs/extension.md`](docs/extension.md) for install steps, permissions, and how the web app bridges auth into the extension.
+
+**Recording pipeline:** Workers ingest uploads to **R2** and **D1**; **`apps/jobs`** consumers run transcription (part-level processing and provider hooks) and related queues. Schema additions live under **`apps/workers/migrations/`** — apply remote D1 migrations when deploying. Overview: [`docs/extension-backend-map.md`](docs/extension-backend-map.md).
 
 ## Deployment
 

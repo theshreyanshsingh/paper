@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite build --watch",
+    "dev": "node ./scripts/watch-all.mjs",
     "build": "vite build && vite build -c vite.inpage.config.ts && node ./scripts/verify-manifest.mjs",
     "lint": "eslint src",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -4,7 +4,6 @@ import type { AgentThreadRow } from '@/components/dashboard/agent-threads-contex
 import type { PlusIconHandle } from '@/components/dashboard/icons/plus-icon';
 import { PlusIcon } from '@/components/dashboard/icons/plus-icon';
 import { AnimatePresence, motion } from 'framer-motion';
-import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
@@ -162,86 +161,111 @@ function AgentConversationMenuPanelInner({
     return () => window.removeEventListener('keydown', onKey);
   }, [conversationFullscreen]);
 
+  /**
+   * Open a thread. We bypass `<Link>` here and drive the navigation with the router directly so
+   * the click is not swallowed by the parent dropdown's outside-click handler, the AnimatePresence
+   * exit animation, or a Suspense boundary on the unmount path. The router push is synchronous,
+   * which guarantees the URL changes before the menu starts closing.
+   */
+  const openThread = useCallback(
+    (threadId: string) => {
+      router.push(`/dashboard?thread=${encodeURIComponent(threadId)}`);
+      onNavigate();
+    },
+    [router, onNavigate]
+  );
+
   const conversationItemsDropdown = useMemo(() => {
     return threads.map((t) => {
       const displayTitle = t.title?.trim() ? t.title : 'New chat';
       const active = activeThreadId === t.id;
       return (
         <li key={t.id} className="group/thread relative">
-          <div
-            className={`flex w-full min-w-0 items-stretch rounded-md transition-colors ${active ? 'bg-neutral-100' : 'hover:bg-neutral-50'}`}
+          {/*
+            Full-width clickable row. We use a button + explicit router.push instead of <Link> so
+            navigation isn't dependent on Link's internal click handling, which can race with the
+            menu's exit animation. Right padding leaves room for the 3-dot overlay below.
+          */}
+          <button
+            type="button"
+            className={`block w-full min-w-0 truncate rounded-md py-1.5 pl-2 pr-9 text-left text-xs transition ${
+              active
+                ? 'bg-neutral-100 font-medium text-neutral-900'
+                : 'text-neutral-800 hover:bg-neutral-50'
+            }`}
+            title={displayTitle}
+            onClick={() => openThread(t.id)}
           >
-            <Link
-              href={`/dashboard?thread=${encodeURIComponent(t.id)}`}
-              className={`min-w-0 flex-1 truncate px-2 py-1.5 text-left text-xs transition ${
-                active ? 'font-medium text-neutral-900' : 'text-neutral-800'
-              }`}
-              title={displayTitle}
-              onClick={onNavigate}
+            {displayTitle}
+          </button>
+          {/*
+            3-dot trigger overlays the right edge. `pointer-events-none` while invisible lets taps
+            on that area fall through to the row button — critical on mobile, where there is no
+            hover and the button would otherwise capture every touch on the right of the row.
+          */}
+          <div
+            className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center"
+            data-agent-thread-popover="true"
+          >
+            <button
+              type="button"
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition hover:text-neutral-900 ${
+                active
+                  ? 'text-neutral-600 opacity-100 hover:bg-neutral-200/70'
+                  : 'text-neutral-500 opacity-0 pointer-events-none hover:bg-neutral-200/75 group-hover/thread:opacity-100 group-hover/thread:pointer-events-auto'
+              } focus-visible:opacity-100 focus-visible:pointer-events-auto`}
+              aria-label="Conversation options"
+              aria-expanded={menuOpenId === t.id}
+              aria-haspopup="menu"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setMenuOpenId((id) => (id === t.id ? null : t.id));
+              }}
             >
-              {displayTitle}
-            </Link>
-            <div className="relative flex shrink-0 items-center pr-1" data-agent-thread-popover="true">
-              <button
-                type="button"
-                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition hover:text-neutral-900 ${
-                  active
-                    ? 'text-neutral-600 opacity-100 hover:bg-neutral-200/70'
-                    : 'text-neutral-500 opacity-0 hover:bg-neutral-200/75 group-hover/thread:opacity-100'
-                } focus-visible:opacity-100`}
-                aria-label="Conversation options"
-                aria-expanded={menuOpenId === t.id}
-                aria-haspopup="menu"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setMenuOpenId((id) => (id === t.id ? null : t.id));
-                }}
+              <ThreeDotsGlyph className="h-4 w-4" />
+            </button>
+            {menuOpenId === t.id ? (
+              <ul
+                role="menu"
+                className="absolute right-0 top-full z-[5] mt-0.5 min-w-[10rem] rounded-lg border border-neutral-200 bg-white py-1 text-left shadow-lg"
               >
-                <ThreeDotsGlyph className="h-4 w-4" />
-              </button>
-              {menuOpenId === t.id ? (
-                <ul
-                  role="menu"
-                  className="absolute right-0 top-full z-[5] mt-0.5 min-w-[10rem] rounded-lg border border-neutral-200 bg-white py-1 text-left shadow-lg"
-                >
-                  <li role="none">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="w-full px-3 py-2 text-left text-xs text-neutral-800 hover:bg-neutral-50"
-                      onClick={() => {
-                        setRenameTarget(t);
-                        setRenameDraft(t.title?.trim() ?? '');
-                        setRenameError(null);
-                        setMenuOpenId(null);
-                      }}
-                    >
-                      Rename…
-                    </button>
-                  </li>
-                  <li role="none">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="w-full px-3 py-2 text-left text-xs text-red-700 hover:bg-red-50"
-                      onClick={() => {
-                        setDeleteTarget(t);
-                        setDeleteError(null);
-                        setMenuOpenId(null);
-                      }}
-                    >
-                      Delete…
-                    </button>
-                  </li>
-                </ul>
-              ) : null}
-            </div>
+                <li role="none">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="w-full px-3 py-2 text-left text-xs text-neutral-800 hover:bg-neutral-50"
+                    onClick={() => {
+                      setRenameTarget(t);
+                      setRenameDraft(t.title?.trim() ?? '');
+                      setRenameError(null);
+                      setMenuOpenId(null);
+                    }}
+                  >
+                    Rename…
+                  </button>
+                </li>
+                <li role="none">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="w-full px-3 py-2 text-left text-xs text-red-700 hover:bg-red-50"
+                    onClick={() => {
+                      setDeleteTarget(t);
+                      setDeleteError(null);
+                      setMenuOpenId(null);
+                    }}
+                  >
+                    Delete…
+                  </button>
+                </li>
+              </ul>
+            ) : null}
           </div>
         </li>
       );
     });
-  }, [threads, activeThreadId, menuOpenId, onNavigate]);
+  }, [threads, activeThreadId, menuOpenId, openThread]);
 
   const conversationItemsSheet = useMemo(() => {
     return threads.map((t) => {
@@ -249,39 +273,44 @@ function AgentConversationMenuPanelInner({
       const active = activeThreadId === t.id;
       return (
         <li key={`sheet-${t.id}`} className="group/thread relative border-b border-neutral-100 last:border-b-0">
-          <div className={`flex w-full min-w-0 items-stretch transition-colors ${active ? 'bg-neutral-100' : 'hover:bg-neutral-50'}`}>
-            <Link
-              href={`/dashboard?thread=${encodeURIComponent(t.id)}`}
-              className={`min-w-0 flex-1 truncate px-4 py-3 text-left text-sm transition ${
-                active ? 'font-medium text-neutral-900' : 'text-neutral-800'
-              }`}
-              title={displayTitle}
-              onClick={() => {
-                onNavigate();
-                setConversationFullscreen(false);
+          {/* Full-row tap target with explicit router push (same rationale as the dropdown row). */}
+          <button
+            type="button"
+            className={`block w-full min-w-0 truncate py-3 pl-4 pr-12 text-left text-sm transition ${
+              active
+                ? 'bg-neutral-100 font-medium text-neutral-900'
+                : 'text-neutral-800 hover:bg-neutral-50'
+            }`}
+            title={displayTitle}
+            onClick={() => {
+              openThread(t.id);
+              setConversationFullscreen(false);
+            }}
+          >
+            {displayTitle}
+          </button>
+          <div
+            className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center"
+            data-agent-thread-popover="true"
+          >
+            <button
+              type="button"
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-md transition hover:text-neutral-900 ${
+                active
+                  ? 'text-neutral-600 opacity-100 hover:bg-neutral-200/70'
+                  : 'text-neutral-500 opacity-100 hover:bg-neutral-200/75'
+              } focus-visible:opacity-100`}
+              aria-label="Conversation options"
+              aria-expanded={menuOpenId === t.id}
+              aria-haspopup="menu"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setMenuOpenId((id) => (id === t.id ? null : t.id));
               }}
             >
-              {displayTitle}
-            </Link>
-            <div className="relative flex shrink-0 items-center pr-2" data-agent-thread-popover="true">
-              <button
-                type="button"
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-md transition hover:text-neutral-900 ${
-                  active
-                    ? 'text-neutral-600 opacity-100 hover:bg-neutral-200/70'
-                    : 'text-neutral-500 opacity-0 hover:bg-neutral-200/75 group-hover/thread:opacity-100'
-                } focus-visible:opacity-100`}
-                aria-label="Conversation options"
-                aria-expanded={menuOpenId === t.id}
-                aria-haspopup="menu"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setMenuOpenId((id) => (id === t.id ? null : t.id));
-                }}
-              >
-                <ThreeDotsGlyph className="h-4 w-4" />
-              </button>
+              <ThreeDotsGlyph className="h-4 w-4" />
+            </button>
               {menuOpenId === t.id ? (
                 <ul
                   role="menu"
@@ -319,11 +348,10 @@ function AgentConversationMenuPanelInner({
                 </ul>
               ) : null}
             </div>
-          </div>
         </li>
       );
     });
-  }, [threads, activeThreadId, menuOpenId, onNavigate]);
+  }, [threads, activeThreadId, menuOpenId, openThread]);
 
   return (
     <>

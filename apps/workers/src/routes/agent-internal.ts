@@ -355,7 +355,11 @@ app.post('/threads/seed-branch', requireInternal, async (c) => {
 });
 
 async function pipeAgentTurnToSse(
-  c: { env: PaperBindings; json: (o: unknown, s?: number) => Response },
+  c: {
+    env: PaperBindings;
+    json: (o: unknown, s?: number) => Response;
+    executionCtx?: { waitUntil?: (p: Promise<unknown>) => void };
+  },
   params: {
     workspaceId: string;
     threadId: string;
@@ -375,17 +379,38 @@ async function pipeAgentTurnToSse(
   }
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
-  const row = await getThreadRow(c.env.DB!, params.threadId, params.workspaceId, params.d1UserId);
+
+  /**
+   * Preamble queries are independent: fetch the thread row and the user's chat-model preference
+   * in parallel so the OpenRouter call can start ~1× round-trip earlier than the serial version.
+   */
+  const [row, prefRow] = await Promise.all([
+    getThreadRow(c.env.DB!, params.threadId, params.workspaceId, params.d1UserId),
+    c.env.DB!
+      .prepare('SELECT dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1')
+      .bind(params.d1UserId)
+      .first<{ dashboard_chat_model_id: string | null }>(),
+  ]);
   if (!row) {
+    try {
+      await writer.close();
+    } catch {
+      /* noop */
+    }
     return c.json({ error: 'Thread not found' }, 404);
   }
-  const prefRow = await c.env.DB!
-    .prepare('SELECT dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1')
-    .bind(params.d1UserId)
-    .first<{ dashboard_chat_model_id: string | null }>();
   const openRouterChatModel = resolveOpenRouterChatModel(c.env, prefRow?.dashboard_chat_model_id);
 
   const continuationRevision = row.continuation_revision;
+  /**
+   * `executionCtx.waitUntil` is bound here so background work inside the turn loop (chat-title
+   * generation, post-close persistence) survives after the response body is closed. Hono exposes
+   * it on `c.executionCtx`; we re-bind to keep `this` correct.
+   */
+  const waitUntil =
+    typeof c.executionCtx?.waitUntil === 'function'
+      ? c.executionCtx.waitUntil.bind(c.executionCtx)
+      : undefined;
   const ctx: AgentExecutionContext = {
     env: c.env,
     db: c.env.DB!,
@@ -397,6 +422,7 @@ async function pipeAgentTurnToSse(
     continuationRevision,
     openRouterChatModel,
     clientContext: params.clientContext,
+    waitUntil,
   };
 
   void (async () => {

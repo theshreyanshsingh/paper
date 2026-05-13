@@ -71,7 +71,7 @@ Used by `apps/jobs`.
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Transcript-ready emails. |
 | `PAPER_ENQUEUE_HTTP_PORT` | Optional but required for Worker→Redis enqueue | Starts `POST /enqueue` in jobs; pair with `PAPER_ENQUEUE_BASE_URL` in Worker env. |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | Required in jobs for STT | Same as Worker S3 path: jobs read `part-*.webm` from R2 for transcription. |
-| `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-3.1-pro-preview` (must accept video input for `data:video/webm` URLs where used). |
+| `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-2.5-flash` (must accept video input for `data:video/webm` URLs where used). |
 
 ## Worker Runtime
 
@@ -118,7 +118,11 @@ The Worker runs **locally** (Miniflare). **D1** defaults to **`remote = false`**
 
 **R2:** the Miniflare binding is still “local”; for **real** objects in the `paper` bucket, set **`PAPER_R2_USE_S3_API=1`** and R2 API credentials in the repo-root `.env` (synced to `.dev.vars`). `deploy` uses the real R2 binding.
 
-**`dev:workers:remote` / `dev:workers:local`:** naming aliases; neither passes `wrangler dev --remote` (that flag targets a different, brittle path). `dev:local` uses `wrangler dev --local` (fully local).
+**`dev:workers:local`:** `wrangler dev --local` (fully local stack).
+
+**`dev:workers:remote`:** `wrangler dev` with [`apps/workers/wrangler.contrib.toml`](apps/workers/wrangler.contrib.toml) — **no** `papi.nearzero.dev` custom route, so you do **not** need the `nearzero.dev` zone on your Cloudflare account. The dev server uses a **`*.workers.dev`** URL (printed in the terminal). Point local clients (e.g. extension API base) at that URL if you test against this Worker.
+
+**`dev:workers:edge`:** `wrangler dev --remote` (Worker runs in Cloudflare’s edge preview with production-style routing). Requires your Wrangler login to **control the zone** referenced in [`wrangler.toml`](apps/workers/wrangler.toml) `[[routes]]` (e.g. `nearzero.dev`). If you see “Could not find zone for `nearzero.dev`”, use `dev:workers:remote` instead or log in with an account that has that zone.
 
 **Inspect purely local R2 (when using `dev:workers:local`)**: data under `apps/workers/.wrangler/state/`, or Wrangler R2 object commands with `--local`.
 

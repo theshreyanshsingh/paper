@@ -123,11 +123,14 @@ async function mixSystemAndMic(
   return { out: dest.stream, context: ctx };
 }
 
-type Acquired = { stream: MediaStream; release: () => void };
+type Acquired = {
+  stream: MediaStream;
+  release: () => void;
+};
 
 /**
  * Tab/system capture uses split GUM for reliable tracks. Optionally mix a device **microphone** with
- * system audio so STT can hear the room (see `PAPER_INCLUDE_MIC` in the popup).
+ * system audio for the recording mix (see `PAPER_INCLUDE_MIC` in the popup).
  */
 async function acquireCaptureStream(
   streamId: string,
@@ -166,17 +169,26 @@ async function acquireCaptureStream(
         if (mic.getAudioTracks().length < 1) {
           throw new Error('The microphone is unavailable. Check browser permissions and try again.');
         }
-        return { stream: new MediaStream(mic.getAudioTracks()), release };
+        return {
+          stream: new MediaStream(mic.getAudioTracks()),
+          release,
+        };
       }
       const tabOnly = new MediaStream(tabAT);
       if (!includeMicrophone) {
-        return { stream: new MediaStream([...tabAT]), release };
+        return {
+          stream: new MediaStream([...tabAT]),
+          release,
+        };
       }
       const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
       toStop.push(mic);
       const { out, context } = await mixSystemAndMic(tabOnly, mic);
       mixCtx = context;
-      return { stream: out, release };
+      return {
+        stream: out,
+        release,
+      };
     }
 
     const vStream = await navigator.mediaDevices.getUserMedia(captureSplitConstraints(streamId, 'video', sourceKind));
@@ -206,11 +218,17 @@ async function acquireCaptureStream(
       if (mic.getAudioTracks().length < 1) {
         throw new Error('The microphone is unavailable. Check permissions and try again.');
       }
-      return { stream: new MediaStream([...vTracks, ...mic.getAudioTracks()]), release };
+      return {
+        stream: new MediaStream([...vTracks, ...mic.getAudioTracks()]),
+        release,
+      };
     }
 
     if (!includeMicrophone) {
-      return { stream: new MediaStream([...vTracks, ...tabAT]), release };
+      return {
+        stream: new MediaStream([...vTracks, ...tabAT]),
+        release,
+      };
     }
 
     const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
@@ -222,7 +240,10 @@ async function acquireCaptureStream(
     if (mixedOut.length < 1) {
       throw new Error('Could not mix system and microphone audio.');
     }
-    return { stream: new MediaStream([...vTracks, mixedOut[0]!]), release };
+    return {
+      stream: new MediaStream([...vTracks, mixedOut[0]!]),
+      release,
+    };
   } catch (e) {
     release();
     throw e;
@@ -442,8 +463,9 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     })();
   };
 
+  const startedAt = Date.now();
+  handle.mediaStartedAtMs = startedAt;
   rec.start(CHUNK_MS);
-  handle.mediaStartedAtMs = Date.now();
 }
 
 /**

@@ -23,7 +23,7 @@ export default async function WorkspaceHome({ params }: Props) {
       scope: 'mine',
     }).catch((error) => {
       console.error('[meetings] recording list (mine) failed', error);
-      return { recordings: [], nextCursor: null };
+      return { recordings: [], nextCursor: null, totalCount: 0 };
     }),
     listWorkspaceRecordingsPage({
       webUserId: session.user.id,
@@ -32,7 +32,7 @@ export default async function WorkspaceHome({ params }: Props) {
       scope: 'shared',
     }).catch((error) => {
       console.error('[meetings] recording list (shared) failed', error);
-      return { recordings: [], nextCursor: null };
+      return { recordings: [], nextCursor: null, totalCount: 0 };
     }),
   ]);
 
@@ -43,8 +43,10 @@ export default async function WorkspaceHome({ params }: Props) {
       workspaceId={workspaceId}
       initialMineRecordings={minePage.recordings}
       initialMineNextCursor={minePage.nextCursor}
+      initialMineTotalCount={minePage.totalCount}
       initialSharedRecordings={sharedPage.recordings}
       initialSharedNextCursor={sharedPage.nextCursor}
+      initialSharedTotalCount={sharedPage.totalCount}
       hostDisplayName={hostDisplayName}
       hostEmail={email}
     />

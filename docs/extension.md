@@ -33,7 +33,7 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 
 ## First-run flow
 
-1. **Origins** — Defaults are **production** in `@paper/shared` (`https://paper.nearzero.dev` / `https://papi.nearzero.dev`). For local dev, set `paper:appBaseUrlV1` and `paper:apiBaseUrlV1` in extension storage (or load a dev build that changes the shared defaults) and ensure `externally_connectable` includes your dev origin.
+1. **Origins** — Repo defaults target **local dev**: `http://localhost:3000` (web) and `http://127.0.0.1:8787` (Worker) via `@paper/shared` (`PAPER_DEFAULT_APP_BASE` / `PAPER_DEFAULT_API_BASE`). `manifest.json` `externally_connectable` lists **`http://localhost:3000/*`** and **`http://127.0.0.1:3000/*`**. For production, change those constants + manifest + rebuild (or rely on previously saved extension storage URLs).
 2. **Sign in** — Click **Continue in your browser**. The extension opens the normal web `/login` flow and receives a short-lived extension token through `/extension/connect`.
 3. **Recording mode** — Choose **audio only** or **video + audio**.
 4. **Start capture** — Pick a detected meeting tab (uses `tabCapture`) or choose another tab/window/screen through Chrome’s native picker (uses `desktopCapture`). Chunks upload directly to the Worker, which stores media in R2 and progress in D1.
@@ -41,7 +41,7 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 
 ## Permissions
 
-`manifest.json` includes `http://localhost:3000/*` and `http://127.0.0.1:3000/*` plus **`https://paper.nearzero.dev/*`** in `externally_connectable` for the token bridge. Change these origins if your production web hostname differs.
+`manifest.json` lists **`http://localhost:3000/*`** and **`http://127.0.0.1:3000/*`** under `externally_connectable` for the token bridge. Add your production `https://…` origin before shipping a build that targets prod.
 
 ## Architecture (how it fits the backend)
 

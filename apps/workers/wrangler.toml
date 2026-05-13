@@ -15,6 +15,11 @@ custom_domain = true
 [observability]
 enabled = true
 
+# Co-locate the isolate near its dominant outbound destinations (OpenRouter + D1) so agent SSE
+# preamble + streaming round-trips are not bottlenecked by the user's geographic edge.
+[placement]
+mode = "smart"
+
 # For production, replace `database_id` with the value from `npx wrangler d1 create Paper`.
 [[d1_databases]]
 binding = "DB"

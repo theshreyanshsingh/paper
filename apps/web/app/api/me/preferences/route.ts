@@ -1,6 +1,6 @@
 import { auth } from '@/auth';
 import { fetchUserPreferences, saveUserPreferences } from '@/lib/workspace-api';
-import { isAllowedDashboardChatModelId } from '@paper/shared';
+import { coerceDashboardChatModelId, isAllowedDashboardChatModelId } from '@paper/shared';
 import { NextResponse } from 'next/server';
 
 export async function GET(): Promise<NextResponse> {
@@ -54,9 +54,11 @@ export async function PATCH(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: 'No preference fields supplied' }, { status: 400 });
   }
   if (dashboardChatModelId != null && dashboardChatModelId.trim()) {
-    if (!isAllowedDashboardChatModelId(dashboardChatModelId.trim())) {
+    const normalized = coerceDashboardChatModelId(dashboardChatModelId.trim());
+    if (!isAllowedDashboardChatModelId(normalized)) {
       return NextResponse.json({ error: 'Invalid dashboard chat model' }, { status: 400 });
     }
+    dashboardChatModelId = normalized;
   }
   try {
     await saveUserPreferences({

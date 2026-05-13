@@ -2,8 +2,9 @@
 
 import type { KnowledgeDocumentRow } from '@/lib/workspace-api';
 import {
-  DEFAULT_DASHBOARD_CHAT_MODEL_ID,
+  type DashboardChatModelId,
   DASHBOARD_CHAT_MODEL_OPTIONS,
+  resolveStoredDashboardChatModelId,
 } from '@paper/shared';
 import {
   coercePopupSttModelId,
@@ -184,8 +185,8 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
   const [popupModelId, setPopupModelId] = useState(() =>
     coercePopupSttModelId(props.initialPopupModelId)
   );
-  const [dashboardModelId, setDashboardModelId] = useState(
-    props.initialDashboardModelId ?? DEFAULT_DASHBOARD_CHAT_MODEL_ID
+  const [dashboardModelId, setDashboardModelId] = useState<DashboardChatModelId>(() =>
+    resolveStoredDashboardChatModelId(props.initialDashboardModelId)
   );
   const [askFollowUps, setAskFollowUps] = useState(true);
   const [modelsSaving, setModelsSaving] = useState(false);
@@ -194,6 +195,14 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
   useEffect(() => {
     setAskFollowUps(readFollowUpsEnabled());
   }, []);
+
+  useEffect(() => {
+    setPopupModelId(coercePopupSttModelId(props.initialPopupModelId));
+  }, [props.initialPopupModelId]);
+
+  useEffect(() => {
+    setDashboardModelId(resolveStoredDashboardChatModelId(props.initialDashboardModelId));
+  }, [props.initialDashboardModelId]);
 
   const persistModels = useCallback(async (popup: string, dashboard: string) => {
     setModelsSaving(true);
@@ -279,7 +288,7 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
               value={dashboardModelId}
               disabled={modelsSaving}
               onChange={(e) => {
-                const v = e.target.value;
+                const v = e.target.value as DashboardChatModelId;
                 setDashboardModelId(v);
                 void persistModels(popupModelId, v);
               }}

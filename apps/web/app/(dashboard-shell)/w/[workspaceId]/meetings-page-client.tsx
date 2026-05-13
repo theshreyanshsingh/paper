@@ -51,8 +51,10 @@ type Props = {
   workspaceId: string;
   initialMineRecordings: RecordingListItem[];
   initialMineNextCursor: RecordingListCursor | null;
+  initialMineTotalCount: number;
   initialSharedRecordings: RecordingListItem[];
   initialSharedNextCursor: RecordingListCursor | null;
+  initialSharedTotalCount: number;
   hostDisplayName: string;
   hostEmail: string;
 };
@@ -328,16 +330,20 @@ export function MeetingsPageClient(props: Props) {
     workspaceId,
     initialMineRecordings,
     initialMineNextCursor,
+    initialMineTotalCount,
     initialSharedRecordings,
     initialSharedNextCursor,
+    initialSharedTotalCount,
     hostDisplayName,
     hostEmail,
   } = props;
   const [meetingsTab, setMeetingsTab] = useState<MeetingsTab>('mine');
   const [mineRecordings, setMineRecordings] = useState<RecordingListItem[]>(initialMineRecordings);
   const [mineNextCursor, setMineNextCursor] = useState<RecordingListCursor | null>(initialMineNextCursor);
+  const [mineTotalCount, setMineTotalCount] = useState<number>(initialMineTotalCount);
   const [sharedRecordings, setSharedRecordings] = useState<RecordingListItem[]>(initialSharedRecordings);
   const [sharedNextCursor, setSharedNextCursor] = useState<RecordingListCursor | null>(initialSharedNextCursor);
+  const [sharedTotalCount, setSharedTotalCount] = useState<number>(initialSharedTotalCount);
   const [loadingMore, setLoadingMore] = useState(false);
   const { debouncedRecordingSearch, setFiltersAnchorEl } = useMeetingsRecordingSearch();
   const recordings = meetingsTab === 'mine' ? mineRecordings : sharedRecordings;
@@ -440,8 +446,10 @@ export function MeetingsPageClient(props: Props) {
       if (!res.ok) return;
       if (meetingsTab === 'mine') {
         setMineRecordings((prev) => prev.filter((r) => r.id !== rec.id));
+        setMineTotalCount((n) => Math.max(0, n - 1));
       } else {
         setSharedRecordings((prev) => prev.filter((r) => r.id !== rec.id));
+        setSharedTotalCount((n) => Math.max(0, n - 1));
       }
       setDeleteConfirmRecording(null);
     } finally {
@@ -475,9 +483,18 @@ export function MeetingsPageClient(props: Props) {
   useEffect(() => {
     setMineRecordings(initialMineRecordings);
     setMineNextCursor(initialMineNextCursor);
+    setMineTotalCount(initialMineTotalCount);
     setSharedRecordings(initialSharedRecordings);
     setSharedNextCursor(initialSharedNextCursor);
-  }, [initialMineRecordings, initialMineNextCursor, initialSharedRecordings, initialSharedNextCursor]);
+    setSharedTotalCount(initialSharedTotalCount);
+  }, [
+    initialMineRecordings,
+    initialMineNextCursor,
+    initialMineTotalCount,
+    initialSharedRecordings,
+    initialSharedNextCursor,
+    initialSharedTotalCount,
+  ]);
 
   useEffect(() => {
     if (skipSearchSyncRef.current) {
@@ -509,12 +526,15 @@ export function MeetingsPageClient(props: Props) {
         const jm = (await rm.json()) as {
           recordings: RecordingListItem[];
           nextCursor: RecordingListCursor | null;
+          totalCount?: number;
         };
         const js = (await rs.json()) as typeof jm;
         setMineRecordings(jm.recordings);
         setMineNextCursor(jm.nextCursor);
+        if (typeof jm.totalCount === 'number') setMineTotalCount(jm.totalCount);
         setSharedRecordings(js.recordings);
         setSharedNextCursor(js.nextCursor);
+        if (typeof js.totalCount === 'number') setSharedTotalCount(js.totalCount);
       } catch {
         /* ignore */
       }
@@ -545,13 +565,16 @@ export function MeetingsPageClient(props: Props) {
       const data = (await res.json()) as {
         recordings: RecordingListItem[];
         nextCursor: RecordingListCursor | null;
+        totalCount?: number;
       };
       if (scope === 'mine') {
         setMineRecordings((prev) => mergeRecordingsById(prev, data.recordings));
         setMineNextCursor(data.nextCursor);
+        if (typeof data.totalCount === 'number') setMineTotalCount(data.totalCount);
       } else {
         setSharedRecordings((prev) => mergeRecordingsById(prev, data.recordings));
         setSharedNextCursor(data.nextCursor);
+        if (typeof data.totalCount === 'number') setSharedTotalCount(data.totalCount);
       }
     } finally {
       setLoadingMore(false);
@@ -573,7 +596,16 @@ export function MeetingsPageClient(props: Props) {
     return () => obs.disconnect();
   }, [meetingsTab, mineNextCursor, sharedNextCursor, loadingMore, loadMoreActiveScope]);
 
-  const recordingCountLabel = `${filteredRecordings.length} Recording${filteredRecordings.length === 1 ? '' : 's'}`;
+  /**
+   * Recording count label is intentionally hidden in the header (see render below).
+   * The state + server `totalCount` plumbing is kept so we can resurrect the label with a
+   * single line change once we settle on the right wording for the filtered case.
+   */
+  // const activeTotalCount = meetingsTab === 'mine' ? mineTotalCount : sharedTotalCount;
+  // const displayedCount = hasActiveFilters ? filteredRecordings.length : activeTotalCount;
+  // const recordingCountLabel = `${displayedCount} Recording${displayedCount === 1 ? '' : 's'}`;
+  void mineTotalCount;
+  void sharedTotalCount;
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col">
@@ -600,7 +632,8 @@ export function MeetingsPageClient(props: Props) {
             </button>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <span className="text-xs tabular-nums text-neutral-600">{recordingCountLabel}</span>
+            {/* Recording count hidden by request — keep filters control as the only header chrome. */}
+            {/* <span className="text-xs tabular-nums text-neutral-600">{recordingCountLabel}</span> */}
             <div ref={wireFiltersRef} className="relative shrink-0">
             <button
               type="button"

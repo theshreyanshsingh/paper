@@ -1,4 +1,8 @@
-/** Background ↔ popup / content message types (string literals for MV3). */
+/**
+ * Background ↔ popup / content message types (string literals for MV3). The extension does **not**
+ * collect transcript text in the browser — STT is owned by `apps/jobs` (per-part WebM STT via
+ * OpenRouter). Web Speech / `SpeechRecognition` paths have been removed.
+ */
 export const PAPER_MESSAGE = {
   SET_RECORDING_MODE: 'PAPER_SET_RECORDING_MODE',
   /** Open the web app login and `/extension/connect` in a new tab. */

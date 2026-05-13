@@ -6,7 +6,7 @@ import {
   MAX_TOOL_OUTPUT_CHARS,
   type AgentExecutionContext,
 } from '../context';
-import { sseJsonEnvelope } from '../stream/sse';
+import { sseHeartbeat, sseJsonEnvelope, sseJsonFrame } from '../stream/sse';
 import { AGENT_CHAT_SYSTEM_PROMPT, buildEffectiveSystemPrompt } from '../agent-system';
 import { maybeGenerateAgentThreadTitleAfterFirstMessage } from '../generate-chat-title';
 import {
@@ -16,7 +16,6 @@ import {
   insertToolJson,
   insertUserMessage,
   maxCommittedStreamSeq,
-  nextStreamSeq,
   setThreadStatus,
 } from '../store';
 import { loadOpenAiMessagesForModel, buildThreadMeetingScopeSupplement } from '../hydrate-chat-messages';
@@ -59,29 +58,105 @@ function previewForWireToolResult(toolName: string, rawResult: string): string {
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const DELEGATE_SUB_TURNS = 4;
-/** Batch streamed assistant tokens so we don't await a D1 write per chunk (that serializes the whole OpenRouter stream). */
+/** Batch streamed assistant tokens — kept small for snappy UI now that flushes are D1-free. */
 const ASSISTANT_DELTA_FLUSH_CHARS = 384;
 const ASSISTANT_DELTA_FLUSH_MS = 85;
+/** Heartbeat cadence during TTFT / tool execution so intermediate proxies don't perceive idle. */
+const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+const SSE_HEARTBEAT_TICK_MS = 5_000;
 
 function trimOut(s: string): string {
   if (s.length <= MAX_TOOL_OUTPUT_CHARS) return s;
   return `${s.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n...[truncated]`;
 }
 
-async function persistEmit(
-  db: PaperBindings['DB'],
-  threadId: string,
-  now: number,
-  payload: AgentWirePayload,
-  writer: WritableStreamDefaultWriter<Uint8Array> | null
-): Promise<void> {
-  const seq = await nextStreamSeq(db, threadId);
-  const persistPromise = insertStreamEvent(db, threadId, seq, payload, now);
-  if (writer) {
-    await sseJsonEnvelope(writer, JSON.stringify({ seq, threadId, event: payload }), persistPromise);
-  } else {
-    await persistPromise;
-  }
+/**
+ * Per-run streaming emitter. `seq` is allocated from an in-memory counter (seeded once from
+ * D1 via `maxCommittedStreamSeq` at run start), avoiding a `SELECT MAX(seq)` round-trip per
+ * event. `assistant_delta` chunks are wire-only — they're not persisted to `agent_stream_events`
+ * because the final `assistant_message` (also persisted) carries the full text used for replay /
+ * UI hydration.
+ */
+type StreamEmitter = {
+  emit: (payload: AgentWirePayload) => Promise<void>;
+  /** Used by the heartbeat tick to decide whether the stream is idle long enough to ping. */
+  getLastSseWriteAt: () => number;
+  /** Heartbeat path bumps this on its own writes so it doesn't re-fire immediately. */
+  bumpLastSseWriteAt: () => void;
+  isClosed: () => boolean;
+  markClosed: () => void;
+};
+
+function createStreamEmitter(deps: {
+  db: PaperBindings['DB'];
+  threadId: string;
+  writer: WritableStreamDefaultWriter<Uint8Array> | null;
+  initialSeq: number;
+  nowSec: () => number;
+  waitUntil?: (p: Promise<unknown>) => void;
+}): StreamEmitter {
+  let seqCounter = deps.initialSeq;
+  let closed = false;
+  let lastSseWriteAt = Date.now();
+  const threadId = deps.threadId;
+
+  const bumpLastSseWriteAt = (): void => {
+    lastSseWriteAt = Date.now();
+  };
+
+  return {
+    isClosed: () => closed,
+    markClosed: () => {
+      closed = true;
+    },
+    getLastSseWriteAt: () => lastSseWriteAt,
+    bumpLastSseWriteAt,
+    emit: async (payload: AgentWirePayload): Promise<void> => {
+      seqCounter += 1;
+      const seq = seqCounter;
+      const isDelta = payload.kind === 'assistant_delta';
+
+      if (isDelta) {
+        if (!deps.writer || closed) return;
+        try {
+          await sseJsonFrame(deps.writer, JSON.stringify({ seq, threadId, event: payload }));
+          bumpLastSseWriteAt();
+        } catch {
+          closed = true;
+        }
+        return;
+      }
+
+      const now = deps.nowSec();
+      if (!deps.writer || closed) {
+        try {
+          await insertStreamEvent(deps.db, threadId, seq, payload, now);
+        } catch (err) {
+          console.error('[agent-stream] persist (post-close) failed', err);
+        }
+        return;
+      }
+
+      const persistPromise = insertStreamEvent(deps.db, threadId, seq, payload, now).catch(
+        (err) => {
+          console.error('[agent-stream] persist failed', err);
+        }
+      );
+      try {
+        await sseJsonEnvelope(
+          deps.writer,
+          JSON.stringify({ seq, threadId, event: payload }),
+          persistPromise as Promise<void>
+        );
+        bumpLastSseWriteAt();
+      } catch {
+        closed = true;
+        if (deps.waitUntil) {
+          deps.waitUntil(persistPromise);
+        }
+      }
+    },
+  };
 }
 
 function providerToolsDefs(tools: WorkerTool[]): Array<Record<string, unknown>> {
@@ -160,7 +235,32 @@ export async function runAgentTurnLoop(
 
   const writer = opts.sseWriter ?? null;
   const nowSec = (): number => Math.floor(Date.now() / 1000);
-  let now = nowSec();
+
+  /**
+   * Seed the in-memory seq counter from D1 once. Subsequent emits allocate seq locally so
+   * the hot streaming path never pays a `SELECT MAX(seq)` round-trip per event.
+   */
+  const initialSeq = await maxCommittedStreamSeq(opts.ctx.db, opts.ctx.threadId);
+  const emitter = createStreamEmitter({
+    db: opts.ctx.db,
+    threadId: opts.ctx.threadId,
+    writer,
+    initialSeq,
+    nowSec,
+    waitUntil: opts.ctx.waitUntil,
+  });
+  const emit = emitter.emit;
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  if (writer) {
+    heartbeatTimer = setInterval(() => {
+      if (emitter.isClosed()) return;
+      if (Date.now() - emitter.getLastSseWriteAt() < SSE_HEARTBEAT_INTERVAL_MS) return;
+      sseHeartbeat(writer)
+        .then(() => emitter.bumpLastSseWriteAt())
+        .catch(() => emitter.markClosed());
+    }, SSE_HEARTBEAT_TICK_MS);
+  }
 
   const runDelegated = async (task: string): Promise<string> => {
     if (opts.ctx.depth >= DEFAULT_MAX_AGENT_DEPTH) {
@@ -183,6 +283,8 @@ export async function runAgentTurnLoop(
       depth: opts.ctx.depth + 1,
       parentThreadId: opts.ctx.threadId,
       clientContext: undefined,
+      // Sub-agents run inside the parent's request lifetime; they don't get their own waitUntil.
+      waitUntil: undefined,
     };
     const sub = await runAgentTurnLoop({
       ctx: childCtx,
@@ -205,26 +307,29 @@ export async function runAgentTurnLoop(
     enableWebSearch: opts.ctx.clientContext?.deepResearch === true,
   });
 
-  const persistLocal = async (payload: AgentWirePayload) =>
-    persistEmit(opts.ctx.db, opts.ctx.threadId, now, payload, writer);
-
-  const persistInterrupted = async (
-    recoverable: boolean,
-    reason?: string
-  ): Promise<void> => {
-    const lastSeq = await maxCommittedStreamSeq(opts.ctx.db, opts.ctx.threadId);
+  const emitInterrupted = async (recoverable: boolean, reason?: string): Promise<void> => {
+    /**
+     * Use the in-memory counter's current high-water mark for `lastSeq` so the client can resume
+     * via `GET /threads/:tid/stream?afterSeq=<lastSeq>`. We don't round-trip D1 here because the
+     * persisted `seq` for non-delta events matches the wire `seq` exactly.
+     */
     const payload: AgentWirePayload = {
       kind: 'interrupted',
       recoverable,
       reason,
-      ...(lastSeq > 0 ? { lastSeq } : {}),
     };
-    await persistLocal(payload);
+    await emit(payload);
   };
 
   try {
-    await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'running', null, now);
+    /**
+     * Status flip + user-message insert are durability prerequisites for replay. They run
+     * sequentially because the title generator (below) reads the inserted row's sort_key.
+     */
+    await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'running', null, nowSec());
 
+    let shouldGenerateTitleInBackground = false;
+    let titleSeed = '';
     if (opts.userMessageToAppend) {
       const inserted = await insertUserMessage(
         opts.ctx.db,
@@ -239,41 +344,54 @@ export async function runAgentTurnLoop(
             : {}),
         },
         opts.userMessageToAppend.clientMessageId,
-        now
+        nowSec()
       );
       if (
         opts.ctx.depth === 0 &&
         !inserted.duplicate &&
         inserted.sortKey === 0
       ) {
+        shouldGenerateTitleInBackground = true;
+        titleSeed =
+          opts.userMessageToAppend.text.trim().slice(0, 280) ||
+          (opts.userMessageToAppend.attachments?.[0]?.fileName?.trim().slice(0, 280) ?? '');
+        if (!titleSeed.trim() && opts.userMessageToAppend.recordingIds?.length) {
+          const rid = opts.userMessageToAppend.recordingIds[0]!.trim();
+          const rt = await opts.ctx.db
+            .prepare(`SELECT title FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
+            .bind(rid, opts.ctx.workspaceId)
+            .first<{ title: string | null }>();
+          titleSeed =
+            (typeof rt?.title === 'string' && rt.title.trim()
+              ? rt.title.trim()
+              : 'Attached meeting'
+            ).slice(0, 280);
+        }
+      }
+    }
+
+    /**
+     * Title generation is a full OpenRouter round-trip (~1–3 s on production). Fire it in the
+     * background so the user-visible chat stream starts immediately; the persisted `agent_threads.title`
+     * UPDATE inside `maybeGenerateAgentThreadTitleAfterFirstMessage` survives the response close,
+     * and the `thread_title` wire event is emitted whenever the call resolves (best effort).
+     */
+    if (shouldGenerateTitleInBackground) {
+      const titlePromise = (async () => {
         try {
-          let titleSeed =
-            opts.userMessageToAppend.text.trim().slice(0, 280) ||
-            (opts.userMessageToAppend.attachments?.[0]?.fileName?.trim().slice(0, 280) ??
-              '');
-          if (!titleSeed.trim() && opts.userMessageToAppend.recordingIds?.length) {
-            const rid = opts.userMessageToAppend.recordingIds[0]!.trim();
-            const rt = await opts.ctx.db
-              .prepare(`SELECT title FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-              .bind(rid, opts.ctx.workspaceId)
-              .first<{ title: string | null }>();
-            titleSeed =
-              (typeof rt?.title === 'string' && rt.title.trim()
-                ? rt.title.trim()
-                : 'Attached meeting'
-              ).slice(0, 280);
-          }
           const generatedTitle = await maybeGenerateAgentThreadTitleAfterFirstMessage(
             opts.ctx,
             titleSeed || 'Attachments'
           );
-          if (generatedTitle) {
-            now = nowSec();
-            await persistLocal({ kind: 'thread_title', title: generatedTitle });
+          if (generatedTitle && !emitter.isClosed()) {
+            await emit({ kind: 'thread_title', title: generatedTitle });
           }
         } catch (err) {
           console.error('[agent-chat-title]', err);
         }
+      })();
+      if (opts.ctx.waitUntil) {
+        opts.ctx.waitUntil(titlePromise);
       }
     }
 
@@ -284,41 +402,46 @@ export async function runAgentTurnLoop(
     let turn = 0;
     let lastPreview = '';
 
+    /**
+     * Hydrate the full chat history (incl. attached meeting transcripts + R2 attachments) **once**
+     * for this run, then mutate locally as we append assistant + tool messages between turns.
+     * Avoids re-fetching the entire 220 KB-per-meeting transcript blob on every tool loop.
+     */
+    const hydratedHistory = await loadOpenAiMessagesForModel(
+      opts.ctx.db,
+      opts.ctx.env,
+      opts.ctx.workspaceId,
+      opts.ctx.d1UserId,
+      opts.ctx.threadId
+    );
+    const threadScope = await buildThreadMeetingScopeSupplement(
+      opts.ctx.db,
+      opts.ctx.workspaceId,
+      opts.ctx.threadId
+    );
+    const systemContent = buildEffectiveSystemPrompt(
+      AGENT_CHAT_SYSTEM_PROMPT + (threadScope.trim() ? `\n\n${threadScope.trimEnd()}` : ''),
+      opts.ctx.clientContext
+    );
+
     for (;;) {
       if (opts.ctx.signal?.aborted) {
-        await persistInterrupted(true, 'aborted');
+        await emitInterrupted(true, 'aborted');
         await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', null, nowSec());
         return { ok: false, recoverable: true };
       }
 
       turn += 1;
       if (turn > maxTurns) {
-        await persistLocal({ kind: 'error', code: 'max_turns', message: `Stopped after ${maxTurns} model turns.` });
-        await persistLocal({ kind: 'done', completed: false });
+        await emit({ kind: 'error', code: 'max_turns', message: `Stopped after ${maxTurns} model turns.` });
+        await emit({ kind: 'done', completed: false });
         await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', 'max_turns', nowSec());
         return { ok: false, error: 'max_turns', recoverable: true, lastAssistantPreview: lastPreview };
       }
 
-      now = nowSec();
-      const history = await loadOpenAiMessagesForModel(
-        opts.ctx.db,
-        opts.ctx.env,
-        opts.ctx.workspaceId,
-        opts.ctx.d1UserId,
-        opts.ctx.threadId
-      );
-      const threadScope = await buildThreadMeetingScopeSupplement(
-        opts.ctx.db,
-        opts.ctx.workspaceId,
-        opts.ctx.threadId
-      );
-      const systemContent = buildEffectiveSystemPrompt(
-        AGENT_CHAT_SYSTEM_PROMPT + (threadScope.trim() ? `\n\n${threadScope.trimEnd()}` : ''),
-        opts.ctx.clientContext
-      );
       const chatMessages: Array<Record<string, unknown>> = [
         { role: 'system', content: systemContent },
-        ...history,
+        ...hydratedHistory,
       ];
 
       const resp = await invokeModelStream({
@@ -332,8 +455,8 @@ export async function runAgentTurnLoop(
 
       if (!resp.ok || !resp.body) {
         const t = resp.ok ? '(no stream body)' : await resp.text().catch(() => '?');
-        await persistLocal({ kind: 'error', code: 'openrouter_http', message: t.slice(0, 2048) });
-        await persistInterrupted(true, 'openrouter');
+        await emit({ kind: 'error', code: 'openrouter_http', message: t.slice(0, 2048) });
+        await emitInterrupted(true, 'openrouter');
         await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'error', `openrouter:${t.slice(0, 900)}`, nowSec());
         return { ok: false, recoverable: true, error: t };
       }
@@ -348,7 +471,7 @@ export async function runAgentTurnLoop(
         const chunk = deltaBuf;
         deltaBuf = '';
         lastDeltaFlushAt = Date.now();
-        await persistLocal({ kind: 'assistant_delta', text: chunk });
+        await emit({ kind: 'assistant_delta', text: chunk });
       };
 
       try {
@@ -372,12 +495,11 @@ export async function runAgentTurnLoop(
         await flushAssistantDeltas();
       } catch (streamErr) {
         const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
-        await persistInterrupted(true, msg);
+        await emitInterrupted(true, msg);
         await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', msg, nowSec());
         return { ok: false, recoverable: true };
       }
 
-      now = nowSec();
       const toolCallsResolved = finalizeToolsFromAccumulator(toolPieces);
 
       if (toolCallsResolved.length > 0) {
@@ -386,14 +508,14 @@ export async function runAgentTurnLoop(
           const tn = tc.function?.name ?? 'unknown';
           if (tn === 'paper_web_search') {
             const wire = extractWebSearchToolWire(tc.function?.arguments);
-            await persistLocal({
+            await emit({
               kind: 'tool_start',
               toolCallId: tc.id,
               toolName: tn,
               ...wire,
             });
           } else {
-            await persistLocal({
+            await emit({
               kind: 'tool_start',
               toolCallId: tc.id,
               toolName: tn,
@@ -406,6 +528,13 @@ export async function runAgentTurnLoop(
           tool_calls: asTools,
         }, nowSec());
 
+        /** Mirror the persisted assistant turn into the local history cache. */
+        hydratedHistory.push(
+          accText.length > 0
+            ? { role: 'assistant', content: [{ type: 'text', text: accText }], tool_calls: asTools }
+            : { role: 'assistant', content: null, tool_calls: asTools }
+        );
+
         const tcLite = asTools.map((t) => ({
           id: t.id,
           name: t.function!.name,
@@ -415,32 +544,42 @@ export async function runAgentTurnLoop(
         const toolOut = await runToolCallsPartitioned(opts.ctx, tcLite, tools);
 
         for (const tc of tcLite) {
-          await persistLocal({ kind: 'tool_end', toolCallId: tc.id, toolName: tc.name });
+          await emit({ kind: 'tool_end', toolCallId: tc.id, toolName: tc.name });
         }
         for (const o of toolOut) {
-          await persistLocal({
+          await emit({
             kind: 'tool_result',
             toolCallId: o.toolCallId,
             toolName: o.name,
             resultPreview: previewForWireToolResult(o.name, o.result),
             isError: o.result.includes('<tool_use_error>'),
           });
-          await insertToolJson(opts.ctx.db, opts.ctx.threadId, o.toolCallId, trimOut(o.result), nowSec());
+          const trimmedResult = trimOut(o.result);
+          await insertToolJson(opts.ctx.db, opts.ctx.threadId, o.toolCallId, trimmedResult, nowSec());
+          hydratedHistory.push({
+            role: 'tool',
+            tool_call_id: o.toolCallId,
+            content: trimmedResult,
+          });
         }
         continue;
       }
 
       await insertAssistantJson(opts.ctx.db, opts.ctx.threadId, { text: accText }, nowSec());
-      await persistLocal({ kind: 'assistant_message', text: accText });
-      await persistLocal({ kind: 'done', completed: true });
+      hydratedHistory.push({ role: 'assistant', content: accText });
+      await emit({ kind: 'assistant_message', text: accText });
+      await emit({ kind: 'done', completed: true });
       await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'completed', null, nowSec());
       return { ok: true, lastAssistantPreview: accText.slice(0, 4000) };
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    now = nowSec();
-    await persistInterrupted(true, msg);
+    await emitInterrupted(true, msg);
     await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', msg, nowSec());
     return { ok: false, recoverable: true, error: msg };
+  } finally {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+    }
   }
 }

@@ -54,12 +54,15 @@ export async function transcribeWebmWithOpenRouter(
   const model =
     opts?.model?.trim() ||
     process.env.OPENROUTER_STT_MODEL?.trim() ||
-    'google/gemini-3.1-pro-preview';
+    'google/gemini-2.5-flash';
   if (buf.byteLength < 1) {
     return '';
   }
   const b64 = buf.toString('base64');
   const hasVideo = webmBufferHasVideoTrack(buf);
+  // eslint-disable-next-line no-console
+  console.log('[stt] OpenRouter request', { model, bytes: buf.byteLength, hasVideo, b64Mib: (b64.length / (1024 * 1024)).toFixed(2) });
+  const t0 = Date.now();
   const content: ChatContent = hasVideo
     ? [
         { type: 'text', text: transcribeText },
@@ -78,10 +81,13 @@ export async function transcribeWebmWithOpenRouter(
       messages: [{ role: 'user' as const, content }],
     }),
   });
+  // eslint-disable-next-line no-console
+  console.log('[stt] OpenRouter response', { ms: Date.now() - t0, status: res.status, ok: res.ok });
   if (!res.ok) {
     const t = await res.text();
     // Rare: heuristics miss video codec string; last resort for 400 is video_url + audio/* mime.
     if (res.status === 400 && !hasVideo) {
+      const tRetry = Date.now();
       const retry = await fetch(`${getOpenRouterBaseUrl()}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
@@ -98,6 +104,8 @@ export async function transcribeWebmWithOpenRouter(
           ],
         }),
       });
+      // eslint-disable-next-line no-console
+      console.log('[stt] OpenRouter retry (audio webm as video_url)', { ms: Date.now() - tRetry, status: retry.status });
       if (retry.ok) {
         const j2 = (await retry.json()) as {
           choices?: Array<{
@@ -114,7 +122,7 @@ export async function transcribeWebmWithOpenRouter(
     throw new Error(
       `OpenRouter STT failed (${res.status}): ${t.slice(0, 1_200)}. ` +
         (hasVideo
-          ? 'Try OPENROUTER_STT_MODEL=google/gemini-3.1-pro-preview (video input).'
+          ? 'Try OPENROUTER_STT_MODEL=google/gemini-2.5-flash (video input).'
           : 'For audio-only WebM, try OPENROUTER_STT_MODEL with a model that supports input_audio/webm.')
     );
   }

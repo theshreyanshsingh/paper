@@ -1,10 +1,11 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { recordingTranscriptionRequestedSchema, MAX_RECORDING_PARTICIPANT_EMAILS } from '@paper/shared';
+import { recordingTranscriptionRequestedSchema, recordingPartTranscriptionQueuedSchema, MAX_RECORDING_PARTICIPANT_EMAILS, browserSpeechPutBodySchema, serializeBrowserSpeechForDatabase, BROWSER_SPEECH_D1_INLINE_MAX_BYTES, browserSpeechR2ObjectKey, MAX_BROWSER_SPEECH_R2_BODY_BYTES } from '@paper/shared';
 import { requireExtensionAuth, type ExtAuthVariables } from '../middleware/extension-auth';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { scheduleMergeInWaitUntil } from '../lib/recording-merge';
 import { hasWritableR2Storage, putR2Object } from '../lib/r2-put';
+import { transcribeWebmChunkWithOpenRouter } from '../lib/openrouter-tab-stt-chunk';
 import type { PaperBindings } from '../types';
 
 function getExecutionContext(c: Context): ExecutionContext | undefined {
@@ -186,7 +187,175 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
   )
     .bind(rid, now)
     .run();
+  const partEv = recordingPartTranscriptionQueuedSchema.safeParse({
+    type: 'recording.part.transcription.queued',
+    workspaceId,
+    recordingId: rid,
+    partIndex: part,
+    r2ObjectKey: key,
+    idempotencyKey: `rec-${rid}-part-${part}`,
+    occurredAt: new Date().toISOString(),
+    ...(c.env.OPENROUTER_STT_MODEL?.trim()
+      ? { openRouterSttModel: c.env.OPENROUTER_STT_MODEL.trim().slice(0, 160) }
+      : {}),
+  });
+  if (partEv.success) {
+    const q = await lpushDomainEvent(c.env, partEv.data);
+    if (!q.ok && q.configured) {
+      console.warn('[recordings] part STT enqueue failed', rid, part, q.error);
+    }
+  }
   return c.json({ ok: true, r2Key: key, partIndex: part, sizeBytes: size, checksum });
+});
+
+app.put('/workspaces/:ws/recordings/:rid/browser-speech', requireExtensionAuth, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const ext = c.get('ext');
+  const workspaceId = c.req.param('ws');
+  const rid = c.req.param('rid');
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = browserSpeechPutBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const row = await c.env.DB.prepare(
+    'SELECT id, user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(rid, workspaceId)
+    .first<{ id: string; user_id: string }>();
+  if (!row || row.user_id !== ext.sub) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const stored = serializeBrowserSpeechForDatabase(p.data);
+  if (stored.length > BROWSER_SPEECH_D1_INLINE_MAX_BYTES) {
+    return c.json(
+      {
+        error: 'browser_speech too large for D1',
+        hint: 'Use PUT .../browser-speech-r2 for this payload size',
+      },
+      413
+    );
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    'UPDATE recordings SET browser_speech_raw = ?1, browser_speech_r2_key = NULL, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+  )
+    .bind(stored, now, rid, workspaceId)
+    .run();
+  return c.json({ ok: true });
+});
+
+app.put('/workspaces/:ws/recordings/:rid/browser-speech-r2', requireExtensionAuth, async (c) => {
+  if (!c.env.DB || !hasWritableR2Storage(c.env)) {
+    return c.json({ error: 'Storage not bound' }, 503);
+  }
+  const ext = c.get('ext');
+  const workspaceId = c.req.param('ws');
+  const rid = c.req.param('rid');
+  const row = await c.env.DB.prepare(
+    'SELECT id, user_id, r2_prefix FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(rid, workspaceId)
+    .first<{ id: string; user_id: string; r2_prefix: string | null }>();
+  if (!row || row.user_id !== ext.sub) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (!row.r2_prefix) {
+    return c.json({ error: 'Missing r2 prefix' }, 500);
+  }
+  const bodyBuf = await new Response(c.req.raw.body).arrayBuffer();
+  if (bodyBuf.byteLength < 1) {
+    return c.json({ error: 'Empty body' }, 400);
+  }
+  if (bodyBuf.byteLength > MAX_BROWSER_SPEECH_R2_BODY_BYTES) {
+    return c.json({ error: 'browser-speech body too large' }, 413);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(bodyBuf)) as unknown;
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = browserSpeechPutBodySchema.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const canonical = serializeBrowserSpeechForDatabase(p.data);
+  const encoded = new TextEncoder().encode(canonical);
+  if (encoded.byteLength > MAX_BROWSER_SPEECH_R2_BODY_BYTES) {
+    return c.json({ error: 'canonical browser-speech exceeds max size' }, 413);
+  }
+  const objectKey = browserSpeechR2ObjectKey(row.r2_prefix);
+  await putR2Object(c.env, objectKey, encoded, { contentType: 'application/json; charset=utf-8' });
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    'UPDATE recordings SET browser_speech_r2_key = ?1, browser_speech_raw = NULL, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+  )
+    .bind(objectKey, now, rid, workspaceId)
+    .run();
+  return c.json({ ok: true, r2Key: objectKey });
+});
+
+/**
+ * Extension offscreen: transcribe one tab-audio MediaRecorder chunk (~4s WebM) while `status = uploading`.
+ * Drives live YouTube / tab-audio lines into the same browser-speech buffer as Web Speech (mic).
+ */
+app.post('/workspaces/:ws/recordings/:rid/live-tab-stt', requireExtensionAuth, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  if (!c.env.OPENROUTER_API_KEY?.trim()) {
+    return c.json({ error: 'Live tab STT requires OPENROUTER_API_KEY' }, 503);
+  }
+  const ext = c.get('ext');
+  const workspaceId = c.req.param('ws');
+  const rid = c.req.param('rid');
+  const partRaw = c.req.query('part') ?? '0';
+  const partIndex = Number(partRaw);
+  if (!Number.isInteger(partIndex) || partIndex < 0 || partIndex > 500_000) {
+    return c.json({ error: 'Invalid part' }, 400);
+  }
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(rid, workspaceId)
+    .first<{ id: string; user_id: string; status: string }>();
+  if (!rec || rec.user_id !== ext.sub) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (rec.status !== 'uploading') {
+    return c.json({ error: 'Recording is not actively capturing' }, 409);
+  }
+  const body = c.req.raw.body;
+  if (body == null) {
+    return c.json({ error: 'Empty body' }, 400);
+  }
+  const buf = await new Response(body).arrayBuffer();
+  if (buf.byteLength < 1) {
+    return c.json({ error: 'Empty audio' }, 400);
+  }
+  if (buf.byteLength > 6 * 1024 * 1024) {
+    return c.json({ error: 'Chunk too large' }, 413);
+  }
+  try {
+    const textRaw = await transcribeWebmChunkWithOpenRouter(c.env, buf);
+    const text = textRaw.trim();
+    if (!text || /^\(?no speech detected\)?\.?$/i.test(text)) {
+      return c.json({ ok: true, text: '', partIndex });
+    }
+    return c.json({ ok: true, text, partIndex });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn('[live-tab-stt]', rid, partIndex, msg.slice(0, 240));
+    return c.json({ error: 'STT failed', detail: msg.slice(0, 500) }, 502);
+  }
 });
 
 app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async (c) => {
