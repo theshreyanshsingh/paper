@@ -42,43 +42,25 @@ function transcriptLooksPaddedVsWallOrMedia(
   return false;
 }
 
-/**
- * Wall clock (startedAt→endedAt) often includes UI idle / teardown while decoded media length matches audible WebM.
- * When media is materially shorter, drop wall clock from the pool so labels match playback.
- */
-function wallClockInflatedVsMedia(wallClockSec: number, mediaSec: number): boolean {
-  if (mediaSec <= 0 || wallClockSec <= 0) return false;
-  return mediaSec < wallClockSec * 0.88;
-}
-
 export function resolveRecordingDurationSeconds(input: {
   transcriptEndSec: number | null;
   wallClockSec: number | null;
   mediaSec: number | null;
 }): number | null {
+  const wall = input.wallClockSec;
+  const media = input.mediaSec;
+  if (media != null && Number.isFinite(media) && media > 0) {
+    return media;
+  }
+  if (wall != null && Number.isFinite(wall) && wall > 0) {
+    return wall;
+  }
   const candidates: number[] = [];
   const t = input.transcriptEndSec;
   if (t != null && Number.isFinite(t) && t > 0) {
     if (!transcriptLooksPaddedVsWallOrMedia(t, input.wallClockSec, input.mediaSec)) {
       candidates.push(t);
     }
-  }
-  const wall = input.wallClockSec;
-  const media = input.mediaSec;
-  const skipWall =
-    wall != null &&
-    media != null &&
-    Number.isFinite(wall) &&
-    Number.isFinite(media) &&
-    wall > 0 &&
-    media > 0 &&
-    wallClockInflatedVsMedia(wall, media);
-
-  if (wall != null && Number.isFinite(wall) && wall > 0 && !skipWall) {
-    candidates.push(wall);
-  }
-  if (media != null && Number.isFinite(media) && media > 0) {
-    candidates.push(media);
   }
   if (candidates.length === 0) return null;
   return Math.min(...candidates);

@@ -9,6 +9,12 @@ type ChatContent = Array<
   | { type: 'input_audio'; input_audio: { data: string; format: string } }
 >;
 
+export type TimedTranscriptSegment = {
+  startSec: number;
+  endSec: number;
+  text: string;
+};
+
 /** True if the WebM/Matroska has a *video* track (V_* CodecID), not only Opus. */
 function webmBufferHasVideoTrack(buf: Buffer): boolean {
   const n = Math.min(buf.length, 512 * 1024);
@@ -26,6 +32,12 @@ const transcribeText =
   'Transcribe all spoken words from the media (audio track if present). ' +
   'If there is no human speech, respond with exactly: (no speech detected) ' +
   'Otherwise output plain transcript text only, no JSON or labels.';
+
+const transcribeTimedText =
+  'Transcribe spoken words from the media audio track. Return JSON only, no markdown, no labels. ' +
+  'Schema: {"segments":[{"startSec":number,"endSec":number,"text":"spoken words"}]}. ' +
+  'startSec/endSec are seconds relative to the start of this media clip. Omit silence and non-speech. ' +
+  'If there is no human speech, return {"segments":[]}. Do not infer or invent context.';
 
 /** Max single payload to Gemini through OpenRouter (rough); raise only if you hit limits. */
 const MAX_WEBM_STT_BYTES = 18 * 1_000_000;
@@ -135,6 +147,105 @@ export async function transcribeWebmWithOpenRouter(
       '[stt] OpenRouter 200 but empty/missing text. snippet=%j',
       JSON.stringify(j).slice(0, 500)
     );
+  }
+  return out;
+}
+
+export async function transcribeWebmWithOpenRouterTimedSegments(
+  buf: Buffer,
+  opts?: { model?: string }
+): Promise<TimedTranscriptSegment[]> {
+  const raw = await transcribeWebmWithOpenRouterPrompt(buf, transcribeTimedText, opts);
+  const parsed = parseTimedTranscriptJson(raw);
+  if (!parsed) {
+    console.warn('[stt] timed transcript JSON parse failed, raw=%j', raw.slice(0, 500));
+    return [];
+  }
+  return parsed;
+}
+
+async function transcribeWebmWithOpenRouterPrompt(
+  buf: Buffer,
+  prompt: string,
+  opts?: { model?: string }
+): Promise<string> {
+  if (buf.byteLength > MAX_WEBM_STT_BYTES) {
+    throw new Error(
+      `Recording too large for a single STT request (${buf.byteLength} bytes > ${MAX_WEBM_STT_BYTES}). Shorten the capture or add chunked STT.`
+    );
+  }
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('OPENROUTER_API_KEY is not set');
+  }
+  const model =
+    opts?.model?.trim() ||
+    process.env.OPENROUTER_STT_MODEL?.trim() ||
+    'google/gemini-2.5-flash';
+  if (buf.byteLength < 1) {
+    return '';
+  }
+  const b64 = buf.toString('base64');
+  const hasVideo = webmBufferHasVideoTrack(buf);
+  console.log('[stt] OpenRouter request', { model, bytes: buf.byteLength, hasVideo, b64Mib: (b64.length / (1024 * 1024)).toFixed(2) });
+  const t0 = Date.now();
+  const content: ChatContent = hasVideo
+    ? [
+        { type: 'text', text: prompt },
+        { type: 'video_url', video_url: { url: `data:video/webm;base64,${b64}` } },
+      ]
+    : [
+        { type: 'text', text: prompt },
+        { type: 'input_audio', input_audio: { data: b64, format: 'webm' } },
+      ];
+
+  const res = await fetch(`${getOpenRouterBaseUrl()}/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user' as const, content }],
+    }),
+  });
+  console.log('[stt] OpenRouter response', { ms: Date.now() - t0, status: res.status, ok: res.ok });
+  if (!res.ok) {
+    throw new Error(`OpenRouter STT failed (${res.status}): ${(await res.text()).slice(0, 1_200)}`);
+  }
+  const j = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string | null | Array<{ type?: string; text?: string }> } }>;
+  };
+  return extractAssistantText(j.choices?.[0]?.message);
+}
+
+function parseTimedTranscriptJson(raw: string): TimedTranscriptSegment[] | null {
+  const trimmed = raw.trim();
+  const jsonText = trimmed.startsWith('```')
+    ? trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
+    : trimmed;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    const start = jsonText.indexOf('{');
+    const end = jsonText.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try {
+      parsed = JSON.parse(jsonText.slice(start, end + 1));
+    } catch {
+      return null;
+    }
+  }
+  const rows = (parsed as { segments?: unknown }).segments;
+  if (!Array.isArray(rows)) return null;
+  const out: TimedTranscriptSegment[] = [];
+  for (const row of rows) {
+    const r = row as { startSec?: unknown; endSec?: unknown; text?: unknown };
+    if (typeof r.startSec !== 'number' || typeof r.endSec !== 'number' || typeof r.text !== 'string') continue;
+    const text = r.text.trim();
+    if (!text) continue;
+    const startSec = Math.max(0, r.startSec);
+    const endSec = Math.max(startSec + 0.1, r.endSec);
+    out.push({ startSec, endSec, text });
   }
   return out;
 }

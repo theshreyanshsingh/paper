@@ -233,15 +233,59 @@ function segmentsFromPartStt(
 ): SttSegment[] {
   const slice = RECORDING_TIMESLICE_MS;
   const sorted = [...parts].sort((a, b) => a.partIndex - b.partIndex);
-  return sorted.map((p) => {
+  const out: SttSegment[] = [];
+  for (const p of sorted) {
     const startMs = p.partIndex * slice;
+    const timed = parseTimedPartSttText(p.text);
+    if (timed.length > 0) {
+      for (const seg of timed) {
+        let segStartMs = startMs + Math.round(seg.startSec * 1000);
+        let segEndMs = startMs + Math.round(seg.endSec * 1000);
+        if (wallClockMs != null) {
+          segStartMs = Math.min(segStartMs, wallClockMs);
+          segEndMs = Math.min(segEndMs, wallClockMs);
+        }
+        if (segEndMs <= segStartMs) {
+          segEndMs = segStartMs + 1;
+        }
+        out.push({ text: seg.text, startMs: segStartMs, endMs: segEndMs, speakerLabel: undefined });
+      }
+      continue;
+    }
     let endMs = (p.partIndex + 1) * slice;
     if (wallClockMs != null && endMs > wallClockMs) {
       endMs = Math.max(startMs + 1, wallClockMs);
     }
     const body = p.text.trim().length > 0 ? p.text.trim() : '.';
-    return { text: body, startMs, endMs, speakerLabel: undefined };
-  });
+    out.push({ text: body, startMs, endMs, speakerLabel: undefined });
+  }
+  return out;
+}
+
+function parseTimedPartSttText(text: string): Array<{ startSec: number; endSec: number; text: string }> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const payload = parsed as { kind?: unknown; segments?: unknown };
+  if (payload.kind !== 'timed_segments_v1' || !Array.isArray(payload.segments)) {
+    return [];
+  }
+  const out: Array<{ startSec: number; endSec: number; text: string }> = [];
+  for (const row of payload.segments) {
+    const r = row as { startSec?: unknown; endSec?: unknown; text?: unknown };
+    if (typeof r.startSec !== 'number' || typeof r.endSec !== 'number' || typeof r.text !== 'string') continue;
+    const body = r.text.trim();
+    if (!body) continue;
+    out.push({
+      startSec: Math.max(0, r.startSec),
+      endSec: Math.max(Math.max(0, r.startSec) + 0.1, r.endSec),
+      text: body,
+    });
+  }
+  return out;
 }
 
 /** Plain text for title/embeddings from markdown-ish segment body. */
@@ -309,23 +353,7 @@ export async function processRecordingTranscription(
 
   if (partRowsComplete) {
     console.log('[recording-stt] using standalone part STT rows', ev.recordingId, partRows.length);
-    const raw = segmentsFromPartStt(partRows, wallClockMs);
-    const timed = mergeTimedSegmentsForCap(
-      raw.map((s) => ({
-        text: s.text,
-        startMs: s.startMs,
-        endMs: s.endMs,
-        speakerLabel: s.speakerLabel,
-      })),
-      BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
-      BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
-    );
-    segments = timed.map((s) => ({
-      text: s.text,
-      startMs: s.startMs,
-      endMs: s.endMs,
-      speakerLabel: s.speakerLabel,
-    }));
+    segments = segmentsFromPartStt(partRows, wallClockMs);
     transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
   } else {
     const fullRecordingStt = await transcribeConcatenatedRecording(ev, wallClockMs).catch((e) => {
@@ -364,23 +392,7 @@ export async function processRecordingTranscription(
       }
     } else if (ALLOW_FRAGMENT_STT_FALLBACK && partRows.length > 0) {
       console.warn('[recording-stt] using partial part STT fallback', ev.recordingId, partRows.length);
-      const raw = segmentsFromPartStt(partRows, wallClockMs);
-      const timed = mergeTimedSegmentsForCap(
-        raw.map((s) => ({
-          text: s.text,
-          startMs: s.startMs,
-          endMs: s.endMs,
-          speakerLabel: s.speakerLabel,
-        })),
-        BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
-        BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
-      );
-      segments = timed.map((s) => ({
-        text: s.text,
-        startMs: s.startMs,
-        endMs: s.endMs,
-        speakerLabel: s.speakerLabel,
-      }));
+      segments = segmentsFromPartStt(partRows, wallClockMs);
       transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
     } else {
       console.warn(

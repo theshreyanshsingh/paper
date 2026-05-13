@@ -1,6 +1,6 @@
 import type { RecordingPartTranscriptionQueuedEvent } from '@paper/shared';
 import { getObjectBytes } from '../lib/r2-s3-read';
-import { transcribeWebmWithOpenRouter } from '../lib/openrouter-stt';
+import { transcribeWebmWithOpenRouterTimedSegments } from '../lib/openrouter-stt';
 
 function hasWebmHeader(buf: Buffer): boolean {
   return buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
@@ -33,7 +33,8 @@ export async function processRecordingPartTranscription(ev: RecordingPartTranscr
   }
   let text = '';
   try {
-    text = (await transcribeWebmWithOpenRouter(buf, { model: ev.openRouterSttModel })).trim();
+    const segments = await transcribeWebmWithOpenRouterTimedSegments(buf, { model: ev.openRouterSttModel });
+    text = JSON.stringify({ kind: 'timed_segments_v1', segments });
   } catch (e) {
     console.warn('[recording-part-stt] STT failed', ev.recordingId, ev.partIndex, e);
     return;
