@@ -103,7 +103,7 @@ function clearCaptureFlowTimer(): void {
   }
 }
 
-/** Always target the current `#go` node — `goBtn` in a prior `renderReady` can be detached after `render()`. */
+/** Always target the current `#go` node`goBtn` in a prior `renderReady` can be detached after `render()`. */
 function setGoCtaLabelText(text: string) {
   const last = getRoot()
     .querySelector<HTMLButtonElement>('#go')
