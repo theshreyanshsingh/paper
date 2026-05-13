@@ -22,6 +22,8 @@ import { deleteR2Object, getR2Object, hasWritableR2Storage, putR2Object } from '
 import { chainLazyReadableByteStreams } from '../lib/r2-stream-chain';
 import { isStreamSentinelKey } from '../lib/recording-merge';
 import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
+import { isKnownMeetingLanguageId, meetingLanguageLabel } from '../lib/meeting-language-labels';
+import { translateRecordingLocale, type CanonicalSegment } from '../lib/openrouter-translate-recording';
 import type { PaperBindings } from '../types';
 import { agentInternalRoutes } from './agent-internal';
 
@@ -37,6 +39,30 @@ function recordingWallDurationSec(
     return null;
   }
   return endedAt - startedAt;
+}
+
+type DbSegmentRow = {
+  id: string;
+  sequence: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  speaker_label: string | null;
+  stt_model: string | null;
+  created_at: number;
+};
+
+function segmentRowToCanonical(s: DbSegmentRow): CanonicalSegment {
+  return {
+    id: s.id,
+    sequence: s.sequence,
+    startMs: s.start_ms,
+    endMs: s.end_ms,
+    text: s.text,
+    speakerLabel: s.speaker_label,
+    sttModel: s.stt_model,
+    createdAt: s.created_at,
+  };
 }
 
 const ensureUserBodySchema = z.object({
@@ -750,7 +776,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const r = await c.env.DB.prepare(
-    `SELECT r.id, r.user_id, r.title, r.source_tab_title, r.source_url, r.status, r.r2_prefix, r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.capture_mode, r.created_at, r.summary_markdown, r.transcript_markdown, r.ai_summary_markdown, r.merged_r2_key, r.merged_at, r.merge_error,
+    `SELECT r.id, r.user_id, r.title, r.source_tab_title, r.source_url, r.status, r.r2_prefix, r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.capture_mode, r.created_at, r.summary_markdown, r.transcript_markdown, r.ai_summary_markdown, r.merged_r2_key, r.merged_at, r.merge_error, r.ui_language_id,
             u.name AS owner_name, u.email AS owner_email
      FROM recordings r
      LEFT JOIN users u ON u.id = r.user_id
@@ -777,6 +803,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
       merged_r2_key: string | null;
       merged_at: number | null;
       merge_error: string | null;
+      ui_language_id: string;
       owner_name: string | null;
       owner_email: string | null;
     }>();
@@ -810,19 +837,70 @@ app.post('/recording/lookup', requireInternal, async (c) => {
      LIMIT 500`
   )
     .bind(r.id)
-    .all<{
-      id: string;
-      sequence: number;
-      start_ms: number;
-      end_ms: number;
-      text: string;
-      speaker_label: string | null;
-      stt_model: string | null;
-      created_at: number;
-    }>();
+    .all<DbSegmentRow>();
+
+  const baseSegmentRows: DbSegmentRow[] = segments.results ?? [];
+
+  const variantLocaleRows = await c.env.DB.prepare(
+    'SELECT language_id FROM recording_language_variants WHERE recording_id = ?1 ORDER BY language_id ASC'
+  )
+    .bind(r.id)
+    .all<{ language_id: string }>();
+  const availableTranslationLocales = (variantLocaleRows.results ?? []).map((x) => x.language_id.trim());
+
+  const variantRow = await c.env.DB
+    .prepare(
+      `SELECT title, summary_markdown, segments_json FROM recording_language_variants WHERE recording_id = ?1 AND language_id = ?2`
+    )
+    .bind(r.id, r.ui_language_id)
+    .first<{ title: string | null; summary_markdown: string; segments_json: string }>();
+
+  let displayTitle = r.title;
+  let displaySummaryMarkdown = r.summary_markdown;
+  let displayAiSummaryMarkdown = r.ai_summary_markdown;
+  let displayTranscriptMarkdown = r.transcript_markdown;
+  let displayRows: DbSegmentRow[] = baseSegmentRows;
+
+  if (variantRow) {
+    displayTitle = variantRow.title != null && variantRow.title.trim().length > 0 ? variantRow.title : r.title;
+    displaySummaryMarkdown = variantRow.summary_markdown;
+    displayAiSummaryMarkdown = null;
+    displayTranscriptMarkdown = null;
+    try {
+      type StoredSeg = {
+        id: string;
+        sequence: number;
+        startMs: number;
+        endMs: number;
+        text: string;
+        speakerLabel: string | null;
+        sttModel?: string | null;
+        createdAt?: number;
+      };
+      const parsed = JSON.parse(variantRow.segments_json) as StoredSeg[];
+      if (Array.isArray(parsed)) {
+        displayRows = parsed.map((s) => ({
+          id: typeof s.id === 'string' ? s.id : crypto.randomUUID(),
+          sequence: s.sequence,
+          start_ms: s.startMs,
+          end_ms: s.endMs,
+          text: s.text,
+          speaker_label: s.speakerLabel,
+          stt_model: s.sttModel ?? null,
+          created_at:
+            typeof s.createdAt === 'number' && Number.isFinite(s.createdAt)
+              ? s.createdAt
+              : Math.floor(Date.now() / 1000),
+        }));
+      }
+    } catch {
+      displayRows = baseSegmentRows;
+    }
+  }
+
   return c.json({
     id: r.id,
-    title: r.title,
+    title: displayTitle,
     sourceTabTitle: r.source_tab_title,
     sourceUrl: r.source_url,
     status: r.status,
@@ -834,9 +912,9 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     durationSec: recordingWallDurationSec(r.started_at, r.ended_at),
     captureMode: r.capture_mode,
     createdAt: r.created_at,
-    summaryMarkdown: r.summary_markdown,
-    transcriptMarkdown: r.transcript_markdown,
-    aiSummaryMarkdown: r.ai_summary_markdown,
+    summaryMarkdown: displaySummaryMarkdown,
+    transcriptMarkdown: displayTranscriptMarkdown,
+    aiSummaryMarkdown: displayAiSummaryMarkdown,
     mergedR2Key: r.merged_r2_key,
     mergedAt: r.merged_at,
     mergeError: r.merge_error,
@@ -844,7 +922,9 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     recordedByName: r.owner_name,
     recordedByEmail: r.owner_email,
     participantEmails,
-    transcriptSegments: (segments.results ?? []).map((s) => ({
+    uiLanguageId: r.ui_language_id,
+    availableTranslationLocales,
+    transcriptSegments: displayRows.map((s) => ({
       id: s.id,
       sequence: s.sequence,
       startMs: s.start_ms,
@@ -887,10 +967,10 @@ app.post('/recording/update-summary', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const rec = await c.env.DB.prepare(
-    'SELECT id, user_id, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, status, ui_language_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(b.recordingId, b.workspaceId)
-    .first<{ id: string; user_id: string; status: string }>();
+    .first<{ id: string; user_id: string; status: string; ui_language_id: string }>();
   if (!rec || rec.user_id !== map.d1_user_id) {
     return c.json({ error: 'Not found' }, 404);
   }
@@ -898,11 +978,24 @@ app.post('/recording/update-summary', requireInternal, async (c) => {
     return c.json({ error: 'Recording is still uploading' }, 409);
   }
   const now = Math.floor(Date.now() / 1000);
-  await c.env.DB.prepare(
-    'UPDATE recordings SET summary_markdown = ?1, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+  const variantHit = await c.env.DB.prepare(
+    'SELECT language_id FROM recording_language_variants WHERE recording_id = ?1 AND language_id = ?2 LIMIT 1'
   )
-    .bind(b.summaryMarkdown, now, b.recordingId, b.workspaceId)
-    .run();
+    .bind(b.recordingId, rec.ui_language_id)
+    .first<{ language_id: string }>();
+  if (variantHit) {
+    await c.env.DB.prepare(
+      'UPDATE recording_language_variants SET summary_markdown = ?1, updated_at = ?2 WHERE recording_id = ?3 AND language_id = ?4'
+    )
+      .bind(b.summaryMarkdown, now, b.recordingId, variantHit.language_id)
+      .run();
+  } else {
+    await c.env.DB.prepare(
+      'UPDATE recordings SET summary_markdown = ?1, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+    )
+      .bind(b.summaryMarkdown, now, b.recordingId, b.workspaceId)
+      .run();
+  }
   return c.json({ ok: true });
 });
 
@@ -936,10 +1029,10 @@ app.post('/recording/update-title', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const rec = await c.env.DB.prepare(
-    'SELECT id, user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, ui_language_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(b.recordingId, b.workspaceId)
-    .first<{ id: string; user_id: string }>();
+    .first<{ id: string; user_id: string; ui_language_id: string }>();
   if (!rec || rec.user_id !== map.d1_user_id) {
     return c.json({ error: 'Not found' }, 404);
   }
@@ -950,6 +1043,18 @@ app.post('/recording/update-title', requireInternal, async (c) => {
   )
     .bind(title, now, b.recordingId, b.workspaceId)
     .run();
+  const variantHit = await c.env.DB.prepare(
+    'SELECT language_id FROM recording_language_variants WHERE recording_id = ?1 AND language_id = ?2 LIMIT 1'
+  )
+    .bind(b.recordingId, rec.ui_language_id)
+    .first<{ language_id: string }>();
+  if (variantHit) {
+    await c.env.DB.prepare(
+      'UPDATE recording_language_variants SET title = ?1, updated_at = ?2 WHERE recording_id = ?3 AND language_id = ?4'
+    )
+      .bind(title, now, b.recordingId, variantHit.language_id)
+      .run();
+  }
   return c.json({ ok: true });
 });
 
@@ -1197,13 +1302,16 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
   }
 
   const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare('DELETE FROM recording_language_variants WHERE recording_id = ?1')
+    .bind(rec.id)
+    .run();
   await c.env.DB.prepare('DELETE FROM recording_transcript_segments WHERE recording_id = ?1')
     .bind(rec.id)
     .run();
   await c.env.DB.prepare(
-    'UPDATE recordings SET status = ?1, updated_at = ?2, summary_markdown = NULL, transcript_markdown = NULL, ai_summary_markdown = NULL, summary_email_sent_at = NULL WHERE id = ?3'
+    'UPDATE recordings SET status = ?1, updated_at = ?2, summary_markdown = NULL, transcript_markdown = NULL, ai_summary_markdown = NULL, summary_email_sent_at = NULL, ui_language_id = ?3 WHERE id = ?4'
   )
-    .bind('processing', now, rec.id)
+    .bind('processing', now, 'en-global', rec.id)
     .run();
 
   const wallClockSec =
@@ -1245,6 +1353,177 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
     return c.json({ ok: false, error: q.error ?? 'Enqueue failed' }, 502);
   }
   return c.json({ ok: true });
+});
+
+const recordingSetUiLanguageBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+  languageId: z.string().min(1).max(64),
+});
+
+/** Web: persist selected display language (variant rows are optional; missing variant falls back to canonical STT rows). */
+app.post('/recording/set-ui-language', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingSetUiLanguageBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  if (!isKnownMeetingLanguageId(b.languageId)) {
+    return c.json({ error: 'Unknown language id' }, 400);
+  }
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{ id: string; user_id: string }>();
+  if (!rec || rec.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    'UPDATE recordings SET ui_language_id = ?1, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+  )
+    .bind(b.languageId, now, b.recordingId, b.workspaceId)
+    .run();
+  return c.json({ ok: true });
+});
+
+const recordingTranslateLocaleBody = z.object({
+  webUserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  recordingId: z.string().min(1),
+  languageId: z.string().min(1).max(64),
+});
+
+/** Web: translate canonical summary + transcript into a locale (LLM). Does not run STT. */
+app.post('/recording/translate-locale', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingTranslateLocaleBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const b = p.data;
+  if (!isKnownMeetingLanguageId(b.languageId)) {
+    return c.json({ error: 'Unknown language id' }, 400);
+  }
+  const targetLabel = meetingLanguageLabel(b.languageId);
+  if (!targetLabel) {
+    return c.json({ error: 'Unknown language id' }, 400);
+  }
+  const map = await c.env.DB.prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(b.webUserId)
+    .first<{ d1_user_id: string }>();
+  if (!map) {
+    return c.json({ error: 'User not linked' }, 404);
+  }
+  const rec = await c.env.DB.prepare(
+    `SELECT r.id, r.user_id, r.title, r.status, r.summary_markdown, r.ai_summary_markdown
+     FROM recordings r
+     WHERE r.id = ?1 AND r.workspace_id = ?2`
+  )
+    .bind(b.recordingId, b.workspaceId)
+    .first<{
+      id: string;
+      user_id: string;
+      title: string | null;
+      status: string;
+      summary_markdown: string | null;
+      ai_summary_markdown: string | null;
+    }>();
+  if (!rec || rec.user_id !== map.d1_user_id) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (rec.status !== 'ready') {
+    return c.json({ error: 'Recording is not ready to translate' }, 409);
+  }
+  const segmentRows = await c.env.DB.prepare(
+    `SELECT id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at
+     FROM recording_transcript_segments
+     WHERE recording_id = ?1
+     ORDER BY sequence ASC
+     LIMIT 500`
+  )
+    .bind(rec.id)
+    .all<DbSegmentRow>();
+  const baseRows: DbSegmentRow[] = segmentRows.results ?? [];
+  const canonical: CanonicalSegment[] = baseRows.map(segmentRowToCanonical);
+  const hasSummary =
+    Boolean(rec.summary_markdown?.trim()) || Boolean(rec.ai_summary_markdown?.trim());
+  if (!hasSummary && canonical.length === 0) {
+    return c.json({ error: 'No summary or transcript to translate' }, 400);
+  }
+  try {
+    const translated = await translateRecordingLocale(c.env, {
+      targetLanguageLabel: targetLabel,
+      title: rec.title,
+      summaryMarkdown: rec.summary_markdown,
+      aiSummaryMarkdown: rec.ai_summary_markdown,
+      segments: canonical,
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const segmentsPayload = translated.segments.map((s) => ({
+      id: s.id,
+      sequence: s.sequence,
+      startMs: s.startMs,
+      endMs: s.endMs,
+      text: s.text,
+      speakerLabel: s.speakerLabel,
+      sttModel: s.sttModel ?? null,
+      createdAt: typeof s.createdAt === 'number' && Number.isFinite(s.createdAt) ? s.createdAt : now,
+    }));
+    const segmentsJson = JSON.stringify(segmentsPayload);
+    await c.env.DB.prepare(
+      `INSERT INTO recording_language_variants (recording_id, language_id, title, summary_markdown, segments_json, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(recording_id, language_id) DO UPDATE SET
+         title = excluded.title,
+         summary_markdown = excluded.summary_markdown,
+         segments_json = excluded.segments_json,
+         updated_at = excluded.updated_at`
+    )
+      .bind(
+        rec.id,
+        b.languageId,
+        translated.title,
+        translated.summaryMarkdown,
+        segmentsJson,
+        now
+      )
+      .run();
+    await c.env.DB.prepare(
+      'UPDATE recordings SET ui_language_id = ?1, updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4'
+    )
+      .bind(b.languageId, now, b.recordingId, b.workspaceId)
+      .run();
+    return c.json({ ok: true });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return c.json({ ok: false, error: msg.slice(0, 2_000) }, 502);
+  }
 });
 
 const recordingPartBody = z.object({

@@ -71,7 +71,7 @@ Used by `apps/jobs`.
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Transcript-ready emails. |
 | `PAPER_ENQUEUE_HTTP_PORT` | Optional but required for Worker→Redis enqueue | Starts `POST /enqueue` in jobs; pair with `PAPER_ENQUEUE_BASE_URL` in Worker env. |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | Required in jobs for STT | Same as Worker S3 path: jobs read `part-*.webm` from R2 for transcription. |
-| `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-2.5-flash` (must accept video input for `data:video/webm` URLs where used). |
+| `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-3.1-flash-lite` (must accept video input for `data:video/webm` URLs where used). |
 
 ## Worker Runtime
 

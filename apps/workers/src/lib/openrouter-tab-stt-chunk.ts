@@ -71,7 +71,7 @@ export async function transcribeWebmChunkWithOpenRouter(
     throw new Error('OPENROUTER_API_KEY is not configured');
   }
   const model =
-    env.OPENROUTER_STT_MODEL?.trim() || 'google/gemini-2.5-flash';
+    env.OPENROUTER_STT_MODEL?.trim() || 'google/gemini-3.1-flash-lite';
   const u8 = new Uint8Array(buf);
   if (u8.byteLength < 1) return '';
   if (u8.byteLength > MAX_CHUNK_BYTES) {

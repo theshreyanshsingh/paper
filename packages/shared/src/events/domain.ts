@@ -49,7 +49,7 @@ export const recordingTranscriptionRequestedSchema = eventEnvelopeBaseSchema.ext
   recordingWallClockSec: z.number().nonnegative().optional(),
   /** Number of uploaded MediaRecorder parts expected before final transcript merge. */
   expectedParts: z.number().int().min(0).max(100_000).optional(),
-  /** Per-run OpenRouter model id (e.g. google/gemini-2.5-flash). */
+  /** Per-run OpenRouter model id (e.g. google/gemini-3.1-flash-lite). */
   openRouterSttModel: z.string().min(1).max(160).optional(),
 });
 

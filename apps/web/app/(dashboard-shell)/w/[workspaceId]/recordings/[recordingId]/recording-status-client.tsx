@@ -9,7 +9,7 @@ import { motion } from 'framer-motion';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { buildRecordingAttendeeLists } from '@/lib/recording-attendees';
 import { formatRecordingDurationLabel, resolveRecordingDurationSeconds } from '@/lib/recording-duration-label';
 import {
@@ -59,6 +59,10 @@ type Row = {
   /** Jobs: Fireflies-style AI meeting notes (raw markdown). */
   aiSummaryMarkdown?: string | null;
   participantEmails?: string[];
+  /** Server-persisted display locale (`recordings.ui_language_id`). */
+  uiLanguageId?: string;
+  /** Locales with a saved translation (`recording_language_variants`). */
+  availableTranslationLocales?: string[];
   transcriptSegments: Array<{
     id: string;
     sequence: number;
@@ -216,6 +220,9 @@ function recordingPollSnapshot(r: Row): string {
     r.recordedByName ?? '',
     r.recordedByEmail ?? '',
     (r.participantEmails ?? []).join('\x1e'),
+    r.uiLanguageId ?? '',
+    (r.availableTranslationLocales ?? []).slice().sort().join('\x1e'),
+    r.title ?? '',
   ].join('\x00');
 }
 
@@ -229,8 +236,10 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   const [row, setRow] = useState<RecordingRowState>(null);
   const [attendeesOpen, setAttendeesOpen] = useState(false);
   const [reprocessOpen, setReprocessOpen] = useState(false);
-  const [reprocessBusy, setReprocessBusy] = useState(false);
-  const [reprocessError, setReprocessError] = useState<string | null>(null);
+  const [translateBusy, setTranslateBusy] = useState(false);
+  const [regenerateSttBusy, setRegenerateSttBusy] = useState(false);
+  const [recordingActionError, setRecordingActionError] = useState<string | null>(null);
+  const [headerLangOverride, setHeaderLangOverride] = useState<string | null>(null);
   const [preferredSttModel, setPreferredSttModel] = useState<string>(DEFAULT_STT_MODEL_ID);
   const [preferredMeetingLanguage, setPreferredMeetingLanguage] = useState(DEFAULT_MEETING_LANGUAGE_ID);
   const [summaryEditing, setSummaryEditing] = useState(false);
@@ -288,9 +297,9 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     }
   }, []);
 
-  const runReprocess = useCallback(async (): Promise<boolean> => {
-    setReprocessError(null);
-    setReprocessBusy(true);
+  const runRegenerateStt = useCallback(async (): Promise<boolean> => {
+    setRecordingActionError(null);
+    setRegenerateSttBusy(true);
     try {
       const res = await fetch(
         `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/reprocess`,
@@ -307,13 +316,14 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
           (typeof data.error === 'string' && data.error.trim()) ||
           (res.status === 502
             ? 'Could not queue transcription (502). Start apps/jobs (e.g. root `bun dev` or `bun run --cwd apps/jobs dev`) with PAPER_ENQUEUE_HTTP_PORT=8790 in .env so POST /enqueue is listening.'
-            : `Could not reprocess (${res.status}).`);
-        setReprocessError(msg);
-        console.warn('[reprocess]', msg);
+            : `Could not regenerate transcript (${res.status}).`);
+        setRecordingActionError(msg);
+        console.warn('[regenerate-stt]', msg);
         return false;
       }
       summaryDirty.current = false;
       setSummaryEditing(false);
+      setHeaderLangOverride(null);
       setRow((r) => {
         if (r == null || r === false || r === 'accessDenied') return r;
         return {
@@ -323,20 +333,128 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
           summaryMarkdown: null,
           transcriptMarkdown: null,
           aiSummaryMarkdown: null,
+          uiLanguageId: 'en-global',
+          availableTranslationLocales: [],
         };
       });
       setPollKick((k) => k + 1);
       return true;
     } finally {
-      setReprocessBusy(false);
+      setRegenerateSttBusy(false);
     }
   }, [workspaceId, recordingId, preferredSttModel]);
 
+  const setUiLanguageRemote = useCallback(
+    async (languageId: string): Promise<boolean> => {
+      setRecordingActionError(null);
+      try {
+        const res = await fetch(
+          `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/ui-language`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ languageId }),
+            credentials: 'same-origin',
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!res.ok || !data.ok) {
+          const msg =
+            (typeof data.error === 'string' && data.error.trim()) || `Could not update language (${res.status}).`;
+          setRecordingActionError(msg);
+          return false;
+        }
+        setPollKick((k) => k + 1);
+        return true;
+      } catch (e) {
+        setRecordingActionError(e instanceof Error ? e.message : 'Request failed');
+        return false;
+      }
+    },
+    [workspaceId, recordingId]
+  );
+
+  const runTranslateLocale = useCallback(
+    async (languageId: string): Promise<boolean> => {
+      setRecordingActionError(null);
+      setTranslateBusy(true);
+      try {
+        const res = await fetch(
+          `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/translate`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ languageId }),
+            credentials: 'same-origin',
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!res.ok || !data.ok) {
+          const msg =
+            (typeof data.error === 'string' && data.error.trim()) ||
+            `Could not translate (${res.status}). Ensure the Worker has OPENROUTER_API_KEY.`;
+          setRecordingActionError(msg);
+          console.warn('[translate-locale]', msg);
+          return false;
+        }
+        persistMeetingLanguage(languageId);
+        summaryDirty.current = false;
+        setSummaryEditing(false);
+        setHeaderLangOverride(null);
+        setPollKick((k) => k + 1);
+        return true;
+      } finally {
+        setTranslateBusy(false);
+      }
+    },
+    [workspaceId, recordingId, persistMeetingLanguage]
+  );
+
+  useEffect(() => {
+    if (row == null || row === false || row === 'accessDenied') return;
+    if (headerLangOverride) return;
+    if (reprocessOpen) return;
+    const id = row.uiLanguageId ?? DEFAULT_MEETING_LANGUAGE_ID;
+    persistMeetingLanguage(id);
+  }, [
+    row !== null && row !== false && row !== 'accessDenied' ? row.uiLanguageId : undefined,
+    headerLangOverride,
+    reprocessOpen,
+    persistMeetingLanguage,
+  ]);
+
+  const resolvedMeetingLanguageId = useMemo(() => {
+    const raw =
+      headerLangOverride ??
+      (row != null && row !== false && row !== 'accessDenied'
+        ? (row.uiLanguageId ?? DEFAULT_MEETING_LANGUAGE_ID)
+        : preferredMeetingLanguage);
+    return MEETING_LANGUAGE_OPTIONS.some((m) => m.id === raw) ? raw : DEFAULT_MEETING_LANGUAGE_ID;
+  }, [headerLangOverride, row, preferredMeetingLanguage]);
+
   const meetingLanguageLabel = useMemo(
     () =>
-      MEETING_LANGUAGE_OPTIONS.find((m) => m.id === preferredMeetingLanguage)?.label ??
-      preferredMeetingLanguage,
-    [preferredMeetingLanguage]
+      MEETING_LANGUAGE_OPTIONS.find((m) => m.id === resolvedMeetingLanguageId)?.label ??
+      resolvedMeetingLanguageId,
+    [resolvedMeetingLanguageId]
+  );
+
+  const onHeaderLanguageChange = useCallback(
+    async (e: ChangeEvent<HTMLSelectElement>) => {
+      const L = e.target.value;
+      if (row == null || row === false || row === 'accessDenied') return;
+      persistMeetingLanguage(L);
+      const available = row.availableTranslationLocales ?? [];
+      if (available.includes(L)) {
+        setHeaderLangOverride(null);
+        await setUiLanguageRemote(L);
+      } else {
+        setHeaderLangOverride(L);
+        setRecordingActionError(null);
+        setReprocessOpen(true);
+      }
+    },
+    [row, persistMeetingLanguage, setUiLanguageRemote]
   );
 
   const focusSummaryEditor = useCallback(() => {
@@ -413,7 +531,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     prevTranscriptFingerprintRef.current = '';
     blockRowToEditedSummaryUntilSnapshotChangesRef.current = false;
     rowSnapshotAtEditCloseRef.current = '';
-    setReprocessError(null);
+    setRecordingActionError(null);
   }, [workspaceId, recordingId]);
 
   useEffect(() => {
@@ -674,21 +792,28 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                 )}
               </span>
               {canMutateRecording ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setReprocessError(null);
-                    setReprocessOpen(true);
-                  }}
-                  className="inline-flex max-w-[min(100%,14rem)] cursor-pointer items-center gap-0.5 rounded-md border-0 bg-transparent px-2 py-1 text-left text-xs text-neutral-600 transition hover:bg-neutral-100 hover:text-neutral-900"
-                  aria-label="Meeting language and transcription"
-                  title="Meeting language and re-run transcription"
-                >
-                  <span className="truncate">{meetingLanguageLabel}</span>
-                  <svg className="h-3 w-3 shrink-0 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                  </svg>
-                </button>
+                <label className="inline-flex max-w-[min(100%,16rem)] min-w-0 items-center gap-1">
+                  <span className="sr-only">Meeting language</span>
+                  <select
+                    value={resolvedMeetingLanguageId}
+                    onChange={onHeaderLanguageChange}
+                    disabled={
+                      translateBusy ||
+                      regenerateSttBusy ||
+                      row.status === 'processing' ||
+                      row.status === 'uploading'
+                    }
+                    className="max-w-full min-w-0 cursor-pointer truncate rounded-md border border-transparent bg-transparent px-2 py-1 text-xs text-neutral-600 outline-none hover:bg-neutral-100 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-label="Meeting language"
+                    title="Switch saved language or add a translation"
+                  >
+                    {MEETING_LANGUAGE_OPTIONS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               ) : (
                 <span className="inline-flex max-w-[min(100%,14rem)] items-center gap-0.5 px-2 py-1 text-xs text-neutral-500">
                   <span className="truncate">{meetingLanguageLabel}</span>
@@ -784,26 +909,28 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                 </motion.button>
                 <motion.button
                   type="button"
-                  title="Regenerate AI summary and transcript from the recording"
-                  aria-label="Regenerate summary and transcript"
-                  aria-busy={reprocessBusy}
+                  title="Re-run speech-to-text and regenerate the summary from the recording"
+                  aria-label="Regenerate transcript and summary from recording"
+                  aria-busy={regenerateSttBusy}
                   disabled={
-                    reprocessBusy ||
+                    regenerateSttBusy ||
+                    translateBusy ||
                     summaryEditing ||
                     row.status === 'processing' ||
                     row.status === 'uploading'
                   }
                   onClick={() => {
-                    void runReprocess();
+                    void runRegenerateStt();
                   }}
                   className="inline-flex h-8 min-w-8 cursor-pointer items-center justify-center rounded-md px-2 py-1 text-neutral-700 transition hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-45"
                   whileTap={{ scale: 0.98 }}
                   onMouseEnter={() => {
-                    if (!reprocessBusy && !summaryEditing) regenerateIconRef.current?.startAnimation();
+                    if (!regenerateSttBusy && !translateBusy && !summaryEditing)
+                      regenerateIconRef.current?.startAnimation();
                   }}
                   onMouseLeave={() => regenerateIconRef.current?.stopAnimation()}
                 >
-                  {reprocessBusy ? (
+                  {regenerateSttBusy ? (
                     <span
                       className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-neutral-500 border-t-transparent"
                       aria-hidden
@@ -874,9 +1001,9 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
             </motion.button>
           </div>
         </div>
-        {reprocessError ? (
+        {recordingActionError ? (
           <p className="mt-3 text-xs leading-relaxed text-red-600" role="alert">
-            {reprocessError}
+            {recordingActionError}
           </p>
         ) : null}
       </header>
@@ -1079,9 +1206,12 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         languageOptions={MEETING_LANGUAGE_OPTIONS}
         selectedLanguageId={preferredMeetingLanguage}
         onSelectLanguageId={persistMeetingLanguage}
-        onClose={() => setReprocessOpen(false)}
-        busy={reprocessBusy}
-        onReprocess={runReprocess}
+        onClose={() => {
+          setReprocessOpen(false);
+          setHeaderLangOverride(null);
+        }}
+        busy={translateBusy}
+        onTranslate={runTranslateLocale}
       />
 
       {attendeeModel != null ? (

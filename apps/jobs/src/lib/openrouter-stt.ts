@@ -42,6 +42,9 @@ const transcribeTimedText =
 /** Max single payload to Gemini through OpenRouter (rough); raise only if you hit limits. */
 const MAX_WEBM_STT_BYTES = 18 * 1_000_000;
 
+/** Must match `DEFAULT_STT_MODEL_ID` in `apps/web/lib/stt-model-options.ts`. */
+const DEFAULT_OPENROUTER_STT_MODEL = 'google/gemini-3.1-flash-lite';
+
 /**
  * One **complete** WebM (or **concatenated** MediaRecorder parts in order; per-part
  * fragments are often invalid — Google `INVALID_ARGUMENT`).
@@ -66,7 +69,7 @@ export async function transcribeWebmWithOpenRouter(
   const model =
     opts?.model?.trim() ||
     process.env.OPENROUTER_STT_MODEL?.trim() ||
-    'google/gemini-2.5-flash';
+    DEFAULT_OPENROUTER_STT_MODEL;
   if (buf.byteLength < 1) {
     return '';
   }
@@ -134,7 +137,7 @@ export async function transcribeWebmWithOpenRouter(
     throw new Error(
       `OpenRouter STT failed (${res.status}): ${t.slice(0, 1_200)}. ` +
         (hasVideo
-          ? 'Try OPENROUTER_STT_MODEL=google/gemini-2.5-flash (video input).'
+          ? `Try OPENROUTER_STT_MODEL=${DEFAULT_OPENROUTER_STT_MODEL} (video input).`
           : 'For audio-only WebM, try OPENROUTER_STT_MODEL with a model that supports input_audio/webm.')
     );
   }
@@ -181,7 +184,7 @@ async function transcribeWebmWithOpenRouterPrompt(
   const model =
     opts?.model?.trim() ||
     process.env.OPENROUTER_STT_MODEL?.trim() ||
-    'google/gemini-2.5-flash';
+    DEFAULT_OPENROUTER_STT_MODEL;
   if (buf.byteLength < 1) {
     return '';
   }

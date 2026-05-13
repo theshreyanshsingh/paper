@@ -9,12 +9,12 @@ type Props = {
   selectedLanguageId: string;
   onSelectLanguageId: (id: string) => void;
   onClose: () => void;
-  onReprocess: () => Promise<boolean>;
+  onTranslate: (languageId: string) => Promise<boolean>;
   busy: boolean;
 };
 
 export function RecordingReprocessModal(props: Props) {
-  const { open, languageOptions, selectedLanguageId, onSelectLanguageId, onClose, onReprocess, busy } = props;
+  const { open, languageOptions, selectedLanguageId, onSelectLanguageId, onClose, onTranslate, busy } = props;
   const [localLang, setLocalLang] = useState(selectedLanguageId);
 
   useEffect(() => {
@@ -54,8 +54,8 @@ export function RecordingReprocessModal(props: Props) {
             Update meeting language
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-neutral-500">
-            Choose the language you want for this meeting summary. Re-running transcription replaces existing transcript
-            lines when the job finishes.
+            Choose the display language for the AI summary, meeting title, and transcript. Paper translates your existing
+            content — it does not re-run speech-to-text. You can switch between saved languages anytime from the header.
           </p>
         </div>
         <div className="space-y-4 px-5 py-4">
@@ -91,12 +91,12 @@ export function RecordingReprocessModal(props: Props) {
             disabled={busy}
             onClick={async () => {
               onSelectLanguageId(localLang);
-              const ok = await onReprocess();
+              const ok = await onTranslate(localLang);
               if (ok) onClose();
             }}
             className="cursor-pointer rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {busy ? 'Queueing…' : 'Reprocess'}
+            {busy ? 'Translating…' : 'Translate'}
           </button>
         </div>
       </div>

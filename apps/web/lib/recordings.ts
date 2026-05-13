@@ -53,6 +53,10 @@ export type RecordingLookup = Omit<
   aiSummaryMarkdown?: string | null;
   /** Participant emails captured at recording start (extension). */
   participantEmails?: string[];
+  /** Preferred UI locale id for this recording (D1 `recordings.ui_language_id`). */
+  uiLanguageId?: string;
+  /** Locales with a saved translated snapshot (`recording_language_variants`). */
+  availableTranslationLocales?: string[];
   transcriptSegments: Array<{
     id: string;
     sequence: number;
