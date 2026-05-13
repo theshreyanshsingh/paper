@@ -10,15 +10,16 @@ import {
 import type Redis from 'ioredis';
 import { generateRecordingAiSummaryLlm } from '../lib/openrouter-recording-summary';
 import { generateRecordingTitleLlm } from '../lib/openrouter-recording-title';
-import { RECORDING_TIMESLICE_MS } from '../lib/openrouter-stt';
+import { RECORDING_TIMESLICE_MS, transcribeWebmWithOpenRouter } from '../lib/openrouter-stt';
 import type { SttSegment } from './stt-provider';
-import { getObjectBytes } from '../lib/r2-s3-read';
+import { getObjectBytes, listObjectKeysForPrefix } from '../lib/r2-s3-read';
 
 const synthMeetingId = (recordingId: string) => `rec:${recordingId}`;
 
 const RECORDING_SEGMENT_TEXT_MAX = 64_000;
 const PART_STT_WAIT_MAX_MS = 90_000;
 const PART_STT_WAIT_INTERVAL_MS = 1_500;
+const ALLOW_FRAGMENT_STT_FALLBACK = process.env.PAPER_ALLOW_FRAGMENT_STT_FALLBACK === '1';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -167,6 +168,65 @@ async function waitForExpectedPartStt(
   return rows;
 }
 
+function isNoSpeechText(text: string): boolean {
+  return /^\(no speech detected\)$/i.test(text.trim());
+}
+
+function isRecordingPartKey(key: string): boolean {
+  return /\/part-\d+\.webm$/i.test(key);
+}
+
+async function transcribeConcatenatedRecording(
+  ev: RecordingTranscriptionRequestedEvent,
+  wallClockMs: number | undefined
+): Promise<{ transcriptMarkdown: string; segments: SttSegment[] } | null> {
+  const keys = await listObjectKeysForPrefix(ev.r2Prefix);
+  if ('error' in keys) {
+    console.warn('[recording-stt] full STT R2 list failed', ev.recordingId, keys.error);
+    return null;
+  }
+  const partKeys = keys.filter(isRecordingPartKey).sort();
+  if (partKeys.length === 0) {
+    console.warn('[recording-stt] full STT no R2 part keys', ev.recordingId, ev.r2Prefix);
+    return null;
+  }
+  if (ev.expectedParts != null && partKeys.length < ev.expectedParts) {
+    console.warn('[recording-stt] full STT missing R2 parts', ev.recordingId, partKeys.length, '/', ev.expectedParts);
+    return null;
+  }
+
+  const buffers: Buffer[] = [];
+  let total = 0;
+  for (const key of partKeys) {
+    const buf = await getObjectBytes(key);
+    if ('error' in buf) {
+      console.warn('[recording-stt] full STT R2 get failed', ev.recordingId, key, buf.error);
+      return null;
+    }
+    buffers.push(buf);
+    total += buf.byteLength;
+  }
+
+  const text = (await transcribeWebmWithOpenRouter(Buffer.concat(buffers, total), {
+    model: ev.openRouterSttModel,
+  })).trim();
+  if (!text || isNoSpeechText(text)) {
+    return null;
+  }
+
+  const endMs = wallClockMs ?? Math.max(RECORDING_TIMESLICE_MS, partKeys.length * RECORDING_TIMESLICE_MS);
+  const segment: SttSegment = {
+    text: text.slice(0, RECORDING_SEGMENT_TEXT_MAX),
+    startMs: 0,
+    endMs,
+    speakerLabel: undefined,
+  };
+  return {
+    segments: [segment],
+    transcriptMarkdown: segmentsToTranscriptMarkdown([segment]),
+  };
+}
+
 function segmentsFromPartStt(
   parts: { partIndex: number; text: string }[],
   wallClockMs: number | undefined
@@ -219,10 +279,6 @@ export async function processRecordingTranscription(
   const rawCol = await resolveBrowserSpeechPayload(base, secret, ev.recordingId);
   const parsedRaw = parseBrowserSpeechRawColumn(rawCol);
   const useBrowserSpeech = parsedRaw.plainTextForModel.trim().length > 0;
-  const partRows =
-    ev.expectedParts != null
-      ? await waitForExpectedPartStt(base, secret, ev.recordingId, ev.expectedParts)
-      : await fetchRecordingPartStt(base, secret, ev.recordingId);
 
   let segments: SttSegment[] = [];
   let transcriptMarkdown = '';
@@ -245,34 +301,17 @@ export async function processRecordingTranscription(
     ];
   };
 
-  if (partRows.length > 0) {
-    console.log('[recording-stt] merge incremental part STT rows', ev.recordingId, partRows.length);
-    const raw = segmentsFromPartStt(partRows, wallClockMs);
-    /**
-     * Coarsen to ≤ `BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS` segments. A 3-hour recording at 4 s
-     * parts emits ~2 700 raw rows; the cap merges adjacent rows into ~500 longer windows so
-     * downstream D1 inserts, embedding jobs, and Postgres writes are bounded regardless of
-     * meeting length. Timestamps remain monotonic.
-     */
-    const timed = mergeTimedSegmentsForCap(
-      raw.map((s) => ({
-        text: s.text,
-        startMs: s.startMs,
-        endMs: s.endMs,
-        speakerLabel: s.speakerLabel,
-      })),
-      BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
-      BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
-    );
-    segments = timed.map((s) => ({
-      text: s.text,
-      startMs: s.startMs,
-      endMs: s.endMs,
-      speakerLabel: s.speakerLabel,
-    }));
-    transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
+  const fullRecordingStt = await transcribeConcatenatedRecording(ev, wallClockMs).catch((e) => {
+    console.warn('[recording-stt] full recording STT failed; falling back', ev.recordingId, e);
+    return null;
+  });
+
+  if (fullRecordingStt) {
+    console.log('[recording-stt] using full recording STT', ev.recordingId);
+    segments = fullRecordingStt.segments;
+    transcriptMarkdown = fullRecordingStt.transcriptMarkdown;
   } else if (useBrowserSpeech) {
-    console.log('[recording-stt] no part STT rows yet; using browser speech only', ev.recordingId);
+    console.log('[recording-stt] full STT unavailable; using browser speech only', ev.recordingId);
     if (parsedRaw.payload) {
       const timed = mergeTimedSegmentsForCap(
         browserSpeechPayloadToTimedSegments(parsedRaw.payload, {
@@ -296,9 +335,39 @@ export async function processRecordingTranscription(
     } else {
       legacyBrowserSpeechSingleSegment();
     }
+  } else if (ALLOW_FRAGMENT_STT_FALLBACK) {
+    const partRows =
+      ev.expectedParts != null
+        ? await waitForExpectedPartStt(base, secret, ev.recordingId, ev.expectedParts)
+        : await fetchRecordingPartStt(base, secret, ev.recordingId);
+
+    if (partRows.length > 0) {
+      console.warn('[recording-stt] using fragment STT fallback', ev.recordingId, partRows.length);
+      const raw = segmentsFromPartStt(partRows, wallClockMs);
+      const timed = mergeTimedSegmentsForCap(
+        raw.map((s) => ({
+          text: s.text,
+          startMs: s.startMs,
+          endMs: s.endMs,
+          speakerLabel: s.speakerLabel,
+        })),
+        BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
+        BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
+      );
+      segments = timed.map((s) => ({
+        text: s.text,
+        startMs: s.startMs,
+        endMs: s.endMs,
+        speakerLabel: s.speakerLabel,
+      }));
+      transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
+    } else {
+      console.warn('[recording-stt] fragment fallback enabled but no part STT rows', ev.recordingId);
+      transcriptMarkdown = '';
+    }
   } else {
     console.warn(
-      '[recording-stt] no part STT and no browser speech — empty transcript',
+      '[recording-stt] full STT unavailable and fragment STT fallback disabled — empty transcript',
       ev.recordingId,
       ev.r2Prefix
     );

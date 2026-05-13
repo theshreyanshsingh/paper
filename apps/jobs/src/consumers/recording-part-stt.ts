@@ -6,6 +6,10 @@ import { transcribeWebmWithOpenRouter } from '../lib/openrouter-stt';
  * One uploaded WebM part: download single object from R2, STT, persist row for finalize merge.
  */
 export async function processRecordingPartTranscription(ev: RecordingPartTranscriptionQueuedEvent): Promise<void> {
+  if (process.env.PAPER_ENABLE_FRAGMENT_STT !== '1') {
+    console.log('[recording-part-stt] skip fragment STT (full-recording STT owns final transcript)', ev.recordingId, ev.partIndex);
+    return;
+  }
   const base = process.env.PAPER_API_BASE?.replace(/\/$/, '');
   const secret = process.env.PAPER_INTERNAL_SECRET;
   if (!base || !secret) {
