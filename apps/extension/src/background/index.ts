@@ -1,6 +1,6 @@
 import { PAPER_MESSAGE } from '../lib/messages';
 import { PAPER_INPAGE_HOST_ID } from '../lib/inpage-ids';
-import { isInjectableUrl } from '../lib/injectable-tab';
+import { isInjectableUrl, isSupportedMeetingUrl } from '../lib/injectable-tab';
 import {
   getAppBaseUrl,
   getIncludeMicrophone,
@@ -111,6 +111,136 @@ async function showInPagePanel(tabId: number | undefined): Promise<void> {
     });
   } catch {
     // Ignore restricted or closed tabs.
+  }
+}
+
+async function toggleUnsupportedTabPopup(tabId: number): Promise<void> {
+  console.log('paper bg: toggleUnsupportedTabPopup begin', { tabId });
+  try {
+    const fontUrl = chrome.runtime.getURL('font/InstrumentSerif-Regular.woff2');
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (paperHostId: string, serifFontUrl: string) => {
+        const hostId = 'paper-extension-unsupported-host';
+        const existing = document.getElementById(hostId);
+        if (existing) {
+          existing.remove();
+          return;
+        }
+        document.getElementById(paperHostId)?.remove();
+
+        const FONT_FAMILY = 'Paper Instrument Serif Popup';
+        const serifStack = `"${FONT_FAMILY}", "Instrument Serif", Georgia, "Times New Roman", serif`;
+        if (!document.fonts.check(`1em "${FONT_FAMILY}"`)) {
+          void fetch(serifFontUrl)
+            .then((r) => r.arrayBuffer())
+            .then((buffer) => {
+              const face = new FontFace(FONT_FAMILY, buffer, {
+                style: 'normal',
+                weight: '400',
+              });
+              return face.load().then((loaded) => {
+                document.fonts.add(loaded);
+              });
+            })
+            .catch(() => undefined);
+        }
+
+        const host = document.createElement('div');
+        host.id = hostId;
+        Object.assign(host.style, {
+          position: 'fixed',
+          top: '16px',
+          right: '16px',
+          zIndex: '2147483647',
+          width: 'min(360px, calc(100vw - 32px))',
+          color: '#171717',
+          fontFamily:
+            'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        });
+
+        const card = document.createElement('div');
+        Object.assign(card.style, {
+          boxSizing: 'border-box',
+          border: '1px solid rgba(23,23,23,.12)',
+          borderRadius: '20px',
+          background: '#fff',
+          padding: '22px',
+          boxShadow: '0 18px 55px rgba(23,23,23,.14)',
+        });
+
+        const brand = document.createElement('div');
+        brand.textContent = 'Paper';
+        Object.assign(brand.style, {
+          fontFamily: serifStack,
+          fontSize: '32px',
+          lineHeight: '1',
+          fontWeight: '400',
+          letterSpacing: '-.02em',
+        });
+
+        const title = document.createElement('div');
+        title.textContent = 'Open Paper on a meeting tab';
+        Object.assign(title.style, {
+          marginTop: '18px',
+          fontSize: '20px',
+          lineHeight: '1.2',
+          fontWeight: '700',
+        });
+
+        const body = document.createElement('p');
+        body.textContent =
+          'Paper works on Google Meet, Microsoft Teams, and Zoom meeting tabs in Chrome.';
+        Object.assign(body.style, {
+          margin: '10px 0 0',
+          fontSize: '14px',
+          lineHeight: '1.45',
+          color: '#404040',
+        });
+
+        const help = document.createElement('p');
+        help.textContent = 'Switch to your meeting tab, then click the Paper extension icon again.';
+        Object.assign(help.style, {
+          margin: '8px 0 0',
+          fontSize: '13px',
+          lineHeight: '1.45',
+          color: '#737373',
+        });
+
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.textContent = 'Close';
+        Object.assign(close.style, {
+          marginTop: '18px',
+          width: '100%',
+          border: '0',
+          borderRadius: '10px',
+          background: '#171717',
+          color: '#fff',
+          padding: '10px 12px',
+          font: 'inherit',
+          fontSize: '14px',
+          fontWeight: '600',
+          cursor: 'pointer',
+        });
+        close.addEventListener('click', () => {
+          host.remove();
+        });
+
+        card.append(brand, title, body, help, close);
+        host.append(card);
+        document.documentElement.appendChild(host);
+      },
+      args: [PAPER_INPAGE_HOST_ID, fontUrl],
+    });
+    console.log('paper bg: toggleUnsupportedTabPopup injected');
+  } catch (err) {
+    console.warn('paper bg: toggleUnsupportedTabPopup failed', err);
+    void chrome.action.setBadgeText({ text: '!' });
+    void chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' });
+    setTimeout(() => {
+      void chrome.action.setBadgeText({ text: '' });
+    }, 3000);
   }
 }
 
@@ -232,13 +362,12 @@ chrome.action.onClicked.addListener((tab) => {
   }
   const tabId = tab.id;
   void (async () => {
-    if (!isInjectableUrl(tab.url)) {
-      void chrome.action.setBadgeText({ text: '!' });
-      void chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' });
-      // Rely on badge: notifications need iconUrl in MV3 types / packaging.
-      setTimeout(() => {
-        void chrome.action.setBadgeText({ text: '' });
-      }, 3000);
+    const url = tab.url;
+    const injectable = isInjectableUrl(url);
+    const supported = isSupportedMeetingUrl(url);
+    console.log('paper bg: action click', { tabId, url, injectable, supported });
+    if (!injectable || !supported) {
+      await toggleUnsupportedTabPopup(tabId);
       return;
     }
     try {

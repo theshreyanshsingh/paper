@@ -1,8 +1,7 @@
 /**
  * Main column + header: centered, ~**60% of viewport** on `md+` (`w-3/5`); full width on small screens.
  */
-export const mktContainer =
-  'mx-auto w-full min-w-0 max-w-full px-4 sm:px-6 md:w-3/5';
+export const mktContainer = 'mx-auto w-full min-w-0 max-w-full px-4 sm:px-6 md:w-3/5';
 
 /**
  * Instrument Serif: reserve for the hero h1 and top-level section titles only. Body/labels use `font-sans`.
@@ -22,4 +21,5 @@ export const mktKickerPill =
  * `NEXT_PUBLIC_CHROME_EXTENSION_URL`.
  */
 export const chromeExtensionUrl =
-  process.env.NEXT_PUBLIC_CHROME_EXTENSION_URL ?? 'https://chrome.google.com/webstore';
+  process.env.NEXT_PUBLIC_CHROME_EXTENSION_URL ??
+  'https://chromewebstore.google.com/detail/paper/dgdceeledcbapfbkedodikhdbnbepkik';
