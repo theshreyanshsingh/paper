@@ -81,7 +81,9 @@ async function acquireStreamId(
 
   const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!activeTab) {
-    throw new Error('Could not find an active tab to record. Switch to the tab you want to record and try again.');
+    throw new Error(
+      'Could not find an active tab to record. Switch to the tab you want to record and try again.'
+    );
   }
   const streamId = await chooseDesktopStreamId(pickerSources, activeTab);
   return { streamId, pickedKind: 'desktop', pickedTabInfo: activeTab };
@@ -188,10 +190,11 @@ chrome.runtime.onConnect.addListener((port) => {
     const fromPortIncludeMic = m.includeMicrophone;
     const displayTitle = typeof m.displayTitle === 'string' ? m.displayTitle : undefined;
     const rawParticipants = m.participantEmails;
-    const participantEmails =
-      Array.isArray(rawParticipants)
-        ? rawParticipants.filter((x): x is string => typeof x === 'string').slice(0, MAX_RECORDING_PARTICIPANT_EMAILS)
-        : [];
+    const participantEmails = Array.isArray(rawParticipants)
+      ? rawParticipants
+          .filter((x): x is string => typeof x === 'string')
+          .slice(0, MAX_RECORDING_PARTICIPANT_EMAILS)
+      : [];
 
     /**
      * IMPORTANT: do NOT await anything before `acquireStreamId`. Storage / fetch / offscreen
@@ -202,7 +205,9 @@ chrome.runtime.onConnect.addListener((port) => {
       try {
         const acquired = await acquireStreamId(mode, requestedTabId, senderTabId);
         const includeMicrophone =
-          typeof fromPortIncludeMic === 'boolean' ? fromPortIncludeMic : await getIncludeMicrophone();
+          typeof fromPortIncludeMic === 'boolean'
+            ? fromPortIncludeMic
+            : await getIncludeMicrophone();
         await withServiceWorkerHeartbeat(
           startCaptureWithMode(mode, acquired, includeMicrophone, displayTitle, participantEmails)
         );
@@ -243,7 +248,8 @@ chrome.action.onClicked.addListener((tab) => {
         func: (hostId: string) => {
           const h = document.getElementById(hostId);
           if (h) {
-            h.style.display = h.style.display === 'none' || h.style.display === '' ? 'block' : 'none';
+            h.style.display =
+              h.style.display === 'none' || h.style.display === '' ? 'block' : 'none';
           }
         },
         args: [PAPER_INPAGE_HOST_ID],
@@ -254,11 +260,15 @@ chrome.action.onClicked.addListener((tab) => {
   })();
 });
 
-const DEFAULT_TRUSTED_APP_ORIGINS = [
-  'https://paper.nearzero.dev',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
-] as const;
+const PAPER_PRODUCTION_APP_ORIGIN = 'https://paper.nearzero.dev' as const;
+
+function trustedDefaultAppOrigins(): readonly string[] {
+  const allowLoopback = import.meta.env.VITE_ALLOW_LOOPBACK_APP_STORAGE === '1';
+  if (import.meta.env.MODE === 'production' && !allowLoopback) {
+    return [PAPER_PRODUCTION_APP_ORIGIN];
+  }
+  return [PAPER_PRODUCTION_APP_ORIGIN, 'http://localhost:3000', 'http://127.0.0.1:3000'];
+}
 
 async function isTrustedAppOrigin(u: string | undefined): Promise<boolean> {
   if (!u) {
@@ -266,7 +276,7 @@ async function isTrustedAppOrigin(u: string | undefined): Promise<boolean> {
   }
   try {
     const o = new URL(u);
-    if ((DEFAULT_TRUSTED_APP_ORIGINS as readonly string[]).includes(o.origin)) {
+    if (trustedDefaultAppOrigins().includes(o.origin)) {
       return true;
     }
     const configured = new URL(await getAppBaseUrl());

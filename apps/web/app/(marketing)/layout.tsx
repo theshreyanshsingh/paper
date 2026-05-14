@@ -31,6 +31,9 @@ async function MarketingLayoutInner({ children }: { children: React.ReactNode })
                   <a className={item} href="/llms.txt" rel="noreferrer">
                     llms.txt
                   </a>
+                  <Link className={item} href="/privacy">
+                    Privacy
+                  </Link>
                   {/* <Link className={item} href="/pricing">
                     Pricing
                   </Link> */}
@@ -65,7 +68,10 @@ async function MarketingLayoutInner({ children }: { children: React.ReactNode })
         {children}
         <footer className="py-16 text-center font-sans text-sm text-neutral-600">
           <div className={mktContainer}>
-            <p>Paper captures Meet, Teams, and Zoom in Chrome so you can focus on the conversation, not the scramble after.</p>
+            <p>
+              Paper captures Meet, Teams, and Zoom in Chrome so you can focus on the conversation,
+              not the scramble after.
+            </p>
           </div>
         </footer>
       </div>

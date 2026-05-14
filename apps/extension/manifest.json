@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Paper",
-  "version": "0.0.0",
-  "description": "Meeting copilot: capture, transcribe, and ask the Paper API.",
+  "version": "1.0.0",
+  "description": "Paper: capture, transcribe, and ask the AI.",
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com;"
   },
@@ -23,18 +23,11 @@
   "host_permissions": ["http://*/*", "https://*/*"],
   "web_accessible_resources": [
     {
-      "resources": [
-        "font/InstrumentSerif-Regular.ttf",
-        "font/InstrumentSerif-Regular.woff2"
-      ],
+      "resources": ["font/InstrumentSerif-Regular.ttf", "font/InstrumentSerif-Regular.woff2"],
       "matches": ["http://*/*", "https://*/*"]
     },
     {
-      "resources": [
-        "app/mic-grant/embed.html",
-        "mic-embed.js",
-        "chunks/*.js"
-      ],
+      "resources": ["app/mic-grant/embed.html", "mic-embed.js", "chunks/*.js"],
       "matches": ["http://*/*", "https://*/*", "http://localhost/*", "http://127.0.0.1/*"]
     }
   ],

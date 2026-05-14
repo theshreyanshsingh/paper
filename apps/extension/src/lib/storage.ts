@@ -19,45 +19,24 @@ import {
 const LEGACY_APP_BASE_KEY = 'paperAppBaseUrl';
 
 /** Dev/watch builds set `VITE_ALLOW_LOOPBACK_APP_STORAGE=1` so localhost overrides still work. */
-function allowLoopbackStorageOverride(): boolean {
+function allowBaseUrlStorageOverride(): boolean {
   const v = import.meta.env.VITE_ALLOW_LOOPBACK_APP_STORAGE;
-  return v === '1' || v === 'true';
-}
-
-function isLoopbackUrl(urlStr: string): boolean {
-  try {
-    const u = new URL(urlStr);
-    return u.hostname === 'localhost' || u.hostname === '127.0.0.1';
-  } catch {
-    return false;
-  }
-}
-
-function bundledDefaultIsHttps(defaultUrl: string): boolean {
-  try {
-    return new URL(defaultUrl).protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return v === '1' || v === 'true' || import.meta.env.MODE !== 'production';
 }
 
 /**
- * Production `vite build` ships https defaults; many testers still have `localhost` left in
- * `chrome.storage.local` from an older dev session — that would override defaults and send
- * "Continue in your browser" to the wrong origin. Drop stale loopback storage for prod bundles.
+ * Production packages must use the compiled Paper origins. Dev/watch builds may still override
+ * them in storage for local web/API iteration.
  */
-function shouldDropStaleLoopbackStorage(storedUrl: string, defaultUrl: string): boolean {
-  if (allowLoopbackStorageOverride()) return false;
-  if (import.meta.env.MODE !== 'production') return false;
-  if (!bundledDefaultIsHttps(defaultUrl)) return false;
-  return isLoopbackUrl(storedUrl);
+function shouldDropStoredBaseUrl(): boolean {
+  return !allowBaseUrlStorageOverride();
 }
 
 export async function getAppBaseUrl(): Promise<string> {
   const raw = await chrome.storage.local.get([PAPER_APP_BASE_KEY, LEGACY_APP_BASE_KEY]);
   const current = raw[PAPER_APP_BASE_KEY] as unknown;
   if (typeof current === 'string' && current.length > 0) {
-    if (shouldDropStaleLoopbackStorage(current, PAPER_DEFAULT_APP_BASE)) {
+    if (shouldDropStoredBaseUrl()) {
       await chrome.storage.local.remove([PAPER_APP_BASE_KEY, LEGACY_APP_BASE_KEY]);
       return PAPER_DEFAULT_APP_BASE;
     }
@@ -65,7 +44,7 @@ export async function getAppBaseUrl(): Promise<string> {
   }
   const legacy = raw[LEGACY_APP_BASE_KEY] as unknown;
   if (typeof legacy === 'string' && legacy.length > 0) {
-    if (shouldDropStaleLoopbackStorage(legacy, PAPER_DEFAULT_APP_BASE)) {
+    if (shouldDropStoredBaseUrl()) {
       await chrome.storage.local.remove([PAPER_APP_BASE_KEY, LEGACY_APP_BASE_KEY]);
       return PAPER_DEFAULT_APP_BASE;
     }
@@ -83,7 +62,7 @@ export async function getApiBaseUrl(): Promise<string> {
   const raw = await chrome.storage.local.get([PAPER_API_BASE_KEY]);
   const v = raw[PAPER_API_BASE_KEY] as unknown;
   if (typeof v === 'string' && v.length > 0) {
-    if (shouldDropStaleLoopbackStorage(v, PAPER_DEFAULT_API_BASE)) {
+    if (shouldDropStoredBaseUrl()) {
       await chrome.storage.local.remove([PAPER_API_BASE_KEY]);
       return PAPER_DEFAULT_API_BASE;
     }
@@ -176,7 +155,10 @@ export async function getExtMicPrimer(): Promise<boolean> {
 }
 
 /** Loads workspace preference from API (defaults to enabled when unreachable). */
-export async function fetchExtensionParticipantEmailsEnabled(accessToken: string, apiBase: string): Promise<boolean> {
+export async function fetchExtensionParticipantEmailsEnabled(
+  accessToken: string,
+  apiBase: string
+): Promise<boolean> {
   const base = apiBase.replace(/\/$/, '');
   try {
     const res = await fetch(`${base}/v1/me/extension-preferences`, {
