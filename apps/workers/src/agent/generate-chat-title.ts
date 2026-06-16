@@ -1,5 +1,6 @@
 import type { AgentExecutionContext } from './context';
 import type { PaperBindings } from '../types';
+import { getOpenRouterJsonHeaders } from '../lib/openrouter-client';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -58,12 +59,7 @@ async function generateAgentChatTitleLlm(env: PaperBindings, firstMessage: strin
 
   const res = await fetch(OPENROUTER_URL, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': env.PAPER_APP_URL ?? 'http://localhost:3000',
-      'X-Title': 'Paper',
-    },
+    headers: getOpenRouterJsonHeaders(env, apiKey),
     body: JSON.stringify({
       model,
       max_tokens: 48,

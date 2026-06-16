@@ -27,5 +27,7 @@ bucket_name = "paper"
 [vars]
 PAPER_VERSION = "0.0.0"
 PAPER_APP_URL = "https://paper.nearzero.dev"
+OPENROUTER_HTTP_REFERER = "https://superblocks.xyz"
+OPENROUTER_X_TITLE = "Superblocks"
 OPENROUTER_CHAT_MODEL = "moonshotai/kimi-k2.6"
 PAPER_ENQUEUE_BASE_URL = "https://jobs.nearzero.dev"

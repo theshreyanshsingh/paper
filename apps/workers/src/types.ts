@@ -37,6 +37,12 @@ export type PaperBindings = {
   OPENROUTER_FOLLOWUPS_MODEL?: string;
   /** OpenRouter model for extension live tab-audio chunk STT (e.g. `google/gemini-2.0-flash-001`). */
   OPENROUTER_STT_MODEL?: string;
+  /** Public site URL for OpenRouter `HTTP-Referer` attribution (first choice). */
+  OPENROUTER_HTTP_REFERER?: string;
+  /** App name for OpenRouter `X-Title` attribution. */
+  OPENROUTER_X_TITLE?: string;
+  /** Alias for referer when `OPENROUTER_HTTP_REFERER` is unset. */
+  OPENROUTER_APP_URL?: string;
   /** Tavily API key for dashboard agent `paper_web_search` (optional; missing key returns a clear tool message). */
   TAVILY_API_KEY?: string;
 };

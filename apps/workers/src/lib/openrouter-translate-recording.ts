@@ -1,5 +1,6 @@
 import type { PaperBindings } from '../types';
 import { z } from 'zod';
+import { getOpenRouterJsonHeaders } from './openrouter-client';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -107,12 +108,7 @@ Rules:
 
   const res = await fetch(OPENROUTER_URL, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': env.PAPER_APP_URL ?? 'http://localhost:3000',
-      'X-Title': 'Paper',
-    },
+    headers: getOpenRouterJsonHeaders(env, apiKey),
     body: JSON.stringify({
       model,
       temperature: 0.2,

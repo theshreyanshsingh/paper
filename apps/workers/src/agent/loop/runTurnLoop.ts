@@ -31,6 +31,7 @@ import {
 } from './openrouter';
 import type { AccumulatedAssistantToolCall } from './openrouter';
 import type { PaperBindings } from '../../types';
+import { getOpenRouterJsonHeaders } from '../../lib/openrouter-client';
 
 /** First https URL after the Tavily citation block (full tool body, before wire truncation). */
 function firstCitationUrlFromWebSearchResult(full: string): string | undefined {
@@ -189,12 +190,7 @@ async function invokeModelStream(params: {
   }
   return fetch(OPENROUTER_URL, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${params.apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': params.env.PAPER_APP_URL ?? 'http://localhost:3000',
-      'X-Title': 'Paper',
-    },
+    headers: getOpenRouterJsonHeaders(params.env, params.apiKey),
     body: JSON.stringify(body),
     signal: params.signal,
   });
