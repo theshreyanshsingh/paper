@@ -504,17 +504,31 @@ app.post('/recording/:recordingId/part-stt', requireInternal, async (c) => {
   return c.json({ ok: true });
 });
 
-/** Jobs: list incremental part STT rows for merge (ordered by part_index). */
+/**
+ * Jobs: list incremental part STT rows for merge (ordered by part_index). `?partIndex=N` returns
+ * only that part's row (the part job checks whether it was already transcribed).
+ */
 app.get('/recording/:recordingId/part-stt', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }
   const recordingId = c.req.param('recordingId');
-  const q = await c.env.DB.prepare(
-    'SELECT part_index, text FROM recording_part_stt WHERE recording_id = ?1 ORDER BY part_index ASC'
-  )
-    .bind(recordingId)
-    .all<{ part_index: number; text: string }>();
+  const partIndexRaw = c.req.query('partIndex');
+  let partIndex: number | null = null;
+  if (partIndexRaw !== undefined) {
+    partIndex = Number(partIndexRaw);
+    if (!Number.isInteger(partIndex) || partIndex < 0) {
+      return c.json({ error: 'Invalid partIndex' }, 400);
+    }
+  }
+  const q = await (partIndex === null
+    ? c.env.DB.prepare(
+        'SELECT part_index, text FROM recording_part_stt WHERE recording_id = ?1 ORDER BY part_index ASC'
+      ).bind(recordingId)
+    : c.env.DB.prepare(
+        'SELECT part_index, text FROM recording_part_stt WHERE recording_id = ?1 AND part_index = ?2'
+      ).bind(recordingId, partIndex)
+  ).all<{ part_index: number; text: string }>();
   const rows = q.results ?? [];
   return c.json({
     parts: rows.map((r) => ({ partIndex: r.part_index, text: r.text })),

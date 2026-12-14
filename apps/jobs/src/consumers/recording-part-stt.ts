@@ -48,12 +48,36 @@ export async function upsertPartStt(recordingId: string, partIndex: number, text
 }
 
 /**
+ * Part jobs queued by a Regenerate merge (`enqueuePartJobs` in `recording-stt.ts`) carry an
+ * idempotency key ending in `-re-<runId>`; upload-time jobs use `rec-<id>-part-<n>`. The event has
+ * no explicit flag, and the model is no marker either (upload jobs carry the Worker's default).
+ */
+export function isRetranscribePartEvent(ev: Pick<RecordingPartTranscriptionQueuedEvent, 'idempotencyKey'>): boolean {
+  return /-re-\d+$/.test(ev.idempotencyKey);
+}
+
+async function partSttRowExists(recordingId: string, partIndex: number): Promise<boolean> {
+  const r = await internalFetchOk(
+    `/v1/internal/recording/${encodeURIComponent(recordingId)}/part-stt?partIndex=${partIndex}`
+  );
+  const j = (await r.json()) as { parts?: Array<{ partIndex: number }> };
+  return (j.parts ?? []).some((p) => p.partIndex === partIndex);
+}
+
+/**
  * One standalone WebM segment: download single object from R2, STT, persist row for finalize merge.
  * Any failure throws so the queue registry retries with backoff (and the merge step transcribes
  * the part inline if it is still missing).
+ *
+ * Skipped when the part already has a row (the merge transcribed it inline, or an upload retry
+ * queued it twice), except in a Regenerate run, which transcribes every part again.
  */
 export async function processRecordingPartTranscription(ev: RecordingPartTranscriptionQueuedEvent): Promise<void> {
   internalApiConfig();
+  if (!isRetranscribePartEvent(ev) && (await partSttRowExists(ev.recordingId, ev.partIndex))) {
+    console.log('[recording-part-stt] skip: part already transcribed', ev.recordingId, ev.partIndex);
+    return;
+  }
   // The recording's workspace pays: its own OpenRouter key when it has one.
   const credential = await resolveOpenRouterCredential(ev.workspaceId);
   if (!credential) {
