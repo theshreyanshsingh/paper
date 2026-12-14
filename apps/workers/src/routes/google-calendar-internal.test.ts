@@ -514,7 +514,11 @@ describe('recording start', () => {
     // Without a calendar match the AI title still fills an empty title, as before.
     await run(`DELETE FROM google_calendar_connections`);
     const plain = await startRecording({ sourceUrl: MEET });
-    await call('/recording/complete-stt', { recordingId: plain.recordingId, suggestedTitle: 'Discussion about quarterly budget' });
+    await call('/recording/complete-stt', {
+      recordingId: plain.recordingId,
+      transcriptMarkdown: '## Transcript',
+      suggestedTitle: 'Discussion about quarterly budget',
+    });
     expect(await recording(plain.recordingId)).toEqual({ title: 'Discussion about quarterly budget' });
   });
 
