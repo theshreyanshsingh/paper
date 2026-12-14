@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { DoodleArrow, DoodleIcon, ScribbleUnderline } from '@/components/marketing/doodles';
+import { DoodleIcon, ScribbleUnderline } from '@/components/marketing/doodles';
 import { mktButton, mktButtonBuy, mktCard, mktIconWiggle } from '@/lib/marketing';
 import { cloudPrice, cloudYearlyPerMonth, cloudYearlySavingsPercent, selfHostingGuideUrl } from '@/lib/pricing';
 
@@ -33,7 +33,8 @@ export function PricingPlans() {
   return (
     <div>
       <div className="flex flex-col items-center gap-2">
-        <div className="relative">
+        {/* Top margin leaves room for the Save bubble above the switch. */}
+        <div className="relative mt-6">
           <div
             role="radiogroup"
             aria-label="Billing period"
@@ -48,37 +49,30 @@ export function PricingPlans() {
                   role="radio"
                   aria-checked={on}
                   onClick={() => setInterval(v)}
-                  className={`inline-flex items-center gap-1.5 rounded px-2 py-1 font-sans text-sm font-medium transition ${
+                  className={`relative inline-flex items-center rounded px-2 py-1 font-sans text-sm font-medium transition ${
                     on ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:text-neutral-900'
                   }`}
                 >
                   {v === 'monthly' ? 'Monthly' : 'Yearly'}
                   {v === 'yearly' ? (
-                    <span
-                      className={`rounded px-1 py-px text-[11px] font-semibold leading-4 transition ${
-                        on ? 'bg-white text-neutral-900' : 'bg-neutral-900 text-white'
-                      }`}
-                    >
+                    // Speech bubble above the option, tail pointing down at it.
+                    <span className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 -rotate-3 whitespace-nowrap rounded-md bg-neutral-900 px-1.5 py-0.5 text-[11px] font-semibold leading-4 text-white shadow-[2px_2px_0_0_rgba(23,23,23,0.18)]">
                       Save {cloudYearlySavingsPercent}%
+                      <span aria-hidden className="absolute -bottom-1 left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 bg-neutral-900" />
                     </span>
                   ) : null}
                 </button>
               );
             })}
           </div>
-          {/* Hand-drawn margin note pointing at the yearly option (wide screens only). */}
-          <div
-            aria-hidden
-            className="pointer-events-none absolute left-full top-1/2 ml-1 hidden -translate-y-[85%] items-end gap-1 sm:flex"
-          >
-            <DoodleArrow className="h-7 w-12 -scale-x-100 rotate-[18deg] text-neutral-500" />
-            <span className="-rotate-6 whitespace-nowrap pb-4 font-sans text-xs font-medium text-neutral-600">
-              2 months on us
-            </span>
-          </div>
         </div>
         <p className="font-sans text-xs text-neutral-500">
-          Pay yearly and get 2 months free: ${cloudPrice.yearly} instead of ${cloudPrice.monthly * 12}.
+          Pay yearly and get{' '}
+          <span className="relative inline-block font-semibold text-neutral-900">
+            2 months free
+            <ScribbleUnderline className="pointer-events-none absolute -bottom-1.5 left-0 h-2 w-full text-neutral-900" />
+          </span>
+          : ${cloudPrice.yearly} instead of ${cloudPrice.monthly * 12}.
         </p>
       </div>
 
