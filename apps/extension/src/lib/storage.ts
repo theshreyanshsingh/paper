@@ -17,6 +17,8 @@ import {
 } from '@paper/shared';
 
 const LEGACY_APP_BASE_KEY = 'paperAppBaseUrl';
+/** `chrome.storage.local`: badge the Paper icon ("REC?") when a call starts in a meeting tab (default on). */
+export const PAPER_ASK_TO_RECORD_KEY = 'paperAskToRecord';
 
 /** Dev/watch builds set `VITE_ALLOW_LOOPBACK_APP_STORAGE=1` so localhost overrides still work. */
 function allowBaseUrlStorageOverride(): boolean {
@@ -147,6 +149,11 @@ export async function getIncludeMicrophone(): Promise<boolean> {
 
 export async function setIncludeMicrophone(on: boolean): Promise<void> {
   await chrome.storage.local.set({ [PAPER_INCLUDE_MIC_KEY]: on });
+}
+
+export async function getAskToRecord(): Promise<boolean> {
+  const raw = await chrome.storage.local.get([PAPER_ASK_TO_RECORD_KEY]);
+  return raw[PAPER_ASK_TO_RECORD_KEY] !== false;
 }
 
 export async function getExtMicPrimer(): Promise<boolean> {

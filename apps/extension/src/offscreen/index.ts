@@ -1,5 +1,14 @@
 import type { RecordingMode } from '@paper/shared';
-import { deletePart, deleteRecording, mutateRecording, putPart as queuePart, putRecording } from '../lib/upload-queue';
+import {
+  deletePart,
+  deleteRecording,
+  getRecording,
+  mutateRecording,
+  putPartial,
+  putPartReplacingPartials,
+  putRecording,
+  type QueuedMoment,
+} from '../lib/upload-queue';
 import { configureUploader, isDraining, kickDrain, pendingPartsFor, resumeAll, uploadBlobDirect, waitForFinalized } from './uploader';
 import { createSegmenter, type Segmenter } from './segmenter';
 
@@ -19,6 +28,16 @@ const MIC_GUM: MediaStreamConstraints = {
 /** How long Stop waits for the queue to flush + finalize before handing off to background upload. */
 const STOP_WAIT_MS = 45_000;
 const KEEPALIVE_MS = 20_000;
+/** The part being recorded is saved this often, so a crash or browser quit loses at most this much. */
+const PART_TIMESLICE_MS = 5_000;
+/** Tells the Worker the recorder is alive (paused or not); it finalizes ~3 min after this stops. */
+const HEARTBEAT_MS = 30_000;
+/** Same cap as the Worker's. */
+const MAX_MOMENTS = 500;
+/** Moments sent in the unload finalize (keepalive bodies are limited to 64 KB). */
+const MAX_UNLOAD_MOMENTS = 200;
+/** How long a stopped recording is watched for its finalize (to skip the unload finalize after it). */
+const MAX_FINALIZE_WATCH_MS = 24 * 60 * 60 * 1000;
 
 type StartRecordingMessage = {
   target: 'paper-offscreen';
@@ -78,7 +97,134 @@ type RecordingHandle = {
   mediaStartedAtMs: number;
   /** Stop capture now (idempotent); resolves like `finished`. */
   finishRecording?: () => Promise<StopResult>;
+  /** Set while paused: when the pause began. */
+  pausedAtMs: number | null;
+  /** Paused time before the current pause. */
+  pausedTotalMs: number;
+  moments: QueuedMoment[];
+  /** Parts handed over so far (the next part index). */
+  partsProduced: () => number;
+  /** The Worker confirmed finalize: nothing is owed if the page unloads now. */
+  finalizeDone: boolean;
 };
+
+/** Position in the recorded audio (pauses excluded): the timeline of the transcript. */
+function recordedMs(h: RecordingHandle, now = Date.now()): number {
+  const pausedNow = h.pausedAtMs != null ? now - h.pausedAtMs : 0;
+  return Math.max(0, now - h.mediaStartedAtMs - h.pausedTotalMs - pausedNow);
+}
+
+function recordingApiUrl(h: RecordingHandle, suffix: string): string {
+  return `${h.apiBase}/v1/workspaces/${encodeURIComponent(h.workspaceId)}/recordings/${encodeURIComponent(h.recordingId)}${suffix}`;
+}
+
+let heartbeatTimer: number | null = null;
+
+async function sendHeartbeat(h: RecordingHandle): Promise<void> {
+  // The uploader keeps the newest token in the queue row (it refreshes it after a 401).
+  const row = await getRecording(h.recordingId).catch(() => undefined);
+  if (row?.accessToken) h.accessToken = row.accessToken;
+  try {
+    await fetch(recordingApiUrl(h, '/heartbeat'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${h.accessToken}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    // Offline: the parts queue up locally; the next beat or part tells the Worker we're back.
+  }
+}
+
+function updateHeartbeat(): void {
+  if (current && heartbeatTimer == null) {
+    heartbeatTimer = window.setInterval(() => {
+      if (current) void sendHeartbeat(current);
+      else updateHeartbeat();
+    }, HEARTBEAT_MS);
+  } else if (!current && heartbeatTimer != null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+/**
+ * The page is going away (browser quit, extension reload or update) while a recording still owes
+ * its finalize: tell the Worker now, so transcription of what already arrived starts right away.
+ * Best effort (keepalive). Parts still queued here upload when the extension runs again; the Worker
+ * re-runs the merge for them, and the reconciler covers a crash where this never runs.
+ */
+function sendUnloadFinalize(h: RecordingHandle): void {
+  if (h.finalizeDone) return;
+  const startSec = Math.floor(h.mediaStartedAtMs / 1000);
+  const body = {
+    expectedParts: h.partsProduced(),
+    interrupted: true,
+    captureStartedAtSec: startSec,
+    captureEndedAtSec: Math.max(startSec, Math.floor(Date.now() / 1000)),
+    ...(h.moments.length > 0 ? { moments: h.moments.slice(0, MAX_UNLOAD_MOMENTS) } : {}),
+  };
+  try {
+    void fetch(recordingApiUrl(h, '/finalize'), {
+      method: 'POST',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${h.accessToken}` },
+      body: JSON.stringify(body),
+    }).catch(() => undefined);
+  } catch {
+    /* page is going away */
+  }
+}
+
+window.addEventListener('pagehide', () => {
+  const seen = new Set<RecordingHandle>();
+  for (const h of [current, lastEnded]) {
+    if (h && !seen.has(h)) {
+      seen.add(h);
+      sendUnloadFinalize(h);
+    }
+  }
+});
+
+type PauseResult = { ok: true; paused: boolean; recordedMs: number } | { ok: false; error: string };
+
+function setPaused(pause: boolean): PauseResult {
+  const h = current;
+  if (!h || h.stopping || !h.segmenter) {
+    return { ok: false, error: 'Paper is not recording.' };
+  }
+  const isPaused = h.pausedAtMs != null;
+  if (pause === isPaused) {
+    return { ok: true, paused: isPaused, recordedMs: recordedMs(h) };
+  }
+  if (pause) {
+    if (!h.segmenter.pause()) return { ok: false, error: 'Could not pause the recording.' };
+    h.pausedAtMs = Date.now();
+  } else {
+    if (!h.segmenter.resume()) return { ok: false, error: 'Could not resume the recording.' };
+    h.pausedTotalMs += Date.now() - (h.pausedAtMs ?? Date.now());
+    h.pausedAtMs = null;
+  }
+  return { ok: true, paused: pause, recordedMs: recordedMs(h) };
+}
+
+type MarkResult = { ok: true; offsetMs: number; count: number } | { ok: false; error: string };
+
+async function markMoment(): Promise<MarkResult> {
+  const h = current;
+  if (!h || h.stopping) {
+    return { ok: false, error: 'Paper is not recording.' };
+  }
+  if (h.moments.length >= MAX_MOMENTS) {
+    return { ok: false, error: `You can mark up to ${MAX_MOMENTS} moments in one recording.` };
+  }
+  const moment: QueuedMoment = { id: crypto.randomUUID(), offsetMs: Math.round(recordedMs(h)) };
+  h.moments.push(moment);
+  // Durable with the recording: sent with finalize, also after a crash.
+  await mutateRecording(h.recordingId, (r) => ({ moments: [...(r.moments ?? []), moment].slice(0, MAX_MOMENTS) })).catch(
+    (e) => console.warn('paper: could not save the moment locally', e)
+  );
+  return { ok: true, offsetMs: moment.offsetMs, count: h.moments.length };
+}
 
 let current: RecordingHandle | null = null;
 /** Last recording that finished on its own; a Stop arriving afterwards waits for its finalize. */
@@ -90,6 +236,7 @@ function detachCurrent(h: RecordingHandle): void {
   if (current === h) {
     current = null;
     lastEnded = h;
+    updateHeartbeat();
   }
 }
 
@@ -473,6 +620,11 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     workspaceId: m.workspaceId,
     recordingId: m.recordingId,
     mediaStartedAtMs: Date.now(),
+    pausedAtMs: null,
+    pausedTotalMs: 0,
+    moments: [],
+    partsProduced: () => partIndex.n,
+    finalizeDone: false,
   };
 
   // Persist the recording before any media flows, so a crash at any point is recoverable.
@@ -495,16 +647,30 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     throw error;
   }
 
+  /** Save a piece of the part being recorded (crash recovery), in order with the part writes. */
+  const partialSeq = new Map<number, number>();
+  const savePartial = (ordinal: number, chunk: Blob): void => {
+    const seq = partialSeq.get(ordinal) ?? 0;
+    partialSeq.set(ordinal, seq + 1);
+    handle.writeChain = handle.writeChain.then(() =>
+      putPartial({ recordingId: handle.recordingId, ordinal, seq, blob: chunk, at: Date.now() }).catch((e) =>
+        console.warn('paper: could not save the part in progress', e)
+      )
+    );
+  };
+
   /** Write the part to IndexedDB (durable), then let the drain loop upload it. */
-  const enqueuePart = (blob: Blob): void => {
+  const enqueuePart = (blob: Blob, ordinal: number): void => {
     if (blob.size < 1) {
       return;
     }
     const part = partIndex.n++;
+    partialSeq.delete(ordinal);
     handle.writeChain = handle.writeChain.then(async () => {
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          await queuePart({ recordingId: handle.recordingId, part, blob, attempts: 0, createdAt: Date.now() });
+          // Replaces the pieces saved while this part was recorded (one transaction).
+          await putPartReplacingPartials({ recordingId: handle.recordingId, part, blob, attempts: 0, createdAt: Date.now() }, ordinal);
           const row = await mutateRecording(handle.recordingId, (r) => ({ partsProduced: Math.max(r.partsProduced, part + 1) }));
           if (!row) {
             // Recording row is gone (deleted/aborted on the server): this part can never upload.
@@ -563,6 +729,9 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
         return { finalized: false, pendingParts: 0, discarded: true };
       }
       kickDrain(handle.recordingId);
+      void waitForFinalized(handle.recordingId, MAX_FINALIZE_WATCH_MS).then((ok) => {
+        if (ok) handle.finalizeDone = true;
+      });
       const finalized = await waitForFinalized(handle.recordingId, STOP_WAIT_MS);
       const pendingParts = finalized ? 0 : await pendingPartsFor(handle.recordingId);
       if (!finalized) {
@@ -584,6 +753,8 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     mimeType,
     createRecorder: () => new MediaRecorder(media, mimeType ? { mimeType } : undefined),
     onPart: enqueuePart,
+    timesliceMs: PART_TIMESLICE_MS,
+    onChunk: savePartial,
     onFatal: (error) => {
       console.error('paper: MediaRecorder cannot continue; finishing recording', error);
       void finishRecording();
@@ -602,6 +773,8 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   current = handle;
   lastEnded = null;
   updateKeepalive();
+  updateHeartbeat();
+  void sendHeartbeat(handle);
   kickDrain(handle.recordingId);
 
   const onSourceEnded = (track: MediaStreamTrack): void => {
@@ -703,8 +876,21 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
       recordingId: h?.recordingId ?? null,
       startedAt: h?.mediaStartedAtMs ?? null,
       uploading: isDraining(),
+      paused: h != null && h.pausedAtMs != null,
+      recordedMs: h ? recordedMs(h) : null,
+      moments: h?.moments.length ?? 0,
     });
     return false;
+  }
+
+  if (m.type === 'PAPER_OFFSCREEN_SET_PAUSED') {
+    sendResponse(setPaused((m as { paused?: unknown }).paused === true));
+    return false;
+  }
+
+  if (m.type === 'PAPER_OFFSCREEN_MARK_MOMENT') {
+    void markMoment().then(sendResponse);
+    return true;
   }
 
   if (m.type === 'PAPER_OFFSCREEN_RESUME_UPLOADS') {

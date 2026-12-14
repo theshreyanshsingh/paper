@@ -13,6 +13,7 @@ import {
   listRecordings,
   mutateRecording,
   putPart,
+  recoverPartials,
   updateRecording,
   type QueuedPart,
   type QueuedRecording,
@@ -158,6 +159,7 @@ async function finalizeOnce(rec: QueuedRecording, allowPartial: boolean): Promis
         captureStartedAtSec: rec.captureStartSec,
         captureEndedAtSec: Math.max(rec.captureStartSec, endSec),
         ...(allowPartial ? { allowPartial: true } : {}),
+        ...(rec.moments && rec.moments.length > 0 ? { moments: rec.moments } : {}),
       }),
       signal: AbortSignal.timeout(FINALIZE_TIMEOUT_MS),
     });
@@ -391,7 +393,14 @@ export async function resumeAll(liveRecordingId: string | null, createdBefore = 
     if (r.createdAt >= createdBefore) continue;
     if (r.phase === 'recording') {
       hooks.log(`recovering interrupted recording ${r.recordingId}`);
-      await updateRecording(r.recordingId, { phase: 'stopped', captureEndSec: Math.floor(r.updatedAt / 1000) });
+      // The part that was being recorded when it was cut off: saved a few seconds at a time.
+      const rec = await recoverPartials(r.recordingId).catch((e) => {
+        hooks.log(`could not recover the last part of ${r.recordingId}`, e instanceof Error ? e.message : String(e));
+        return { added: 0, lastAt: 0 };
+      });
+      if (rec.added > 0) hooks.log(`recovered ${rec.added} unfinished part(s) of ${r.recordingId}`);
+      const endMs = Math.max(r.updatedAt, rec.lastAt);
+      await updateRecording(r.recordingId, { phase: 'stopped', captureEndSec: Math.floor(endMs / 1000) });
     }
     kickDrain(r.recordingId);
   }

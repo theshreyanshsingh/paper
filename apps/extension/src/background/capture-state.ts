@@ -40,8 +40,25 @@ function apiStartError(text: string, status: number): Error & { code?: string } 
 }
 
 type OffscreenStatus =
-  | { ok: true; recording: boolean; recordingId: string | null; startedAt: number | null; uploading: boolean }
+  | {
+      ok: true;
+      recording: boolean;
+      recordingId: string | null;
+      startedAt: number | null;
+      uploading: boolean;
+      paused?: boolean;
+      recordedMs?: number | null;
+      moments?: number;
+    }
   | undefined;
+
+/** Live details of the running recording, from the last offscreen status (panel timer, badge). */
+export type LiveRecordingInfo = { paused: boolean; recordedMs: number | null; moments: number; at: number };
+let live: LiveRecordingInfo = { paused: false, recordedMs: null, moments: 0, at: 0 };
+
+export function getLiveRecordingInfo(): LiveRecordingInfo {
+  return live;
+}
 
 /**
  * The MV3 service worker is killed after ~30 s idle, wiping module state. Capture state is
@@ -78,12 +95,20 @@ function hostOf(url: string | undefined): string | null {
 /** Toolbar badge mirrors capture state (cleared on stop). */
 export function refreshBadge(): void {
   const capturing = state === 'capturing';
-  void chrome.action.setBadgeText({ text: capturing ? 'REC' : '' }).catch(() => undefined);
-  if (capturing) {
-    void chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' }).catch(() => undefined);
-  }
+  const paused = capturing && live.paused;
+  void chrome.action.setBadgeText({ text: paused ? 'II' : capturing ? 'REC' : '' }).catch(() => undefined);
+  // Idle, the global badge has no text; the color is for the per-tab REC? prompt (meeting started).
   void chrome.action
-    .setTitle({ title: capturing ? 'Paper — recording (click to stop)' : 'Paper — show / hide in page' })
+    .setBadgeBackgroundColor({ color: paused ? '#525252' : capturing ? '#b91c1c' : '#b45309' })
+    .catch(() => undefined);
+  void chrome.action
+    .setTitle({
+      title: paused
+        ? 'Paper — recording paused'
+        : capturing
+          ? 'Paper — recording (click to stop)'
+          : 'Paper — show / hide in page',
+    })
     .catch(() => undefined);
 }
 
@@ -147,6 +172,14 @@ export async function syncCaptureStateWithOffscreen(): Promise<void> {
   const hasDoc = await chrome.offscreen.hasDocument().catch(() => false);
   const st = hasDoc ? await offscreenStatus() : undefined;
   if (st?.ok && st.recording && st.recordingId) {
+    const wasPaused = live.paused;
+    live = {
+      paused: st.paused === true,
+      recordedMs: typeof st.recordedMs === 'number' ? st.recordedMs : null,
+      moments: st.moments ?? 0,
+      at: Date.now(),
+    };
+    if (wasPaused !== live.paused) refreshBadge();
     if (state !== 'capturing' || active?.recordingId !== st.recordingId) {
       state = 'capturing';
       active = {
@@ -158,6 +191,7 @@ export async function syncCaptureStateWithOffscreen(): Promise<void> {
     }
     return;
   }
+  live = { paused: false, recordedMs: null, moments: 0, at: Date.now() };
   if (state === 'capturing') {
     state = 'idle';
     active = null;
@@ -552,6 +586,47 @@ async function recordingPageUrlFor(recordingId: string): Promise<string | undefi
   } catch {
     return undefined;
   }
+}
+
+type OffscreenReply<T> = ({ ok: true } & T) | { ok: false; error: string } | undefined;
+
+/** Pause or resume the running recording. */
+export async function setCapturePaused(
+  pause: boolean
+): Promise<{ ok: true; paused: boolean; recordedMs: number } | { ok: false; error: string }> {
+  await syncCaptureStateWithOffscreen().catch(() => undefined);
+  if (state !== 'capturing') {
+    return { ok: false, error: 'Paper is not recording.' };
+  }
+  let r: OffscreenReply<{ paused: boolean; recordedMs: number }>;
+  try {
+    r = (await chrome.runtime.sendMessage({ target: 'paper-offscreen', type: 'PAPER_OFFSCREEN_SET_PAUSED', paused: pause })) as typeof r;
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+  if (!r) return { ok: false, error: 'No response from the recorder.' };
+  if (r.ok) {
+    live = { ...live, paused: r.paused, recordedMs: r.recordedMs, at: Date.now() };
+    refreshBadge();
+  }
+  return r;
+}
+
+/** Mark the current moment of the running recording. */
+export async function markCaptureMoment(): Promise<{ ok: true; offsetMs: number; count: number } | { ok: false; error: string }> {
+  await syncCaptureStateWithOffscreen().catch(() => undefined);
+  if (state !== 'capturing') {
+    return { ok: false, error: 'Paper is not recording.' };
+  }
+  let r: OffscreenReply<{ offsetMs: number; count: number }>;
+  try {
+    r = (await chrome.runtime.sendMessage({ target: 'paper-offscreen', type: 'PAPER_OFFSCREEN_MARK_MOMENT' })) as typeof r;
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+  if (!r) return { ok: false, error: 'No response from the recorder.' };
+  if (r.ok) live = { ...live, moments: r.count };
+  return r;
 }
 
 export function stopCaptureSync(): void {

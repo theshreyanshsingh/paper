@@ -16,13 +16,20 @@
  *
  * Parts are handed to `onPart` strictly in capture order, even when an older recorder's `stop`
  * event fires after a newer one's.
+ *
+ * Pause pauses the live recorder and the part clock, so every part still holds `partMs` of
+ * recorded audio and the transcript timeline (part index × `partMs`) stays the recorded time.
+ * With `timesliceMs` set, recorders also hand over their data every `timesliceMs` through
+ * `onChunk`, so a crash (browser quit) loses at most that much of the part being recorded.
  */
 
 /** The parts of MediaRecorder the segmenter uses (a real MediaRecorder satisfies it). */
 export type RecorderLike = {
   readonly state: RecordingState;
-  start(): void;
+  start(timeslice?: number): void;
   stop(): void;
+  pause(): void;
+  resume(): void;
   ondataavailable: ((event: BlobEvent) => void) | null;
   onstop: ((event: Event) => void) | null;
   onerror: ((event: ErrorEvent) => void) | null;
@@ -35,8 +42,15 @@ export type SegmenterOptions = {
   partMs: number;
   /** A new, not yet started recorder on the capture stream. May throw. */
   createRecorder: () => RecorderLike;
-  /** Each finished part, in capture order. Never called with an empty blob. */
-  onPart: (blob: Blob) => void;
+  /**
+   * Each finished part, in capture order. Never called with an empty blob. `ordinal` numbers the
+   * recorders in start order (the same number `onChunk` used for this part's data).
+   */
+  onPart: (blob: Blob, ordinal: number) => void;
+  /** Data a running recorder delivered so far (every `timesliceMs`), for crash recovery. */
+  onChunk?: (ordinal: number, chunk: Blob) => void;
+  /** Ask recorders for their data this often (see `onChunk`). Unset: only when a part ends. */
+  timesliceMs?: number;
   /**
    * Recording cannot go on: after an unexpected recorder stop, no new recorder could be started
    * (e.g. the capture stream ended). Called at most once.
@@ -54,11 +68,12 @@ export type SegmenterOptions = {
   /** Wait before retrying a cut whose next recorder failed to start. */
   retryMs?: number;
   log?: (message: string, extra?: unknown) => void;
-  /** Injectable timers (tests). */
+  /** Injectable timers and clock (tests). */
   timers?: {
     setTimeout: (fn: () => void, ms: number) => TimerId;
     clearTimeout: (id: TimerId) => void;
   };
+  now?: () => number;
 };
 
 export type Segmenter = {
@@ -69,6 +84,11 @@ export type Segmenter = {
    * after); resolves once every part, the last one included, was handed to `onPart`.
    */
   stop: () => Promise<void>;
+  /** Pause recording (no audio is kept until `resume`). False when not running or already paused. */
+  pause: () => boolean;
+  /** Continue after `pause`. False when not paused. */
+  resume: () => boolean;
+  readonly paused: boolean;
   readonly stopped: boolean;
   /** Number of recorders started so far (tests / logs). */
   readonly recordersStarted: number;
@@ -76,6 +96,7 @@ export type Segmenter = {
 
 type Segment = {
   rec: RecorderLike;
+  ordinal: number;
   chunks: Blob[];
   stopRequested: boolean;
   settled: boolean;
@@ -95,6 +116,8 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
   const stopTimeoutMs = opts.stopTimeoutMs ?? 10_000;
   const retryMs = opts.retryMs ?? 1_000;
   const overlapMs = Math.max(0, opts.overlapMs ?? 0);
+  const now = opts.now ?? (() => Date.now());
+  const timesliceMs = opts.timesliceMs != null && opts.timesliceMs > 0 ? opts.timesliceMs : undefined;
 
   let current: Segment | null = null;
   let stopping = false;
@@ -106,6 +129,10 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
   const restarts: number[] = [];
   /** The previous part's recorder while it still overlaps the current one. */
   let overlapping: { seg: Segment; timer: TimerId } | null = null;
+  let paused = false;
+  /** Recorded time in the current part before its last (re)start; the part clock while paused. */
+  let partElapsedMs = 0;
+  let runningSince = 0;
 
   const clearCut = (): void => {
     if (cutTimer != null) {
@@ -116,7 +143,13 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
 
   const scheduleCut = (ms: number): void => {
     clearCut();
-    cutTimer = setT(cut, ms);
+    cutTimer = setT(cut, Math.max(0, ms));
+  };
+
+  /** A new part starts now: its clock starts at zero. */
+  const restartPartClock = (): void => {
+    partElapsedMs = 0;
+    runningSince = now();
   };
 
   /** Create and start a recorder; queue its part in order. Throws if it cannot start. */
@@ -126,6 +159,7 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
     let resolveDone: (b: Blob | null) => void = () => undefined;
     const seg: Segment = {
       rec,
+      ordinal: started,
       chunks,
       stopRequested: false,
       settled: false,
@@ -144,6 +178,14 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
     rec.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) {
         chunks.push(e.data);
+        // Once a stop was requested the whole part follows in `onPart` right away.
+        if (opts.onChunk && !seg.stopRequested) {
+          try {
+            opts.onChunk(seg.ordinal, e.data);
+          } catch (err) {
+            log('onChunk failed', err);
+          }
+        }
       }
     };
     rec.onerror = (e) => {
@@ -155,14 +197,22 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
         onUnexpectedStop();
       }
     };
-    rec.start();
+    rec.start(timesliceMs);
     started++;
+    if (paused) {
+      // Replaces a recorder that stopped on its own during a pause: stay paused.
+      try {
+        rec.pause();
+      } catch (e) {
+        log('MediaRecorder.pause failed', e);
+      }
+    }
     chain = chain
       .then(() => seg.done)
       .then((blob) => {
         if (blob && blob.size > 0) {
           try {
-            opts.onPart(blob);
+            opts.onPart(blob, seg.ordinal);
           } catch (e) {
             log('onPart failed', e);
           }
@@ -217,6 +267,7 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
       return;
     }
     current = next;
+    restartPartClock();
     if (overlapMs > 0) {
       overlapping = { seg: prev, timer: setT(finishOverlap, overlapMs) };
     } else {
@@ -239,7 +290,10 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
     log('recorder stopped on its own; continuing in a new part');
     try {
       current = open();
-      scheduleCut(opts.partMs);
+      restartPartClock();
+      if (!paused) {
+        scheduleCut(opts.partMs);
+      }
     } catch (e) {
       giveUp(e);
     }
@@ -260,9 +314,42 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
         throw new Error('Segmenter already started');
       }
       current = open();
+      restartPartClock();
       scheduleCut(opts.partMs);
     },
+    pause: () => {
+      if (paused || stopping || fatal || !current) return false;
+      // The overlap only exists to cover the encoder's last frame: end it now.
+      finishOverlap();
+      try {
+        current.rec.pause();
+      } catch (e) {
+        log('MediaRecorder.pause failed', e);
+        return false;
+      }
+      paused = true;
+      clearCut();
+      partElapsedMs += now() - runningSince;
+      return true;
+    },
+    resume: () => {
+      if (!paused || stopping || fatal || !current) return false;
+      try {
+        current.rec.resume();
+      } catch (e) {
+        log('MediaRecorder.resume failed', e);
+        return false;
+      }
+      paused = false;
+      runningSince = now();
+      scheduleCut(opts.partMs - partElapsedMs);
+      return true;
+    },
+    get paused() {
+      return paused;
+    },
     stop: () => {
+      paused = false;
       // A previous part still overlapping stops now too, so the capture can be released right after.
       finishOverlap();
       if (!stopping || current) {

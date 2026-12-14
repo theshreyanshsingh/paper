@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Paper",
-  "version": "1.1.3",
+  "version": "1.2.0",
   "description": "Paper: capture, transcribe, and ask the AI.",
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self'; font-src 'self';"
@@ -43,6 +43,20 @@
       "16": "icons/paper.png",
       "48": "icons/paper.png",
       "128": "icons/paper.png"
+    }
+  },
+  "commands": {
+    "toggle-recording": {
+      "suggested_key": { "default": "Alt+Shift+R" },
+      "description": "Start or stop recording this meeting"
+    },
+    "pause-recording": {
+      "suggested_key": { "default": "Alt+Shift+P" },
+      "description": "Pause or resume the recording"
+    },
+    "mark-moment": {
+      "suggested_key": { "default": "Alt+Shift+M" },
+      "description": "Mark this moment in the recording"
     }
   }
 }

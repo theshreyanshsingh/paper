@@ -26,3 +26,32 @@ export function isSupportedMeetingUrl(url: string | undefined): boolean {
     return false;
   }
 }
+
+/**
+ * A key for the call a tab is in, or null when the URL is not an actual call (a meeting site's
+ * home page, the Zoom launcher page). Used to ask once per call whether to record it.
+ */
+export function meetingCallKey(url: string | undefined): string | null {
+  if (!url || !isSupportedMeetingUrl(url)) {
+    return null;
+  }
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  const host = u.hostname;
+  if (host === 'meet.google.com') {
+    const m = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:\/|$)/.exec(u.pathname);
+    return m ? `meet:${m[1]}` : null;
+  }
+  if (host === 'zoom.us' || host.endsWith('.zoom.us')) {
+    // The Zoom web client (`/wc/<id>/join`, `/wc/join/<id>`), not the `/j/<id>` launcher page.
+    const m = /^\/wc\/(?:join\/)?(\d{9,12})(?:\/|$)/.exec(u.pathname);
+    return m ? `zoom:${m[1]}` : null;
+  }
+  // Teams web: the call is in the URL (often in the hash) as `meetup-join` or `/meet/<id>`.
+  const m = /(meetup-join\/[^?&#]+|\/meet\/\d+)/.exec(`${u.pathname}${u.hash}`);
+  return m ? `teams:${m[1]}` : null;
+}

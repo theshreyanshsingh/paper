@@ -45,6 +45,38 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 4. **Start capture** — Pick a detected meeting tab (uses `tabCapture`) or choose another tab/window/screen through Chrome’s native picker (uses `desktopCapture`). Chunks upload directly to the Worker, which stores media in R2 and progress in D1.
 5. **Stop & finish** — The recording page opens immediately while final chunks upload and transcription starts.
 
+## While recording (1.2.0)
+
+- **Pause / Resume** — nothing is recorded while paused. Transcript times are recorded time, so they
+  skip the pause.
+- **Mark moment** — flags the current moment. The recording page lists marked moments with the words
+  said then, and highlights those lines in the transcript.
+- **Keyboard shortcuts** (change them at `chrome://extensions/shortcuts`):
+
+  | Shortcut | Does |
+  | --- | --- |
+  | `Alt+Shift+R` (`⌥⇧R` on a Mac) | Start recording the meeting tab you're on, or stop |
+  | `Alt+Shift+P` | Pause or resume |
+  | `Alt+Shift+M` | Mark a moment |
+
+  Chrome counts a shortcut like a click on the Paper icon, so it can start a tab capture.
+- **Record this meeting?** — when a call starts making sound in a Meet, Zoom (web client) or Teams
+  tab and Paper isn't recording, the Paper icon on that tab shows **REC?**, once per call. Click it,
+  or press the shortcut. Chrome lets an extension capture a tab only after the user invokes it, so
+  the badge prompts and the click starts. Turn the reminder off under the Record button.
+
+## When the browser quits or crashes
+
+- The part being recorded is saved locally every 5 seconds, not only every 20, so a crash or quit
+  loses at most about 5 seconds.
+- As the recorder page unloads (browser quit, extension reload or update), it asks the Worker to
+  finish the recording with the parts that already arrived, so transcription starts right away.
+- The recorder sends a heartbeat every 30 seconds, paused or not. If it goes quiet (crash, laptop
+  asleep), the Worker's every-minute cron finishes the recording about 3 minutes later. Older
+  extensions without the heartbeat keep the 2-hour rule.
+- Parts still queued locally upload when Chrome runs again; each one re-runs the merge, and the
+  final finalize corrects the end time, so the transcript ends up complete.
+
 ## Permissions
 
 `manifest.json` lists **`http://localhost:3000/*`** and **`http://127.0.0.1:3000/*`** under `externally_connectable` for the token bridge. Add your production `https://…` origin before shipping a build that targets prod.

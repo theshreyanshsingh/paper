@@ -13,6 +13,10 @@ export const PAPER_MESSAGE = {
   START_CAPTURE: 'PAPER_START_CAPTURE',
   GET_STATE: 'PAPER_GET_STATE',
   STOP_CAPTURE: 'PAPER_STOP_CAPTURE',
+  /** `{ paused: boolean }`: pause or resume the running recording. */
+  SET_PAUSED: 'PAPER_SET_PAUSED',
+  /** Mark the current moment of the running recording. */
+  MARK_MOMENT: 'PAPER_MARK_MOMENT',
 } as const;
 
 export type PaperMessageType = (typeof PAPER_MESSAGE)[keyof typeof PAPER_MESSAGE];

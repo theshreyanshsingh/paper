@@ -18,6 +18,7 @@ import {
   getIncludeMicrophone,
   getRecordingMode,
   getSession,
+  PAPER_ASK_TO_RECORD_KEY,
   setIncludeMicrophone,
   setRecordingMode,
   setWorkspaceId,
@@ -485,6 +486,10 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
             ${doodleSvg(mode === 'video' ? 'camera' : 'mic')}<span id="goLabel">${ctaLabel}</span>
           </button>
           <button type="button" class="paper-btn ${standalone ? '' : 'paper-btn--quiet '}paper-btn--block" id="capClose" data-paper-close>${standalone ? 'Close window' : 'Close'}</button>
+          <label class="paper-check" ${standalone ? 'hidden' : ''}>
+            <input type="checkbox" id="askToRecord" checked />
+            <span>Remind me to record when a call starts (the Paper icon shows REC?)</span>
+          </label>
         </section>
         <section class="paper-rec" id="recordingView" hidden data-phase="recording" data-panel="full" aria-label="Recording">
           <div class="paper-rec-top">
@@ -503,6 +508,13 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
               </svg>
             </button>
             <p class="paper-rec-mode" id="recModeLabel">${recorderModeLabel} · <span id="recDate"></span></p>
+            <div class="paper-rec-actions">
+              <button type="button" class="paper-btn" id="recPause" aria-pressed="false" title="Pause the recording; nothing is recorded until you resume">
+                <span id="recPauseLabel">Pause</span>
+              </button>
+              <button type="button" class="paper-btn" id="recMark" title="Mark this moment; it shows in the transcript">Mark moment</button>
+            </div>
+            <p class="paper-rec-keys" id="recKeys" hidden></p>
           </div>
           <div class="paper-status" id="recStatus" aria-live="polite"></div>
           <div class="paper-rec-cards">
@@ -558,6 +570,13 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
   const recMenuBtn = wrap.querySelector('#recMenu') as HTMLButtonElement;
   const headCloseBtn = wrap.querySelector('#headClose') as HTMLButtonElement;
   const modeSwitch = wrap.querySelector('#modeSwitch') as HTMLElement | null;
+  const pauseBtn = wrap.querySelector('#recPause') as HTMLButtonElement;
+  const pauseLabel = wrap.querySelector('#recPauseLabel') as HTMLElement;
+  const markBtn = wrap.querySelector('#recMark') as HTMLButtonElement;
+  const recKeys = wrap.querySelector('#recKeys') as HTMLElement;
+  const askToRecord = wrap.querySelector('#askToRecord') as HTMLInputElement | null;
+  /** Pause state and moments of the running recording, from the last state sync. */
+  const liveState = { paused: false, moments: 0 };
   const dock = wrap.querySelector('#paperDock') as HTMLButtonElement;
   const recAuthNote = wrap.querySelector('#recAuthNote') as HTMLElement;
   let collapsed = false;
@@ -842,17 +861,40 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
       return;
     }
     setRecCards(
-      elsewhere ? 'Recording in another tab' : 'Recording live',
-      elsewhere ? 'Stop it here or from that tab' : 'Saved as you go'
+      elsewhere ? 'Recording in another tab' : liveState.paused ? 'Paused' : 'Recording live',
+      elsewhere
+        ? 'Stop it here or from that tab'
+        : liveState.moments > 0
+          ? `Saved as you go · ${liveState.moments} ${liveState.moments === 1 ? 'moment' : 'moments'} marked`
+          : 'Saved as you go'
     );
   };
 
-  const applyCaptureState = (startedAt?: number, opts?: { animate?: boolean }) => {
+  /** Pause button, paused look and shortcut hint. */
+  const applyLiveUi = (shortcuts?: Record<string, string>) => {
+    recordingView.dataset.paused = liveState.paused ? 'true' : 'false';
+    pauseBtn.setAttribute('aria-pressed', liveState.paused ? 'true' : 'false');
+    pauseLabel.textContent = liveState.paused ? 'Resume' : 'Pause';
+    if (shortcuts) {
+      const hints = [
+        shortcuts['pause-recording'] ? `${shortcuts['pause-recording']} pause` : '',
+        shortcuts['mark-moment'] ? `${shortcuts['mark-moment']} mark a moment` : '',
+        shortcuts['toggle-recording'] ? `${shortcuts['toggle-recording']} stop` : '',
+      ].filter(Boolean);
+      recKeys.textContent = hints.length > 0 ? `Shortcuts: ${hints.join(' · ')}` : '';
+      recKeys.hidden = hints.length === 0;
+    }
+  };
+
+  const applyCaptureState = (startedAt?: number, opts?: { animate?: boolean; recordedMs?: number | null }) => {
     const animate = opts?.animate === true;
     ensureCapturePoll();
     const alreadyShowing = !recordingView.hidden && root.classList.contains('paper--recording') && !animate;
     if (alreadyShowing) {
-      if (typeof startedAt === 'number') {
+      // Recorded time (pauses excluded) when the recorder reported it, else time since start.
+      if (typeof opts?.recordedMs === 'number') {
+        recTimer.textContent = formatElapsed(0, opts.recordedMs);
+      } else if (typeof startedAt === 'number') {
         recTimer.textContent = formatElapsed(startedAt);
       }
       return;
@@ -872,8 +914,11 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     root.classList.add('paper--recording');
     setInPageRecordingMode(true);
     stopBtn.disabled = false;
-    recTimer.textContent = startedAt ? formatElapsed(startedAt) : '00:00';
-    setRecCards('Recording live', 'Saved as you go');
+    recTimer.textContent =
+      typeof opts?.recordedMs === 'number' ? formatElapsed(0, opts.recordedMs) : startedAt ? formatElapsed(startedAt) : '00:00';
+    pauseBtn.disabled = false;
+    markBtn.disabled = false;
+    setRecCards(liveState.paused ? 'Paused' : 'Recording live', 'Saved as you go');
     setRecStatus('info', '');
     setStatus('info', '');
   };
@@ -904,6 +949,9 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     setInPageRecordingMode(false);
     stopBtn.disabled = false;
     recTimer.textContent = '00:00';
+    liveState.paused = false;
+    liveState.moments = 0;
+    applyLiveUi();
     setRecCards('Recording live', 'Saved as you go');
     setRecStatus('info', '');
     setGoBusy(false);
@@ -924,7 +972,10 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
       }
       if (s.capturing && s.activeRecording?.recordingId) {
         const startedAt = typeof s.activeRecording.startedAt === 'number' ? s.activeRecording.startedAt : undefined;
-        applyCaptureState(startedAt, { animate: false });
+        liveState.paused = s.paused === true;
+        liveState.moments = typeof s.moments === 'number' ? s.moments : 0;
+        applyCaptureState(startedAt, { animate: false, recordedMs: typeof s.recordedMs === 'number' ? s.recordedMs : null });
+        applyLiveUi(s.shortcuts && typeof s.shortcuts === 'object' ? (s.shortcuts as Record<string, string>) : undefined);
         showRecordingElsewhere(s.capturedHere === false);
         return true;
       }
@@ -962,6 +1013,71 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     }, 2_200);
   };
 
+  pauseBtn.addEventListener('click', async () => {
+    if (pauseBtn.disabled || stopFlow !== 'idle') {
+      return;
+    }
+    pauseBtn.disabled = true;
+    try {
+      const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.SET_PAUSED, paused: !liveState.paused })) as
+        | { ok: true; paused: boolean; recordedMs: number }
+        | { ok: false; error: string }
+        | undefined;
+      if (r?.ok) {
+        liveState.paused = r.paused;
+        recTimer.textContent = formatElapsed(0, r.recordedMs);
+        applyLiveUi();
+        showRecordingElsewhere(false);
+        setRecStatus('info', r.paused ? 'Paused. Nothing is recorded until you resume.' : '');
+      } else {
+        setRecStatus('error', r?.error ?? 'Could not pause the recording.');
+      }
+    } catch (e) {
+      setRecStatus('error', e instanceof Error ? e.message : String(e));
+    } finally {
+      pauseBtn.disabled = false;
+    }
+  });
+
+  markBtn.addEventListener('click', async () => {
+    if (markBtn.disabled || stopFlow !== 'idle') {
+      return;
+    }
+    markBtn.disabled = true;
+    try {
+      const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.MARK_MOMENT })) as
+        | { ok: true; offsetMs: number; count: number }
+        | { ok: false; error: string }
+        | undefined;
+      if (r?.ok) {
+        liveState.moments = r.count;
+        showRecordingElsewhere(false);
+        setRecStatus('info', `Moment marked at ${formatElapsed(0, r.offsetMs)}. It shows in the transcript.`);
+      } else {
+        setRecStatus('error', r?.error ?? 'Could not mark the moment.');
+      }
+    } catch (e) {
+      setRecStatus('error', e instanceof Error ? e.message : String(e));
+    } finally {
+      // A short pause between marks: one click, one moment.
+      setTimeout(() => {
+        markBtn.disabled = false;
+      }, 600);
+    }
+  });
+
+  if (askToRecord) {
+    void chrome.storage.local
+      .get(PAPER_ASK_TO_RECORD_KEY)
+      .then((raw) => {
+        askToRecord.checked = raw[PAPER_ASK_TO_RECORD_KEY] !== false;
+      })
+      .catch(() => undefined);
+    askToRecord.addEventListener('change', () => {
+      void chrome.storage.local.set({ [PAPER_ASK_TO_RECORD_KEY]: askToRecord.checked }).catch(() => undefined);
+    });
+  }
+
   stopBtn.addEventListener('click', async () => {
     // Synchronous guard: a double click must send one Stop.
     if (stopFlow !== 'idle' || stopBtn.disabled) {
@@ -969,6 +1085,8 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     }
     stopFlow = 'stopping';
     stopBtn.disabled = true;
+    pauseBtn.disabled = true;
+    markBtn.disabled = true;
     clearCapturePoll();
     recordingView.dataset.phase = 'finishing';
     setRecCards('Wrapping up', 'Finishing the upload', 'spin');

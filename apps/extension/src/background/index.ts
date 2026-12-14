@@ -1,8 +1,9 @@
-import { PAPER_CAPTURE_ERROR, PAPER_MESSAGE } from '../lib/messages';
+import { PAPER_CAPTURE_ERROR, PAPER_CAPTURE_SIGNAL_KEY, PAPER_MESSAGE } from '../lib/messages';
 import { PAPER_INPAGE_HOST_ID } from '../lib/inpage-ids';
-import { isInjectableUrl, isSupportedMeetingUrl } from '../lib/injectable-tab';
+import { isInjectableUrl, isSupportedMeetingUrl, meetingCallKey } from '../lib/injectable-tab';
 import {
   getAppBaseUrl,
+  getAskToRecord,
   getIncludeMicrophone,
   getSession,
   getOauthState,
@@ -25,13 +26,16 @@ import {
   getCapturedSourceHost,
   getCapturedSourceTabId,
   getCaptureState,
+  getLiveRecordingInfo,
   isCaptureStarting,
   listMeetingCandidates,
+  markCaptureMoment,
   onOffscreenRecordingEnded,
   refreshBadge,
   restoreCaptureState,
   resolveCaptureTab,
   resumePendingUploads,
+  setCapturePaused,
   startCaptureWithMode,
   stopCapture,
   syncCaptureStateWithOffscreen,
@@ -479,23 +483,43 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     void (async () => {
       await syncCaptureStateWithOffscreen().catch(() => undefined);
       return getRecordingMode();
-    })().then((mode) => {
+    })().then(async (mode) => {
       const currentState = getCaptureState();
       const ar = getActiveRecording();
       const capturedTabId = getCapturedSourceTabId();
       const senderTabId = sender.tab?.id;
+      const liveInfo = getLiveRecordingInfo();
       sendResponse({
         ok: true,
         state: currentState,
         capturing: currentState === 'capturing',
         mode: mode ?? null,
         activeRecording: ar,
+        paused: currentState === 'capturing' && liveInfo.paused,
+        /** Recorded time (pauses excluded) when the recorder answered; null when unknown. */
+        recordedMs: currentState === 'capturing' ? liveInfo.recordedMs : null,
+        moments: currentState === 'capturing' ? liveInfo.moments : 0,
+        shortcuts: await commandShortcuts(),
         /** false: the recording runs in another tab than the asking panel; null: unknown. */
         capturedHere:
           currentState === 'capturing' && capturedTabId != null && typeof senderTabId === 'number'
             ? senderTabId === capturedTabId
             : null,
       });
+    });
+    return true;
+  }
+
+  if (m.type === PAPER_MESSAGE.SET_PAUSED) {
+    const pause = (message as { paused?: unknown }).paused === true;
+    void setCapturePaused(pause).then(sendResponse);
+    return true;
+  }
+
+  if (m.type === PAPER_MESSAGE.MARK_MOMENT) {
+    void markCaptureMoment().then((r) => {
+      if (r.ok) flashBadge('MARK');
+      sendResponse(r);
     });
     return true;
   }
@@ -515,4 +539,154 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
 
   return false;
+});
+
+/** The keyboard shortcuts as Chrome shows them (the user can change them at chrome://extensions/shortcuts). */
+async function commandShortcuts(): Promise<Record<string, string>> {
+  try {
+    const all = await chrome.commands.getAll();
+    const out: Record<string, string> = {};
+    for (const c of all) {
+      if (c.name && c.shortcut) out[c.name] = c.shortcut;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+let badgeFlashTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Show `text` on the toolbar badge for a moment (e.g. a marked moment), then the normal badge. */
+function flashBadge(text: string): void {
+  if (badgeFlashTimer) clearTimeout(badgeFlashTimer);
+  void chrome.action.setBadgeText({ text }).catch(() => undefined);
+  void chrome.action.setBadgeBackgroundColor({ color: '#1d4ed8' }).catch(() => undefined);
+  badgeFlashTimer = setTimeout(() => {
+    badgeFlashTimer = undefined;
+    refreshBadge();
+  }, 1_500);
+}
+
+/**
+ * Keyboard shortcuts (manifest `commands`). A shortcut counts as invoking Paper on the active tab,
+ * like a click on its icon, so it may start a tab capture there.
+ */
+chrome.commands.onCommand.addListener((command, tab) => {
+  void handleCommand(command, tab).catch((e) => console.warn('paper bg: shortcut failed', command, e));
+});
+
+async function handleCommand(command: string, tab: chrome.tabs.Tab | undefined): Promise<void> {
+  await syncCaptureStateWithOffscreen().catch(() => undefined);
+  const capturing = getCaptureState() === 'capturing';
+  if (command === 'pause-recording') {
+    if (capturing) await setCapturePaused(!getLiveRecordingInfo().paused);
+    return;
+  }
+  if (command === 'mark-moment') {
+    if (capturing && (await markCaptureMoment()).ok) flashBadge('MARK');
+    return;
+  }
+  if (command !== 'toggle-recording') {
+    return;
+  }
+  if (capturing) {
+    await stopCapture();
+    return;
+  }
+  if (typeof tab?.id !== 'number' || isCaptureStarting()) {
+    return;
+  }
+  const tabId = tab.id;
+  if (!isInjectableUrl(tab.url) || !isSupportedMeetingUrl(tab.url)) {
+    await toggleUnsupportedTabPopup(tabId, false);
+    return;
+  }
+  // The same as Record in the panel, with the choices made there last time.
+  const mode = (await getRecordingMode()) ?? 'audio';
+  const includeMicrophone = await getIncludeMicrophone();
+  try {
+    await withServiceWorkerHeartbeat(startCaptureWithMode(mode, tab as chrome.tabs.Tab & { id: number }, includeMicrophone));
+  } catch (e) {
+    // e.g. signed out or the microphone needs a permission: the panel shows what to do.
+    console.warn('paper bg: start from shortcut failed', e instanceof Error ? e.message : String(e));
+  }
+  await showInPagePanel(tabId);
+}
+
+/**
+ * "Record this meeting?": when a call starts making sound in a meeting tab (joined) and Paper is
+ * not recording, the Paper icon shows REC? on that tab, once per call. Chrome only lets an
+ * extension capture a tab after a click on its icon or its shortcut, so the badge is the prompt;
+ * the panel opened from it starts with Record.
+ */
+const MEETING_PROMPTS_KEY = 'paperMeetingPrompts';
+type MeetingPrompts = Record<string, string>;
+
+async function readMeetingPrompts(): Promise<MeetingPrompts> {
+  try {
+    const raw = await chrome.storage.session.get(MEETING_PROMPTS_KEY);
+    const v = raw[MEETING_PROMPTS_KEY] as unknown;
+    return v && typeof v === 'object' ? (v as MeetingPrompts) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeMeetingPrompts(p: MeetingPrompts): Promise<void> {
+  await chrome.storage.session.set({ [MEETING_PROMPTS_KEY]: p }).catch(() => undefined);
+}
+
+/** Drop the REC? badge of one tab (its call ended, or it was closed). */
+async function clearMeetingPrompt(tabId: number, prompts?: MeetingPrompts): Promise<void> {
+  const p = prompts ?? (await readMeetingPrompts());
+  if (!(String(tabId) in p)) return;
+  delete p[String(tabId)];
+  await writeMeetingPrompts(p);
+  // No text for the tab: it shows the global badge again.
+  // `text: null` (documented) resets the tab to the global badge; the typings only allow strings.
+  await chrome.action.setBadgeText({ tabId, text: null as unknown as string }).catch(() => undefined);
+}
+
+async function maybePromptToRecord(tabId: number, url: string | undefined): Promise<void> {
+  const key = meetingCallKey(url);
+  if (!key || !(await getAskToRecord())) return;
+  await syncCaptureStateWithOffscreen().catch(() => undefined);
+  if (getCaptureState() === 'capturing' || isCaptureStarting()) return;
+  if (!(await getSession())) return;
+  const prompts = await readMeetingPrompts();
+  if (prompts[String(tabId)] === key) return;
+  prompts[String(tabId)] = key;
+  await writeMeetingPrompts(prompts);
+  await chrome.action.setBadgeText({ tabId, text: 'REC?' }).catch(() => undefined);
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.audible === true) {
+    void maybePromptToRecord(tabId, tab.url);
+  } else if (changeInfo.url) {
+    // Left the call (another call or page): its prompt no longer applies.
+    void (async () => {
+      const prompts = await readMeetingPrompts();
+      const key = prompts[String(tabId)];
+      if (key && meetingCallKey(changeInfo.url) !== key) await clearMeetingPrompt(tabId, prompts);
+    })();
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void clearMeetingPrompt(tabId);
+});
+
+/** A recording started: no tab needs the prompt any more (and the REC badge must show everywhere). */
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local' || !changes[PAPER_CAPTURE_SIGNAL_KEY]) return;
+  const v = changes[PAPER_CAPTURE_SIGNAL_KEY].newValue as { capturing?: boolean } | undefined;
+  if (!v?.capturing) return;
+  void (async () => {
+    const prompts = await readMeetingPrompts();
+    for (const id of Object.keys(prompts)) {
+      await clearMeetingPrompt(Number(id), prompts);
+    }
+  })();
 });

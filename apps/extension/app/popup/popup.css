@@ -755,7 +755,65 @@
   animation: paper-spin 0.8s linear infinite;
 }
 
+/* Pause / Mark moment under the Stop button. */
+.paper-rec-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.paper-rec-actions .paper-btn[aria-pressed='true'] {
+  border-color: var(--paper-ink);
+  background: var(--paper-hover);
+}
+
+.paper-rec-keys {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--paper-muted);
+  text-align: center;
+}
+
+/* Paused: the dot stops blinking and the level bars lie flat. */
+.paper-rec[data-paused='true'] .paper-rec-dot {
+  animation: none;
+  background: var(--paper-muted);
+}
+
+.paper-rec[data-paused='true'] .paper-rec-bars span {
+  animation: none;
+  transform: scaleY(0.25);
+}
+
+/* After Stop: no pausing or marking. */
+.paper-rec:not([data-phase='recording']) .paper-rec-actions,
+.paper-rec:not([data-phase='recording']) .paper-rec-keys {
+  display: none;
+}
+
+.paper-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--paper-muted);
+  cursor: pointer;
+}
+
+.paper-check input {
+  margin: 2px 0 0;
+  accent-color: var(--paper-ink);
+}
+
+.paper-check[hidden] {
+  display: none;
+}
+
 /* Compact layout (grip button tapped): timer and Stop only. */
+.paper-rec[data-panel='minimal'] .paper-rec-actions,
+.paper-rec[data-panel='minimal'] .paper-rec-keys,
 .paper-rec[data-panel='minimal'] .paper-rec-mode,
 .paper-rec[data-panel='minimal'] .paper-rec-cards,
 .paper-rec[data-panel='minimal'] .paper-rec-foot {

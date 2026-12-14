@@ -17,9 +17,26 @@ class FakeRecorder implements RecorderLike {
     readonly id: number,
     private readonly opts: { failStart?: boolean } = {}
   ) {}
-  start(): void {
+  timeslice: number | undefined;
+  /** Ticks already handed over by `emitChunk`. */
+  private delivered = 0;
+  start(timeslice?: number): void {
     if (this.opts.failStart) throw new Error('NotSupportedError');
+    this.timeslice = timeslice;
     this.state = 'recording';
+  }
+  pause(): void {
+    if (this.state === 'recording') this.state = 'paused';
+  }
+  resume(): void {
+    if (this.state === 'paused') this.state = 'recording';
+  }
+  /** A timeslice elapsed: hand over what was heard since the last chunk. */
+  emitChunk(): void {
+    const fresh = this.heard.slice(this.delivered);
+    if (fresh.length === 0) return;
+    this.delivered = this.heard.length;
+    this.ondataavailable?.({ data: new Blob([JSON.stringify(fresh)], { type: 'video/webm' }) } as BlobEvent);
   }
   stop(): void {
     if (this.state === 'inactive') return;
@@ -354,5 +371,109 @@ describe('createSegmenter', () => {
     for (const r of recs) r.flush();
     await done;
     expect(parts.length).toBe(0);
+  });
+});
+
+
+describe('pause and resume', () => {
+  function setup(partMs = 100) {
+    const clock = manualTimers();
+    const recorders: FakeRecorder[] = [];
+    const parts: Blob[] = [];
+    const ordinals: number[] = [];
+    const chunks: Array<{ ordinal: number; blob: Blob }> = [];
+    const seg = createSegmenter({
+      partMs,
+      timesliceMs: 25,
+      timers: clock.timers,
+      now: () => clock.now,
+      createRecorder: () => {
+        const r = new FakeRecorder(recorders.length);
+        recorders.push(r);
+        return r;
+      },
+      onPart: (b, ordinal) => {
+        parts.push(b);
+        ordinals.push(ordinal);
+      },
+      onChunk: (ordinal, blob) => chunks.push({ ordinal, blob }),
+      onFatal: () => {
+        throw new Error('unexpected fatal');
+      },
+      log: () => undefined,
+    });
+    const hear = (t: number) => {
+      for (const r of recorders) if (r.state === 'recording') r.heard.push(t);
+      for (const r of recorders) if (r.stopPending) r.flush();
+    };
+    return { clock, recorders, parts, ordinals, chunks, seg, hear };
+  }
+
+  test('a pause keeps nothing and does not end the part early: every part holds partMs of recorded time', async () => {
+    const { clock, parts, ordinals, seg, hear } = setup();
+    seg.start();
+    clock.advance(50, hear);
+    expect(seg.pause()).toBe(true);
+    expect(seg.paused).toBe(true);
+    clock.advance(500, hear); // paused: no tick is kept and no cut happens
+    expect(parts).toHaveLength(0);
+    expect(seg.resume()).toBe(true);
+    clock.advance(149, hear);
+    const done = seg.stop();
+    clock.advance(5, hear);
+    await done;
+    const got = await partsOf(parts);
+    expect(got).toHaveLength(2);
+    // Same length as an unpaused first part (ticks 1..99 here: the cut at 100 lands before tick 100).
+    expect(got[0]).toHaveLength(99);
+    expect(got[0]![49]).toBe(50);
+    expect(got[0]![50]).toBe(551);
+    expect(got[1]![0]).toBe(600);
+    expect(got[1]).toHaveLength(100);
+    expect(ordinals).toEqual([0, 1]);
+    // Nothing heard while paused, nothing lost around it.
+    expect(got.flat().some((t) => t > 50 && t <= 550)).toBe(false);
+  });
+
+  test('stop while paused still delivers the part', async () => {
+    const { clock, parts, seg, hear } = setup();
+    seg.start();
+    clock.advance(30, hear);
+    seg.pause();
+    clock.advance(30, hear);
+    const done = seg.stop();
+    expect(seg.paused).toBe(false);
+    clock.advance(2, hear);
+    await done;
+    expect((await partsOf(parts))[0]).toHaveLength(30);
+  });
+
+  test('pause and resume refuse when they do not apply', () => {
+    const { seg } = setup();
+    expect(seg.pause()).toBe(false); // not started
+    expect(seg.resume()).toBe(false);
+    seg.start();
+    expect(seg.resume()).toBe(false); // not paused
+    expect(seg.pause()).toBe(true);
+    expect(seg.pause()).toBe(false); // already paused
+    void seg.stop();
+    expect(seg.resume()).toBe(false); // stopped
+  });
+
+  test('recorders run with the timeslice and hand over chunks tagged with their part', async () => {
+    const { clock, recorders, chunks, seg, hear } = setup();
+    seg.start();
+    expect(recorders[0]!.timeslice).toBe(25);
+    clock.advance(25, hear);
+    recorders[0]!.emitChunk();
+    clock.advance(85, hear); // cut at 100: recorder 1 runs
+    recorders[1]!.emitChunk();
+    expect(chunks.map((c) => c.ordinal)).toEqual([0, 1]);
+    expect(JSON.parse(await chunks[0]!.blob.text())).toHaveLength(25);
+    const done = seg.stop();
+    clock.advance(2, hear);
+    await done;
+    // The data delivered at stop goes to onPart only, not to onChunk again.
+    expect(chunks).toHaveLength(2);
   });
 });
