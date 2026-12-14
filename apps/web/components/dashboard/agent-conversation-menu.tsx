@@ -1,6 +1,7 @@
 'use client';
 
 import { useAgentThreads, type AgentThreadRow } from '@/components/dashboard/agent-threads-context';
+import { dashboardThreadHref } from '@/components/dashboard/agent-thread-href';
 import type { PlusIconHandle } from '@/components/dashboard/icons/plus-icon';
 import { PlusIcon } from '@/components/dashboard/icons/plus-icon';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -67,8 +68,8 @@ function AgentConversationMenuPanelInner({
 }: MenuPanelProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  /** Workspace these threads were listed from; rename/delete must target the same one. */
-  const { workspaceId: threadsWorkspaceId } = useAgentThreads();
+  /** Threads span the user's workspaces; each row's own workspace is the one to target. */
+  const { homeWorkspaceId } = useAgentThreads();
   const activeFromUrl = searchParams.get('thread');
   const activeThreadId = activeFromUrl;
   /** Hide “+ New chat” when dashboard has no thread in the URL (already a fresh composer). */
@@ -108,7 +109,7 @@ function AgentConversationMenuPanelInner({
     setRenameError(null);
     try {
       const res = await fetch(
-        `/api/agent/threads/${encodeURIComponent(renameTarget.id)}?workspaceId=${encodeURIComponent(threadsWorkspaceId)}`,
+        `/api/agent/threads/${encodeURIComponent(renameTarget.id)}?workspaceId=${encodeURIComponent(renameTarget.workspaceId ?? homeWorkspaceId)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -127,7 +128,7 @@ function AgentConversationMenuPanelInner({
     } finally {
       setRenameBusy(false);
     }
-  }, [renameDraft, renameTarget, patchThreadTitle, refreshThreads, threadsWorkspaceId]);
+  }, [renameDraft, renameTarget, patchThreadTitle, refreshThreads, homeWorkspaceId]);
 
   const submitDelete = useCallback(async () => {
     if (!deleteTarget) return;
@@ -135,7 +136,7 @@ function AgentConversationMenuPanelInner({
     setDeleteError(null);
     try {
       const res = await fetch(
-        `/api/agent/threads/${encodeURIComponent(deleteTarget.id)}?workspaceId=${encodeURIComponent(threadsWorkspaceId)}`,
+        `/api/agent/threads/${encodeURIComponent(deleteTarget.id)}?workspaceId=${encodeURIComponent(deleteTarget.workspaceId ?? homeWorkspaceId)}`,
         { method: 'DELETE' }
       );
       if (!res.ok) {
@@ -154,7 +155,7 @@ function AgentConversationMenuPanelInner({
     } finally {
       setDeleteBusy(false);
     }
-  }, [deleteTarget, activeFromUrl, removeThread, refreshThreads, router, threadsWorkspaceId]);
+  }, [deleteTarget, activeFromUrl, removeThread, refreshThreads, router, homeWorkspaceId]);
 
   const [conversationFullscreen, setConversationFullscreen] = useState(false);
 
@@ -174,11 +175,12 @@ function AgentConversationMenuPanelInner({
    * which guarantees the URL changes before the menu starts closing.
    */
   const openThread = useCallback(
-    (threadId: string) => {
-      router.push(`/dashboard?thread=${encodeURIComponent(threadId)}`);
+    (t: AgentThreadRow) => {
+      const ws = t.workspaceId && t.workspaceId !== homeWorkspaceId ? t.workspaceId : null;
+      router.push(dashboardThreadHref(t.id, ws));
       onNavigate();
     },
-    [router, onNavigate]
+    [router, onNavigate, homeWorkspaceId]
   );
 
   const conversationItemsDropdown = useMemo(() => {
@@ -200,7 +202,7 @@ function AgentConversationMenuPanelInner({
                 : 'text-neutral-800 hover:bg-neutral-50'
             }`}
             title={displayTitle}
-            onClick={() => openThread(t.id)}
+            onClick={() => openThread(t)}
           >
             {displayTitle}
           </button>
@@ -289,7 +291,7 @@ function AgentConversationMenuPanelInner({
             }`}
             title={displayTitle}
             onClick={() => {
-              openThread(t.id);
+              openThread(t);
               setConversationFullscreen(false);
             }}
           >

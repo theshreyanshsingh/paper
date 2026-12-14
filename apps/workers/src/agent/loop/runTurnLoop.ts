@@ -20,6 +20,7 @@ import {
   setThreadStatus,
 } from '../store';
 import { loadOpenAiMessagesForModel, buildThreadMeetingScopeSupplement } from '../hydrate-chat-messages';
+import { loadThreadRecordingForViewer, recordingDisplayTitle } from '../thread-recordings';
 import { buildAgentTools } from '../tools/registry';
 import { runToolCallsPartitioned } from '../tools/runToolCalls';
 import { extractWebSearchToolWire } from '../tools/webSearchWire';
@@ -381,15 +382,8 @@ export async function runAgentTurnLoop(
           (opts.userMessageToAppend.attachments?.[0]?.fileName?.trim().slice(0, 280) ?? '');
         if (!titleSeed.trim() && opts.userMessageToAppend.recordingIds?.length) {
           const rid = opts.userMessageToAppend.recordingIds[0]!.trim();
-          const rt = await opts.ctx.db
-            .prepare(`SELECT title FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-            .bind(rid, opts.ctx.workspaceId)
-            .first<{ title: string | null }>();
-          titleSeed =
-            (typeof rt?.title === 'string' && rt.title.trim()
-              ? rt.title.trim()
-              : 'Attached meeting'
-            ).slice(0, 280);
+          const rec = await loadThreadRecordingForViewer(opts.ctx.db, opts.ctx.d1UserId, rid);
+          titleSeed = recordingDisplayTitle(rec, 'Attached meeting').slice(0, 280);
         }
       }
     }
@@ -441,6 +435,7 @@ export async function runAgentTurnLoop(
     const threadScope = await buildThreadMeetingScopeSupplement(
       opts.ctx.db,
       opts.ctx.workspaceId,
+      opts.ctx.d1UserId,
       opts.ctx.threadId
     );
     const systemContent = buildEffectiveSystemPrompt(

@@ -1,5 +1,5 @@
 import type { AgentAttachmentRef, AgentWirePayload } from '@paper/shared';
-import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
+import { loadThreadRecordingForViewer, recordingDisplayTitle } from './thread-recordings';
 import {
   HISTORY_ROW_LIMIT,
   LATEST_HISTORY_ROWS_SQL,
@@ -11,7 +11,10 @@ import {
 export type AgentUserMessagePersist = {
   text: string;
   attachments?: AgentAttachmentRef[];
-  /** Paper recording ids (same workspace); hydrated into model context server-side. */
+  /**
+   * Paper recording ids, hydrated into model context server-side: the thread's workspace, or one
+   * shared with the user from another workspace (see `checkRecordingAttachable`).
+   */
   recordingIds?: string[];
 };
 
@@ -121,9 +124,9 @@ export type UiChatTurn = {
   branchedIntoThreadIds?: string[];
 };
 
+/** Chips for recordings attached to a user turn (only those the viewer can still open). */
 async function resolveRecordingRefsForUi(
   db: D1Database,
-  workspaceId: string,
   viewerD1UserId: string,
   ids: string[]
 ): Promise<UiRecordingRef[]> {
@@ -131,23 +134,9 @@ async function resolveRecordingRefsForUi(
   for (const id of ids) {
     const rid = id.trim();
     if (!rid) continue;
-    const row = await db
-      .prepare(`SELECT user_id, title FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-      .bind(rid, workspaceId)
-      .first<{ user_id: string; title: string | null }>();
-    if (!row) continue;
-    const allowed = await viewerCanAccessWorkspaceRecording(
-      db,
-      workspaceId,
-      rid,
-      row.user_id,
-      viewerD1UserId
-    );
-    if (!allowed) continue;
-    out.push({
-      id: rid,
-      title: (typeof row.title === 'string' && row.title.trim() ? row.title : 'Recording').trim(),
-    });
+    const rec = await loadThreadRecordingForViewer(db, viewerD1UserId, rid);
+    if (!rec) continue;
+    out.push({ id: rid, title: recordingDisplayTitle(rec, 'Recording') });
   }
   return out;
 }
@@ -156,7 +145,6 @@ async function resolveRecordingRefsForUi(
 export async function loadUiChatTurns(
   db: D1Database,
   threadId: string,
-  workspaceId: string,
   viewerD1UserId: string
 ): Promise<UiChatTurn[]> {
   const rows = await db
@@ -185,7 +173,7 @@ export async function loadUiChatTurns(
         : [];
       let recordings: UiRecordingRef[] | undefined;
       if (ids.length > 0) {
-        recordings = await resolveRecordingRefsForUi(db, workspaceId, viewerD1UserId, ids);
+        recordings = await resolveRecordingRefsForUi(db, viewerD1UserId, ids);
       }
       out.push({
         id: r.id,

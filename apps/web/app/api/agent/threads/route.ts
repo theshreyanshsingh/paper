@@ -16,39 +16,37 @@ function internalSecret(): string {
   return internal;
 }
 
-/** Lists Paper agent threads for the signed-in user's workspace (proxies Workers internal GET). */
+/**
+ * Lists the signed-in user's Paper agent threads across every workspace they're a member of, each
+ * with its `workspaceId` (proxies Workers internal GET). Optional `?workspaceId=` narrows to one
+ * workspace; the Worker checks membership.
+ */
 export async function GET(req: Request): Promise<NextResponse> {
   const session = await auth();
   if (!session?.user?.id || !session.user.email) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const url = new URL(req.url);
-  const workspaceIdParam = url.searchParams.get('workspaceId');
-  if (!workspaceIdParam?.trim()) {
-    return NextResponse.json({ error: 'workspaceId required' }, { status: 400 });
+  const workspaceIdParam = new URL(req.url).searchParams.get('workspaceId')?.trim();
+  if (workspaceIdParam && workspaceIdParam.length > 128) {
+    return NextResponse.json({ error: 'Invalid workspaceId' }, { status: 400 });
   }
 
-  let workspaceId: string;
   try {
-    const ew = await ensureWebWorkspace({
+    /** Links the web user to its D1 user (first visit) so the Worker can resolve it. */
+    await ensureWebWorkspace({
       webUserId: session.user.id,
       email: session.user.email,
       name: session.user.name,
     });
-    workspaceId = ew.workspaceId;
   } catch (e) {
     return workspaceSetupErrorResponse(e);
-  }
-
-  if (workspaceId !== workspaceIdParam) {
-    return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   }
 
   const hdrs = internalSecret();
   const workerUrl = `${workerBase()}/v1/internal/agent/threads?${new URLSearchParams({
     webUserId: session.user.id,
-    workspaceId,
+    ...(workspaceIdParam ? { workspaceId: workspaceIdParam } : {}),
     limit: '50',
   }).toString()}`;
 

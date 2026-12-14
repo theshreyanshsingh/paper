@@ -16,7 +16,10 @@ function internalSecret(): string {
   return internal;
 }
 
-/** Loads persisted Paper agent messages for transcript (proxies Workers internal GET). */
+/**
+ * Loads persisted Paper agent messages for transcript (proxies Workers internal GET), plus
+ * `threadStatus` (`running` while an answer is still being generated) for any thread, branches included.
+ */
 export async function GET(
   req: Request,
   ctx: { params: Promise<{ threadId: string }> }
@@ -48,39 +51,18 @@ export async function GET(
   }
 
   const query = new URLSearchParams({ webUserId: session.user.id, workspaceId }).toString();
-  const hdrs = { 'X-Paper-Internal': internalSecret() };
-  const [res, threadStatus] = await Promise.all([
-    fetch(`${workerBase()}/v1/internal/agent/threads/${encodeURIComponent(threadId)}/messages?${query}`, {
-      headers: hdrs,
-      cache: 'no-store',
-    }),
-    fetchThreadStatus(`${workerBase()}/v1/internal/agent/threads?${query}&limit=50`, hdrs, threadId),
-  ]);
+  const res = await fetch(
+    `${workerBase()}/v1/internal/agent/threads/${encodeURIComponent(threadId)}/messages?${query}`,
+    { headers: { 'X-Paper-Internal': internalSecret() }, cache: 'no-store' }
+  );
 
   if (!res.ok) {
     return workerHttpErrorResponse(res, 'Could not load conversation');
   }
 
-  const data = (await res.json()) as { messages?: unknown };
-  return NextResponse.json({ ...data, threadStatus });
-}
-
-/**
- * Run status of a top-level thread (`running` while an answer is still being generated), from the
- * Worker's thread list. `null` when unknown (branch threads are not listed, or the lookup failed).
- */
-async function fetchThreadStatus(
-  url: string,
-  headers: Record<string, string>,
-  threadId: string
-): Promise<string | null> {
-  try {
-    const r = await fetch(url, { headers, cache: 'no-store' });
-    if (!r.ok) return null;
-    const j = (await r.json()) as { threads?: Array<{ id?: unknown; status?: unknown }> };
-    const row = Array.isArray(j.threads) ? j.threads.find((t) => t?.id === threadId) : undefined;
-    return typeof row?.status === 'string' ? row.status : null;
-  } catch {
-    return null;
-  }
+  const data = (await res.json()) as { messages?: unknown; status?: unknown };
+  return NextResponse.json({
+    messages: data.messages ?? [],
+    threadStatus: typeof data.status === 'string' ? data.status : null,
+  });
 }

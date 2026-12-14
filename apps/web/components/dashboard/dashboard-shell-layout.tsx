@@ -27,7 +27,7 @@ export function DashboardShellLayout({
 
   return (
     <MeetingsRecordingSearchProvider workspaceId={workspaceId}>
-      <AgentThreadsProvider workspaceId={workspaceId}>
+      <AgentThreadsProvider homeWorkspaceId={fallbackWorkspaceId}>
         <DashboardShell workspaceId={workspaceId} email={email} displayName={displayName}>
           {children}
         </DashboardShell>
