@@ -25,6 +25,7 @@ const footerColumns = [
       { label: 'Docs', href: '/docs' },
       { label: 'GitHub', href: 'https://github.com/theshreyanshsingh/paper' },
       { label: 'Blog', href: '/blog' },
+      { label: 'Compare', href: '/compare' },
       { label: 'llms.txt', href: '/llms.txt' },
     ],
   },
