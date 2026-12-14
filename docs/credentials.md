@@ -176,6 +176,8 @@ AUTH_GOOGLE_ID=...
 AUTH_GOOGLE_SECRET=...
 ```
 
+The same client can also power the optional Google Calendar integration (`GOOGLE_CALENDAR_CLIENT_ID`, `GOOGLE_CALENDAR_CLIENT_SECRET`). That needs one more redirect URI, the Calendar API and a calendar scope: see [Google Calendar](configuration.md#google-calendar).
+
 GitHub OAuth is optional. In GitHub Developer settings, create an OAuth App and set the authorization callback URL:
 
 ```text

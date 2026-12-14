@@ -18,3 +18,4 @@ export * from './agent/attachments';
 export * from './agent/chat-models';
 export * from './byok/openrouter-key';
 export * from './billing/workspace-billing';
+export * from './integrations/google-calendar';

@@ -140,6 +140,8 @@ bunx wrangler secret put OPENROUTER_API_KEY
 # bunx wrangler secret put PAPER_BYOK_ENCRYPTION_KEY
 # Optional: Tavily (`paper_web_search` web lookup in dashboard agent)
 # bunx wrangler secret put TAVILY_API_KEY
+# Optional: Google Calendar (see "Google Calendar" below; needs PAPER_BYOK_ENCRYPTION_KEY too)
+# bunx wrangler secret put GOOGLE_CALENDAR_CLIENT_SECRET
 # If jobs enqueue is on a public URL in production (required for a deployed Worker):
 # bunx wrangler secret put PAPER_ENQUEUE_BASE_URL
 ```
@@ -212,6 +214,7 @@ These pairs must match exactly:
 
 - `PAPER_INTERNAL_SECRET` in web/jobs callers and Worker runtime.
 - `PAPER_EXTENSION_JWT_SECRET` in web and Worker runtime.
+- `GOOGLE_CALENDAR_CLIENT_ID` in web and Worker runtime (when Google Calendar is on).
 - `PAPER_API_BASE` must point at the Worker serving the same D1/R2 environment you are testing.
 - `AUTH_URL` and `NEXT_PUBLIC_APP_URL` should match the web origin users actually open.
 
@@ -246,3 +249,40 @@ Workspace owners and admins can save their own OpenRouter key in **Settings → 
 - **No fallback:** a workspace with its own key never runs on the platform key. If OpenRouter rejects the key (HTTP 401/402/403), the work stops without retries and the user sees "Your OpenRouter key was rejected or is out of credits" (on the recording, in Ask Paper, or on translate). Other errors keep the normal retry and backoff behaviour.
 - **Paper Cloud (`PAPER_BILLING_REQUIRED` on):** the key is required. A workspace without one cannot record or upload, and its AI work fails with `openrouter_key_required` instead of using the platform key. See [`billing.md`](billing.md).
 - **Self-hosting without it:** leave `PAPER_BYOK_ENCRYPTION_KEY` unset; everything keeps using `OPENROUTER_API_KEY`.
+
+## Google Calendar
+
+Each person can connect their own Google Calendar in **Settings → Integrations**. When they start a recording during a meeting that's on that calendar, the recording is named after the event (unless they typed a title) and shows the event's attendee list. The list is display only: attendees are never invited, given access or emailed.
+
+### Setup
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), pick a project. It can be the one that holds the sign-in client (`AUTH_GOOGLE_ID`).
+2. **APIs & Services → Library:** enable the **Google Calendar API**.
+3. **Google Auth Platform → Data access** (older consoles: **OAuth consent screen → Scopes**): add `https://www.googleapis.com/auth/calendar.events.readonly`. Paper also asks for `openid` and `email`, to show which account is connected.
+4. **Google Auth Platform → Clients** (or **Credentials**): use a **Web application** OAuth client. You can reuse the sign-in client or create a new one. Under **Authorized redirect URIs** add `{AUTH_URL}/api/integrations/google-calendar/callback`, for example `https://paper.example.com/api/integrations/google-calendar/callback` and `http://localhost:3000/api/integrations/google-calendar/callback` for local development.
+5. Set the values:
+   - Web app: `GOOGLE_CALENDAR_CLIENT_ID`.
+   - Worker: `GOOGLE_CALENDAR_CLIENT_ID` (a var) and `GOOGLE_CALENDAR_CLIENT_SECRET` (`bunx wrangler secret put GOOGLE_CALENDAR_CLIENT_SECRET`).
+   - Worker: `PAPER_BYOK_ENCRYPTION_KEY`, if it isn't set already. Refresh tokens are encrypted with it.
+   - Locally, put all three in the repo-root `.env`; `bun run dev` passes them to the Worker.
+6. Apply the D1 migration `0034_google_calendar.sql`.
+
+`calendar.events.readonly` is a sensitive scope. While the consent screen is in **Testing**, only the test users you list can connect, and their access expires after 7 days. Before more than 100 people can use it, Google has to verify the app (publish the consent screen, then submit it for verification with a privacy policy link and a short video of the flow).
+
+Without the client id, the client secret or `PAPER_BYOK_ENCRYPTION_KEY`, the card says Google Calendar isn't set up on this server, and recordings start as before.
+
+### How it works
+
+- **Connect:** `GET /api/integrations/google-calendar/connect` sends the browser to Google with a signed `state` (bound to the signed-in user, expires after 10 minutes) and a PKCE challenge. The nonce and PKCE verifier sit in an httpOnly cookie. The callback checks the state, the cookie and the session, then hands the code to the Worker (`POST /v1/internal/google-calendar/connect`). The Worker exchanges it (the client secret never leaves the Worker) and stores the refresh token in `google_calendar_connections`: one row per user, AES-256-GCM, bound to the user id.
+- **Disconnect:** the Worker revokes the token at `https://oauth2.googleapis.com/revoke` and deletes the row.
+- **Reconnect:** when Google rejects the refresh token (`invalid_grant`: access removed, password changed, testing-mode expiry), the connection is marked and the card asks the person to reconnect. Recordings start as usual in the meantime.
+- **Matching:** after the recording row is created, in the background (`waitUntil`), the Worker gets a fresh access token and lists events on the primary calendar from an hour before to an hour after. Cancelled events, all-day events and events the person declined are ignored. In order:
+  1. **Google Meet:** an event with the same meeting code.
+  2. **Zoom:** an event with the same meeting number (`/j/<digits>` or `/wc/<digits>/` in the location, description or conference entry points).
+  3. **Microsoft Teams:** the one in-progress event with a Teams link.
+  4. **Anything else:** the one in-progress event with any video link.
+
+  "In progress" means from 10 minutes before the start until the end. If two events share the meeting code, the in-progress one wins. Otherwise, if there are no candidates or more than one, nothing happens.
+- **What's stored:** `recording_calendar_events` holds the event id, its title and up to 100 attendees (name, email, response status, organizer). Meeting rooms and other resources are skipped.
+- **Title:** the event title fills the recording's title only when it's empty. A typed title, at start or later, is never replaced, and the AI title only fills a title that is still empty.
+- **Who sees it:** the person who recorded and members of the recording's workspace who can open it. Share links outside the workspace don't show it.

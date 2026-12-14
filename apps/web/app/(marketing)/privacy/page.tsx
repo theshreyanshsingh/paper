@@ -21,7 +21,7 @@ export default function PrivacyPage() {
         </p>
         <h1 className={`${mktSerifTitle} mt-1 text-2xl sm:text-3xl`}>Privacy Policy</h1>
         <p className="mt-2 font-sans text-neutral-600">
-          Last updated: <time dateTime="2026-05-14">May 14, 2026</time>
+          Last updated: <time dateTime="2026-12-15">December 15, 2026</time>
         </p>
       </header>
 
@@ -138,6 +138,38 @@ export default function PrivacyPage() {
             device, such as session information after you sign in through the Service and small
             configuration values needed to operate capture features. This storage is scoped to the
             Extension and is not readable by normal websites.
+          </p>
+        </section>
+
+        <section>
+          <h2 id="google-calendar">Google Calendar</h2>
+          <p>
+            If you connect Google Calendar, then each time you start a recording Paper reads the
+            events on your primary calendar from an hour before to an hour after, to find the meeting
+            you are recording. From that one event, Paper keeps the title and the attendee list
+            (names, email addresses, whether each person accepted, and who organized it), stored
+            with that recording. Other events are not kept. Paper also stores your Google account
+            email address and an encrypted token to read your calendar.
+          </p>
+          <p>
+            The event title becomes the recording&apos;s title unless you typed one, and you can change
+            it like any other title. The attendee list is shown on the recording to you and to members
+            of your workspace who can open it. Paper never invites or emails the attendees, and uses
+            your calendar data for nothing else: it is not used for advertising or to train AI models,
+            not sold, and not shared with anyone except the service providers that run Paper. You can
+            disconnect at any time in Settings → Integrations, which revokes Paper&apos;s access with
+            Google and deletes the token. Event details already saved with a recording are deleted
+            with that recording.
+          </p>
+          <p>
+            Paper&apos;s use and transfer of information received from Google APIs adheres to the{' '}
+            <a
+              className="underline underline-offset-4 hover:text-neutral-950"
+              href="https://developers.google.com/terms/api-services-user-data-policy"
+            >
+              Google API Services User Data Policy
+            </a>
+            , including the Limited Use requirements.
           </p>
         </section>
 

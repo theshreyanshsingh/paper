@@ -11,12 +11,12 @@ import { WorkspaceSettingsClient } from './workspace-settings-client';
 type Props = {
   params: Promise<{ workspaceId: string }>;
   /** `?section=<id>` opens that settings section (e.g. `billing`). */
-  searchParams: Promise<{ section?: string | string[]; plan?: string | string[] }>;
+  searchParams: Promise<{ section?: string | string[]; plan?: string | string[]; calendar?: string | string[] }>;
 };
 
 export default async function WorkspaceSettingsPage({ params, searchParams }: Props) {
   const { workspaceId } = await params;
-  const { section, plan } = await searchParams;
+  const { section, plan, calendar } = await searchParams;
   const session = await auth();
   const email = session?.user?.email;
   if (!session?.user?.id || !email) {
@@ -63,6 +63,7 @@ export default async function WorkspaceSettingsPage({ params, searchParams }: Pr
       initialWeeklyDigestEnabled={prefs.weeklyDigestEnabled !== false}
       initialTimezone={prefs.timezone ?? null}
       initialSection={typeof section === 'string' ? section : undefined}
+      googleCalendarNotice={typeof calendar === 'string' ? calendar : undefined}
       billingPanel={
         isBillingEnabled() ? (
           <WorkspaceBillingSection

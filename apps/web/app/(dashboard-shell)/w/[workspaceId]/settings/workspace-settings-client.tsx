@@ -20,6 +20,7 @@ import {
 import { memo, type ReactNode, useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { WorkspaceOpenRouterKey } from './workspace-openrouter-key';
 import { NotificationsPanel } from './notifications-panel';
+import { GoogleCalendarCard } from './google-calendar-card';
 
 const sectionTitleClass = 'text-base font-semibold leading-tight tracking-tight text-neutral-900 sm:text-lg';
 
@@ -39,6 +40,7 @@ const NAV: NavDef[] = [
   { id: 'recording-privacy', label: 'Recording & privacy' },
   { id: 'ai', label: 'AI settings' },
   { id: 'notifications', label: 'Notifications' },
+  { id: 'integrations', label: 'Integrations' },
 ];
 
 /** Shown only when the server passes a billing panel (Paper Cloud billing enabled). */
@@ -454,6 +456,7 @@ const SettingsMain = memo(function SettingsMain(props: {
   initialWeeklyDigestEnabled: boolean;
   initialTimezone: string | null;
   billingPanel?: ReactNode;
+  googleCalendarNotice?: string;
 }) {
   const {
     section,
@@ -465,6 +468,7 @@ const SettingsMain = memo(function SettingsMain(props: {
     initialWeeklyDigestEnabled,
     initialTimezone,
     billingPanel,
+    googleCalendarNotice,
   } = props;
 
   switch (section) {
@@ -502,11 +506,9 @@ const SettingsMain = memo(function SettingsMain(props: {
       return (
         <div>
           <h1 className={sectionTitleClass}>Integrations</h1>
-          <div className="mt-4">
-            <PlaceholderCard
-              title="Connect tools"
-              body="Link calendars, CRMs, and chat apps. Integrations are not wired up in this build yet."
-            />
+          <p className="mt-1 text-xs text-neutral-500">Accounts you connect here are yours alone, not the workspace’s.</p>
+          <div className="mt-6">
+            <GoogleCalendarCard workspaceId={workspaceId} notice={googleCalendarNotice} />
           </div>
         </div>
       );
@@ -543,6 +545,8 @@ export function WorkspaceSettingsClient(props: {
   initialSection?: string;
   /** Settings → Billing content; the tab exists only when this is set. */
   billingPanel?: ReactNode;
+  /** `?calendar=` from the Google Calendar connect callback, shown once on the Integrations tab. */
+  googleCalendarNotice?: string;
 }) {
   const {
     workspaceId,
@@ -554,6 +558,7 @@ export function WorkspaceSettingsClient(props: {
     initialTimezone,
     initialSection,
     billingPanel,
+    googleCalendarNotice,
   } = props;
   const nav = useMemo(() => (billingPanel ? [...NAV, BILLING_NAV] : NAV), [billingPanel]);
   const [section, setSection] = useState<SettingsSectionId>(
@@ -571,6 +576,7 @@ export function WorkspaceSettingsClient(props: {
       initialWeeklyDigestEnabled,
       initialTimezone,
       billingPanel,
+      googleCalendarNotice,
     }),
     [
       section,
@@ -582,6 +588,7 @@ export function WorkspaceSettingsClient(props: {
       initialWeeklyDigestEnabled,
       initialTimezone,
       billingPanel,
+      googleCalendarNotice,
     ]
   );
 
