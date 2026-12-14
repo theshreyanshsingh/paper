@@ -1,5 +1,6 @@
 import { getOpenRouterBaseUrl, getOpenRouterJsonHeaders } from './openrouter-client';
 import { errorForResponse, fetchRetry } from './http';
+import { throwIfOpenRouterKeyRejected, type OpenRouterCredential } from './openrouter-key';
 
 /** Transcripts up to this size go to the model in one call; longer ones are summarized in chunks. */
 const MAX_INPUT_CHARS = 100_000;
@@ -44,16 +45,22 @@ Keep the original timestamps. Do not invent anything that is not in the transcri
 type ChatMessage = { role: 'system' | 'user'; content: string };
 
 /** One chat completion with timeout + retries; throws Retryable/Permanent errors on failure. */
-async function chatCompletion(apiKey: string, model: string, messages: ChatMessage[], maxTokens: number): Promise<string> {
+async function chatCompletion(
+  credential: OpenRouterCredential,
+  model: string,
+  messages: ChatMessage[],
+  maxTokens: number
+): Promise<string> {
   const res = await fetchRetry(
     `${getOpenRouterBaseUrl()}/chat/completions`,
     {
       method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
+      headers: { Authorization: `Bearer ${credential.apiKey}`, ...getOpenRouterJsonHeaders() },
       body: JSON.stringify({ model, max_tokens: maxTokens, temperature: 0.35, messages }),
     },
     { timeoutMs: LLM_TIMEOUT_MS, attempts: LLM_ATTEMPTS, baseDelayMs: 2_000, label: 'OpenRouter summary' }
   );
+  await throwIfOpenRouterKeyRejected(credential, res);
   if (!res.ok) {
     throw await errorForResponse('OpenRouter summary', res);
   }
@@ -85,7 +92,7 @@ export function splitTranscriptIntoChunks(text: string, maxChars = CHUNK_CHARS):
 }
 
 /** Map: notes per chunk (a few at a time). Reduce input: the notes in meeting order. */
-async function notesForLongTranscript(apiKey: string, model: string, t: string): Promise<string> {
+async function notesForLongTranscript(credential: OpenRouterCredential, model: string, t: string): Promise<string> {
   const chunks = splitTranscriptIntoChunks(t);
   console.log('[recording-summary-llm] long transcript: summarizing in chunks', { chars: t.length, chunks: chunks.length });
   const notes: string[] = new Array<string>(chunks.length).fill('');
@@ -94,7 +101,7 @@ async function notesForLongTranscript(apiKey: string, model: string, t: string):
     while (cursor < chunks.length) {
       const i = cursor++;
       notes[i] = await chatCompletion(
-        apiKey,
+        credential,
         model,
         [
           { role: 'system', content: CHUNK_SYSTEM },
@@ -119,17 +126,20 @@ async function notesForLongTranscript(apiKey: string, model: string, t: string):
 }
 
 /**
- * OpenRouter (same key as STT). Returns undefined if the key is missing or there is too little
- * text; throws (after retries) if the model call fails, so the caller can log and publish without.
+ * OpenRouter (same key as STT: the recording workspace's, see `openrouter-key`). Returns undefined
+ * if there is no key or too little text; throws (after retries) if the model call fails, so the
+ * caller can log and publish without. A refused workspace key throws `OpenRouterKeyRejectedError`.
  */
-export async function generateRecordingAiSummaryLlm(transcriptForModel: string): Promise<string | undefined> {
+export async function generateRecordingAiSummaryLlm(
+  transcriptForModel: string,
+  credential: OpenRouterCredential | null
+): Promise<string | undefined> {
   // Keep line breaks: the input is `[m:ss] text` lines.
   const t = transcriptForModel.replace(/[^\S\n]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
   if (t.length < 30) {
     return undefined;
   }
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
+  if (!credential) {
     console.warn('[recording-summary-llm] skip (OPENROUTER_API_KEY not set)');
     return undefined;
   }
@@ -137,9 +147,9 @@ export async function generateRecordingAiSummaryLlm(transcriptForModel: string):
     process.env.OPENROUTER_SUMMARY_MODEL?.trim() ||
     process.env.OPENROUTER_TITLE_MODEL?.trim() ||
     'openai/gpt-4o-mini';
-  const user = t.length > MAX_INPUT_CHARS ? await notesForLongTranscript(apiKey, model, t) : `Transcript:\n\n${t}`;
+  const user = t.length > MAX_INPUT_CHARS ? await notesForLongTranscript(credential, model, t) : `Transcript:\n\n${t}`;
   const out = await chatCompletion(
-    apiKey,
+    credential,
     model,
     [
       { role: 'system', content: SYSTEM },

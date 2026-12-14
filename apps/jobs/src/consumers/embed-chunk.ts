@@ -1,6 +1,7 @@
 import type { EmbedEvent } from '@paper/shared';
 import type Redis from 'ioredis';
 import { embedTextOpenRouter } from '../lib/openrouter-embed';
+import { resolveOpenRouterCredential } from '../lib/openrouter-key';
 import { chunkTextForEmbedding } from '../lib/chunk-text';
 import { currentMergeGeneration, recordingIdFromVectorMeetingId } from '../lib/merge-generation';
 import { deleteEmbeddingsForSegment, insertEmbeddingChunk } from '../repositories/vectors';
@@ -16,10 +17,6 @@ function generationOf(ev: EmbedEvent): { recordingId: string; gen: number } | nu
 }
 
 export async function processEmbedMessage(ev: EmbedEvent, ctx: { redis: Redis }): Promise<void> {
-  if (!process.env.OPENROUTER_API_KEY) {
-    console.log('[embed] skip (no OPENROUTER_API_KEY)', ev.meetingId, ev.segmentId);
-    return;
-  }
   const url = process.env.DATABASE_URL;
   if (!url) {
     console.log('[embed] skip (no DATABASE_URL for pgvector)', ev.meetingId, ev.segmentId);
@@ -37,6 +34,12 @@ export async function processEmbedMessage(ev: EmbedEvent, ctx: { redis: Redis })
     console.log('[embed] skip (superseded merge generation)', ev.meetingId, ev.segmentId, genCheck.gen);
     return;
   }
+  /** The workspace pays: its own OpenRouter key when it has one (never the platform key instead). */
+  const credential = await resolveOpenRouterCredential(ev.workspaceId);
+  if (!credential) {
+    console.log('[embed] skip (no OPENROUTER_API_KEY)', ev.meetingId, ev.segmentId);
+    return;
+  }
   /** Re-embed: drop old vector rows for this segment so chunk_index set can change. */
   await deleteEmbeddingsForSegment({
     databaseUrl: url,
@@ -49,7 +52,7 @@ export async function processEmbedMessage(ev: EmbedEvent, ctx: { redis: Redis })
 
   for (let i = 0; i < chunks.length; i++) {
     const text = chunks[i]!;
-    const embedding = await embedTextOpenRouter(text);
+    const embedding = await embedTextOpenRouter(text, credential);
     await insertEmbeddingChunk({
       databaseUrl: url,
       row: {

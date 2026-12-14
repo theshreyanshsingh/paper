@@ -1,4 +1,10 @@
-import type { AgentAttachmentRef, AgentWirePayload } from '@paper/shared';
+import {
+  isOpenRouterKeyRejectionErrorBody,
+  OPENROUTER_KEY_REJECTED_CODE,
+  OPENROUTER_KEY_REJECTED_MESSAGE,
+  type AgentAttachmentRef,
+  type AgentWirePayload,
+} from '@paper/shared';
 import {
   DEFAULT_MAX_AGENT_DEPTH,
   DEFAULT_MAX_AGENT_TURNS,
@@ -35,6 +41,7 @@ import {
 import type { AccumulatedAssistantToolCall } from './openrouter';
 import type { PaperBindings } from '../../types';
 import { getOpenRouterJsonHeaders } from '../../lib/openrouter-client';
+import { isWorkspaceKeyRejected } from '../../lib/workspace-ai-key';
 import { fetchWithRetry } from '../fetch-retry';
 import { parseContentJson } from '../history-repair';
 
@@ -234,10 +241,8 @@ export type RunAgentTurnLoopOpts = {
 export async function runAgentTurnLoop(
   opts: RunAgentTurnLoopOpts
 ): Promise<{ ok: boolean; recoverable?: boolean; error?: string; lastAssistantPreview?: string }> {
-  const apiKey = opts.ctx.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    return { ok: false, error: 'OPENROUTER_API_KEY is not configured on the Worker.' };
-  }
+  const credential = opts.ctx.openRouterKey;
+  const apiKey = credential.apiKey;
 
   const writer = opts.sseWriter ?? null;
   const nowSec = (): number => Math.floor(Date.now() / 1000);
@@ -331,6 +336,17 @@ export async function runAgentTurnLoop(
     enableDelegate: canDelegate,
     enableWebSearch: opts.ctx.clientContext?.deepResearch === true,
   });
+
+  /**
+   * OpenRouter refused the workspace's own key (401/402/403). Not retryable by a resume, and the
+   * platform key is never used instead: show the reason and stop.
+   */
+  const stopOnRejectedKey = async (): Promise<{ ok: false; recoverable: false; error: string }> => {
+    await emit({ kind: 'error', code: OPENROUTER_KEY_REJECTED_CODE, message: OPENROUTER_KEY_REJECTED_MESSAGE });
+    await emit({ kind: 'done', completed: false });
+    await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'error', OPENROUTER_KEY_REJECTED_MESSAGE, nowSec());
+    return { ok: false, recoverable: false, error: OPENROUTER_KEY_REJECTED_MESSAGE };
+  };
 
   const emitInterrupted = async (recoverable: boolean, reason?: string): Promise<void> => {
     /**
@@ -474,6 +490,9 @@ export async function runAgentTurnLoop(
 
       if (!resp.ok || !resp.body) {
         const t = resp.ok ? '(no stream body)' : await resp.text().catch(() => '?');
+        if (!resp.ok && isWorkspaceKeyRejected(credential, resp.status, t)) {
+          return await stopOnRejectedKey();
+        }
         await emit({ kind: 'error', code: 'openrouter_http', message: t.slice(0, 2048) });
         await emitInterrupted(true, 'openrouter');
         await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'error', `openrouter:${t.slice(0, 900)}`, nowSec());
@@ -484,6 +503,8 @@ export async function runAgentTurnLoop(
       /** Last non-empty `finish_reason` seen; absent at end-of-stream ⇒ truncated / interrupted. */
       let finishReason: string | undefined;
       let streamErrorMsg: string | undefined;
+      /** OpenRouter can also refuse the key after the stream started (e.g. credits ran out). */
+      let streamKeyRejected = false;
       const toolPieces = new Map<number, { id: string; name: string; arguments: string }>();
       let deltaBuf = '';
       let lastDeltaFlushAt = Date.now();
@@ -500,6 +521,9 @@ export async function runAgentTurnLoop(
         for await (const part of parseOpenAiSseBody(resp.body)) {
           if ('doneMarker' in part) continue;
           if (part.json.error != null) {
+            if (credential.source === 'workspace' && isOpenRouterKeyRejectionErrorBody(part.json.error)) {
+              streamKeyRejected = true;
+            }
             const e = part.json.error as { message?: unknown } | string;
             streamErrorMsg =
               typeof e === 'string'
@@ -531,6 +555,10 @@ export async function runAgentTurnLoop(
         await emitInterrupted(true, msg);
         await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', msg, nowSec());
         return { ok: false, recoverable: true, error: msg };
+      }
+
+      if (streamKeyRejected) {
+        return await stopOnRejectedKey();
       }
 
       if (streamErrorMsg != null || !finishReason || finishReason === 'error') {

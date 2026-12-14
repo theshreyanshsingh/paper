@@ -40,6 +40,11 @@ import { fetchStreamEventsSince } from '../agent/recovery/replay';
 import { AGENT_ATTACHMENT_MAX_BYTES, isAllowedAgentAttachment, mimeBase } from '../agent/attachment-allowlist';
 import { putR2Object, hasWritableR2Storage } from '../lib/r2-put';
 import { checkRecordingAttachable } from '../agent/thread-recordings';
+import {
+  isOpenRouterKeyRejectedError,
+  openRouterKeyFailureStatus,
+  resolveOpenRouterKey,
+} from '../lib/workspace-ai-key';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
 
@@ -102,9 +107,6 @@ app.post('/follow-up-suggestions', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }
-  if (!c.env.OPENROUTER_API_KEY?.trim()) {
-    return c.json({ error: 'OPENROUTER_API_KEY is not configured' }, 503);
-  }
   let raw: unknown;
   try {
     raw = await c.req.json();
@@ -120,12 +122,26 @@ app.post('/follow-up-suggestions', requireInternal, async (c) => {
   if (!resolved.ok) {
     return c.json({ error: resolved.msg }, 403);
   }
+  // The thread's workspace pays (its own OpenRouter key when it has one).
+  const key = await resolveOpenRouterKey(c.env, b.workspaceId);
+  if (!key.ok) {
+    return c.json({ error: key.message, code: key.code }, openRouterKeyFailureStatus(key));
+  }
 
-  const questions = await generateFollowUpSuggestionsLlm({
-    env: c.env,
-    lastUserMessage: b.lastUserMessage,
-    lastAssistantMessage: b.lastAssistantMessage,
-  });
+  let questions: string[] | undefined;
+  try {
+    questions = await generateFollowUpSuggestionsLlm({
+      env: c.env,
+      credential: key.credential,
+      lastUserMessage: b.lastUserMessage,
+      lastAssistantMessage: b.lastAssistantMessage,
+    });
+  } catch (e) {
+    if (isOpenRouterKeyRejectedError(e)) {
+      return c.json({ questions: [], count: 0, error: e.message, code: e.code }, 402);
+    }
+    throw e;
+  }
   return c.json({
     questions: questions ?? [],
     count: Math.min(FOLLOW_UP_SUGGESTIONS_COUNT, questions?.length ?? 0),
@@ -417,8 +433,14 @@ async function pipeAgentTurnToSse(
     afterClaim?: () => Promise<void>;
   }
 ): Promise<Response> {
-  if (!c.env.OPENROUTER_API_KEY?.trim()) {
-    return c.json({ error: 'OPENROUTER_API_KEY is not configured' }, 503);
+  /**
+   * The thread's workspace pays for the whole run (its own OpenRouter key when it has one). A key
+   * on file that cannot be decrypted fails here: never fall back to the platform key.
+   */
+  const key = await resolveOpenRouterKey(c.env, params.workspaceId);
+  if (!key.ok) {
+    // 409 (workspace key unreadable) reaches the user through the web proxy; 503 = platform key missing.
+    return c.json({ error: key.message }, openRouterKeyFailureStatus(key));
   }
   const db = c.env.DB!;
 
@@ -496,6 +518,7 @@ async function pipeAgentTurnToSse(
     parentThreadId: row.parent_thread_id,
     continuationRevision,
     openRouterChatModel,
+    openRouterKey: key.credential,
     clientContext: params.clientContext,
     waitUntil,
   };

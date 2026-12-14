@@ -7,6 +7,7 @@ import { scheduleMergeInWaitUntil } from '../lib/recording-merge';
 import { hasWritableR2Storage, putR2Object } from '../lib/r2-put';
 import { readBodyWithLimit } from '../lib/read-body-limited';
 import { transcribeWebmChunkWithOpenRouter } from '../lib/openrouter-tab-stt-chunk';
+import { isOpenRouterKeyRejectedError, resolveOpenRouterKey } from '../lib/workspace-ai-key';
 import type { PaperBindings } from '../types';
 
 function getExecutionContext(c: Context): ExecutionContext | undefined {
@@ -417,9 +418,6 @@ app.post('/workspaces/:ws/recordings/:rid/live-tab-stt', requireExtensionAuth, a
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }
-  if (!c.env.OPENROUTER_API_KEY?.trim()) {
-    return c.json({ error: 'Live tab STT requires OPENROUTER_API_KEY' }, 503);
-  }
   const ext = c.get('ext');
   const workspaceId = c.req.param('ws');
   const rid = c.req.param('rid');
@@ -455,14 +453,25 @@ app.post('/workspaces/:ws/recordings/:rid/live-tab-stt', requireExtensionAuth, a
   if (buf.byteLength < 1) {
     return c.json({ error: 'Empty audio' }, 400);
   }
+  // The recording's workspace pays (its own OpenRouter key when it has one).
+  const key = await resolveOpenRouterKey(c.env, workspaceId);
+  if (!key.ok) {
+    return c.json(
+      { error: key.code === 'platform_key_missing' ? 'Live tab STT requires OPENROUTER_API_KEY' : key.message },
+      503
+    );
+  }
   try {
-    const textRaw = await transcribeWebmChunkWithOpenRouter(c.env, buf);
+    const textRaw = await transcribeWebmChunkWithOpenRouter(c.env, key.credential, buf);
     const text = textRaw.trim();
     if (!text || /^\(?no speech detected\)?\.?$/i.test(text)) {
       return c.json({ ok: true, text: '', partIndex });
     }
     return c.json({ ok: true, text, partIndex });
   } catch (e) {
+    if (isOpenRouterKeyRejectedError(e)) {
+      return c.json({ error: e.message, code: e.code }, 402);
+    }
     const msg = e instanceof Error ? e.message : String(e);
     console.warn('[live-tab-stt]', rid, partIndex, msg.slice(0, 240));
     return c.json({ error: 'STT failed', detail: msg.slice(0, 500) }, 502);

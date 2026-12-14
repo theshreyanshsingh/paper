@@ -2057,6 +2057,8 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
             body: JSON.stringify({
               lastUserMessage: lastUserText,
               lastAssistantMessage: last.text,
+              // The thread's workspace pays (its own OpenRouter key when it has one).
+              ...(threadWorkspaceId ? { workspaceId: threadWorkspaceId } : {}),
             }),
             signal: ac.signal,
           });
@@ -2122,6 +2124,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     followUpsPreference,
     historyLoading,
     streamingAssistant,
+    threadWorkspaceId,
     transcript,
   ]);
 

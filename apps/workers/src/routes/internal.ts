@@ -7,6 +7,8 @@ import {
   recordingEmbeddingsPurgeSchema,
   recordingTranscriptionRequestedSchema,
   isAllowedDashboardChatModelId,
+  openRouterKeyFailureCodeSchema,
+  openRouterKeyFailureMessage,
 } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
@@ -37,12 +39,19 @@ import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
 import { isWorkspaceMember } from '../agent/thread-recordings';
 import { isKnownMeetingLanguageId, meetingLanguageLabel } from '../lib/meeting-language-labels';
 import { translateRecordingLocale, type CanonicalSegment } from '../lib/openrouter-translate-recording';
+import {
+  isOpenRouterKeyRejectedError,
+  openRouterKeyFailureStatus,
+  resolveOpenRouterKey,
+} from '../lib/workspace-ai-key';
 import type { PaperBindings } from '../types';
 import { agentInternalRoutes } from './agent-internal';
+import { workspaceAiKeyRoutes } from './workspace-ai-key';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
 
 app.route('/agent', agentInternalRoutes);
+app.route('/workspace/ai-key', workspaceAiKeyRoutes);
 
 /** `waitUntil` when the runtime provides it (Hono's getter throws in tests); otherwise fire-and-forget. */
 function runInBackground(c: Context<{ Bindings: PaperBindings }>, p: Promise<unknown>): void {
@@ -315,6 +324,11 @@ const completeSttBody = z.object({
   transcriptMarkdown: z.string().max(2_000_000).optional(),
   /** Raw markdown: Fireflies-style AI meeting notes (jobs). */
   aiSummaryMarkdown: z.string().max(2_000_000).optional(),
+  /**
+   * The AI summary could not be produced because of the workspace's own OpenRouter key. Stored as
+   * a fixed user-visible message in `merge_error` (the recording itself is still `ready`).
+   */
+  aiSummaryError: openRouterKeyFailureCodeSchema.optional(),
 });
 
 /** Jobs: mark recording as ready after STT has written segments. */
@@ -343,10 +357,11 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
     p.data.transcriptMarkdown !== undefined ? p.data.transcriptMarkdown : cur?.transcript_markdown ?? null;
   const nextAi =
     p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
+  const summaryError = p.data.aiSummaryError ? openRouterKeyFailureMessage(p.data.aiSummaryError) : null;
   await c.env.DB.prepare(
-    `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = NULL WHERE id = ?5`
+    `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = ?6 WHERE id = ?5`
   )
-    .bind('ready', at, nextTranscript, nextAi, p.data.recordingId)
+    .bind('ready', at, nextTranscript, nextAi, p.data.recordingId, summaryError)
     .run();
   if (t && t.length > 0) {
     await c.env.DB.prepare(
@@ -361,6 +376,8 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
 const recordingMarkFailedBody = z.object({
   recordingId: z.string().min(1).max(128),
   error: z.string().max(2_000).optional(),
+  /** Set when the workspace's own OpenRouter key caused the failure (shown instead of the generic text). */
+  reason: openRouterKeyFailureCodeSchema.optional(),
 });
 
 /**
@@ -386,7 +403,13 @@ app.post('/recording/mark-failed', requireInternal, async (c) => {
     "UPDATE recordings SET status = 'failed', merge_error = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('processing', 'uploading')"
   )
     // `merge_error` is shown to users: store a fixed message and keep the technical detail in logs.
-    .bind('Transcription failed after several attempts. Use Regenerate to try again.', now, p.data.recordingId)
+    .bind(
+      p.data.reason
+        ? openRouterKeyFailureMessage(p.data.reason)
+        : 'Transcription failed after several attempts. Use Regenerate to try again.',
+      now,
+      p.data.recordingId
+    )
     .run();
   if (p.data.error) console.warn('[internal/mark-failed]', p.data.recordingId, p.data.error.slice(0, 1_000));
   return c.json({ ok: true, updated: (r.meta?.changes ?? 0) > 0 });
@@ -1643,8 +1666,13 @@ app.post('/recording/translate-locale', requireInternal, async (c) => {
   if (!hasSummary && canonical.length === 0) {
     return c.json({ error: 'No summary or transcript to translate' }, 400);
   }
+  // The recording's workspace pays (its own OpenRouter key when it has one).
+  const key = await resolveOpenRouterKey(c.env, b.workspaceId);
+  if (!key.ok) {
+    return c.json({ ok: false, error: key.message, code: key.code }, openRouterKeyFailureStatus(key));
+  }
   try {
-    const translated = await translateRecordingLocale(c.env, {
+    const translated = await translateRecordingLocale(c.env, key.credential, {
       targetLanguageLabel: targetLabel,
       title: rec.title,
       summaryMarkdown: rec.summary_markdown,
@@ -1688,6 +1716,9 @@ app.post('/recording/translate-locale', requireInternal, async (c) => {
       .run();
     return c.json({ ok: true });
   } catch (e) {
+    if (isOpenRouterKeyRejectedError(e)) {
+      return c.json({ ok: false, error: e.message, code: e.code }, 402);
+    }
     const msg = e instanceof Error ? e.message : String(e);
     return c.json({ ok: false, error: msg.slice(0, 2_000) }, 502);
   }

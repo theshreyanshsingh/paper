@@ -8,6 +8,7 @@ import { processEmailDelivery } from './consumers/email-delivery';
 import { processRecordingEmbeddingsPurge } from './consumers/recording-embeddings-purge';
 import { parseDomainEvent, type DomainEvent } from '@paper/shared';
 import { backoffMs, errMessage, internalFetch, isDeferError, isPermanentError, permanentError, retryAfterOf, sleep } from './lib/http';
+import { openRouterKeyFailureCode } from './lib/openrouter-key';
 
 export const QUEUE_KEYS = [
   'paper:queue:transcription',
@@ -39,14 +40,19 @@ function readAttempt(payload: unknown): number {
 
 /**
  * Called once an event is moved to the dead-letter queue, so user-visible state does not stay
- * "processing" forever.
+ * "processing" forever. A failure caused by the workspace's own OpenRouter key carries its reason
+ * code, so the recording shows "your key was rejected" instead of a generic message.
  */
-async function onDeadLetter(ev: DomainEvent, error: string): Promise<void> {
+async function onDeadLetter(ev: DomainEvent, error: string, cause?: unknown): Promise<void> {
   if (ev.type === 'recording.transcription.requested') {
+    const reason = openRouterKeyFailureCode(cause);
     try {
       const r = await internalFetch(
         '/v1/internal/recording/mark-failed',
-        { method: 'POST', body: { recordingId: ev.recordingId, error: error.slice(0, 1_000) } },
+        {
+          method: 'POST',
+          body: { recordingId: ev.recordingId, error: error.slice(0, 1_000), ...(reason ? { reason } : {}) },
+        },
         { attempts: 3 }
       );
       if (!r.ok) {
@@ -130,7 +136,7 @@ export function createWorkerRegistry(deps: { redis: Redis; blockingClients: Redi
       .exec();
     console.error('[paper-jobs] dead-lettered', String(payload.type), msg.slice(0, 500));
     if (ev) {
-      await onDeadLetter(ev, msg);
+      await onDeadLetter(ev, msg, err);
     }
   }
 

@@ -1,6 +1,7 @@
 import type { TranscribeEvent } from '@paper/shared';
 import type Redis from 'ioredis';
 import { transcribeSource } from './stt-provider';
+import { resolveOpenRouterCredential } from '../lib/openrouter-key';
 
 export async function processSttMessage(ev: TranscribeEvent, ctx: { redis: Redis }): Promise<void> {
   const base = process.env.PAPER_API_BASE?.replace(/\/$/, '');
@@ -10,7 +11,10 @@ export async function processSttMessage(ev: TranscribeEvent, ctx: { redis: Redis
     return;
   }
 
-  const segments = await transcribeSource({ kind: 'object', r2ObjectKey: ev.r2ObjectKey });
+  const segments = await transcribeSource(
+    { kind: 'object', r2ObjectKey: ev.r2ObjectKey },
+    await resolveOpenRouterCredential(ev.workspaceId)
+  );
   if (segments.length === 0) {
     console.log('[stt] no transcript segments emitted', ev.meetingId);
     return;

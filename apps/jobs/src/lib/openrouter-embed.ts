@@ -1,24 +1,24 @@
 import { getOpenRouterBaseUrl, getOpenRouterJsonHeaders } from './openrouter-client';
+import { throwIfOpenRouterKeyRejected, type OpenRouterCredential } from './openrouter-key';
 
 /**
  * OpenRouter exposes an OpenAI-compatible API. Embeddings: https://openrouter.ai/docs
  * Only OpenRouter is used for LLM/embeddings in this monorepo (no direct OpenAI/Anthropic keys in app code).
+ * `credential` comes from `resolveOpenRouterCredential(workspaceId)`; a refused workspace key throws a
+ * permanent `OpenRouterKeyRejectedError`, other failures keep throwing a plain (retried) error.
  */
-export async function embedTextOpenRouter(text: string): Promise<number[]> {
-  const key = process.env.OPENROUTER_API_KEY;
-  if (!key) {
-    throw new Error('OPENROUTER_API_KEY is required for embeddings');
-  }
+export async function embedTextOpenRouter(text: string, credential: OpenRouterCredential): Promise<number[]> {
   const model = process.env.OPENROUTER_EMBEDDING_MODEL ?? 'openai/text-embedding-3-small';
   const base = getOpenRouterBaseUrl();
   const res = await fetch(`${base}/embeddings`, {
     method: 'POST',
     headers: {
       ...getOpenRouterJsonHeaders(),
-      Authorization: `Bearer ${key}`,
+      Authorization: `Bearer ${credential.apiKey}`,
     },
     body: JSON.stringify({ model, input: text }),
   });
+  await throwIfOpenRouterKeyRejected(credential, res);
   if (!res.ok) {
     const err = await res.text();
     throw new Error(`OpenRouter embeddings ${res.status}: ${err}`);

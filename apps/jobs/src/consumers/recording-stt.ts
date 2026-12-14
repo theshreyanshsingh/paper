@@ -14,10 +14,17 @@ import { generateRecordingTitleLlm } from '../lib/openrouter-recording-title';
 import { RECORDING_TIMESLICE_MS } from '../lib/openrouter-stt';
 import type { SttSegment } from './stt-provider';
 import { getObjectBytes, listObjectKeysForPrefix } from '../lib/r2-s3-read';
-import { deferError, errMessage, internalApiConfig, internalFetch, internalFetchOk, retryableError } from '../lib/http';
+import { deferError, errMessage, internalApiConfig, internalFetch, internalFetchOk, permanentError, retryableError } from '../lib/http';
 import { transcribePartObject, upsertPartStt } from './recording-part-stt';
 import { deleteEmbeddingsForMeeting } from '../repositories/vectors';
 import { bumpMergeGeneration, recordingVectorMeetingId } from '../lib/merge-generation';
+import {
+  isOpenRouterKeyRejectedError,
+  openRouterKeyFailureCode,
+  resolveOpenRouterCredential,
+  type OpenRouterCredential,
+} from '../lib/openrouter-key';
+import type { OpenRouterKeyFailureCode } from '@paper/shared';
 
 const synthMeetingId = recordingVectorMeetingId;
 
@@ -91,6 +98,8 @@ type CompleteSttPayload = {
   suggestedTitle?: string;
   transcriptMarkdown?: string;
   aiSummaryMarkdown?: string;
+  /** The summary failed because of the workspace's own OpenRouter key (shown on the recording). */
+  aiSummaryError?: OpenRouterKeyFailureCode;
 };
 
 async function postCompleteStt(payload: CompleteSttPayload): Promise<void> {
@@ -104,6 +113,9 @@ async function postCompleteStt(payload: CompleteSttPayload): Promise<void> {
   }
   if (payload.aiSummaryMarkdown != null) {
     body.aiSummaryMarkdown = payload.aiSummaryMarkdown;
+  }
+  if (payload.aiSummaryError != null) {
+    body.aiSummaryError = payload.aiSummaryError;
   }
   await internalFetchOk('/v1/internal/recording/complete-stt', { method: 'POST', body });
 }
@@ -226,7 +238,8 @@ async function enqueuePartJobs(
  */
 async function collectPartStt(
   ev: RecordingTranscriptionRequestedEvent,
-  ctx: { redis: Redis; attempt?: number }
+  ctx: { redis: Redis; attempt?: number },
+  credential: OpenRouterCredential | null
 ): Promise<{ rows: PartSttRow[]; uploaded: number; failed: number }> {
   const uploaded = await uploadedPartKeys(ev);
   const want = uploaded.size;
@@ -268,23 +281,34 @@ async function collectPartStt(
   const present = have();
   const missing = [...uploaded.entries()].filter(([i]) => !present.has(i)).sort((a, b) => a[0] - b[0]);
   let failed = 0;
+  /** OpenRouter refused the workspace's own key: every other part would fail the same way. */
+  let keyRejected: unknown;
   if (missing.length > 0) {
     console.warn('[recording-stt] transcribing missing parts inline', ev.recordingId, missing.length);
     let cursor = 0;
     const worker = async () => {
-      while (cursor < missing.length) {
+      while (cursor < missing.length && keyRejected === undefined) {
         const [idx, key] = missing[cursor++]!;
         try {
-          const text = await transcribePartObject(key, ev.openRouterSttModel);
+          if (!credential) throw permanentError('OPENROUTER_API_KEY is not set');
+          const text = await transcribePartObject(key, credential, ev.openRouterSttModel);
           await upsertPartStt(ev.recordingId, idx, text);
           rows.push({ partIndex: idx, text });
         } catch (e) {
+          if (isOpenRouterKeyRejectedError(e)) {
+            keyRejected = e;
+            break;
+          }
           failed++;
           console.warn('[recording-stt] inline part STT failed', ev.recordingId, idx, errMessage(e));
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(INLINE_PART_STT_CONCURRENCY, missing.length) }, worker));
+  }
+  if (keyRejected !== undefined) {
+    // Permanent: no retries, and the dead-letter hook marks the recording failed with the reason.
+    throw keyRejected;
   }
   rows.sort((a, b) => a.partIndex - b.partIndex);
   return { rows, uploaded: want, failed };
@@ -449,6 +473,12 @@ async function runMerge(
       ? Math.round(ev.recordingWallClockSec * 1000)
       : undefined;
 
+  /**
+   * One key for the whole merge (inline STT, title, summary): the recording workspace's own
+   * OpenRouter key when it has one, else the platform key. `null`: neither is configured.
+   */
+  const credential = await resolveOpenRouterCredential(ev.workspaceId);
+
   const rawCol = await resolveBrowserSpeechPayload(base, ev.recordingId);
   const parsedRaw = parseBrowserSpeechRawColumn(rawCol);
   const useBrowserSpeech = parsedRaw.plainTextForModel.trim().length > 0;
@@ -474,7 +504,7 @@ async function runMerge(
     ];
   };
 
-  const part = await collectPartStt(ev, ctx);
+  const part = await collectPartStt(ev, ctx, credential);
   if (part.rows.length > 0) {
     segments = segmentsFromPartStt(part.rows, wallClockMs);
     transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
@@ -552,12 +582,15 @@ async function runMerge(
    * summary call finishes. For a 3-hour meeting this turns a 30–60 s wall-clock wait into a
    * sub-second transcript appearance, with the summary arriving as a delta update once ready.
    */
+  /** Set when the summary failed because of the workspace's own OpenRouter key. */
+  let summaryKeyFailure: OpenRouterKeyFailureCode | undefined;
   const llmsPromise: Promise<[string | undefined, string | undefined]> = Promise.all([
-    generateRecordingTitleLlm(titleSource).catch((e) => {
+    generateRecordingTitleLlm(titleSource, credential).catch((e) => {
       console.warn('[recording-stt] title LLM error', e);
       return undefined;
     }),
-    generateRecordingAiSummaryLlm(summarySource).catch((e) => {
+    generateRecordingAiSummaryLlm(summarySource, credential).catch((e) => {
+      summaryKeyFailure = openRouterKeyFailureCode(e);
       console.warn('[recording-stt] summary LLM failed after retries; publishing without summary', ev.recordingId, errMessage(e));
       return undefined;
     }),
@@ -657,6 +690,7 @@ async function runMerge(
     ...(aiSummaryMarkdown != null && aiSummaryMarkdown.length > 0
       ? { aiSummaryMarkdown }
       : {}),
+    ...(summaryKeyFailure ? { aiSummaryError: summaryKeyFailure } : {}),
   }).then(
     () => true,
     (e: unknown) => {

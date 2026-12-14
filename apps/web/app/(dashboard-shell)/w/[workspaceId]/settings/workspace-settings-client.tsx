@@ -18,6 +18,7 @@ import {
   writeRecordingTipsEnabled,
 } from '@/lib/dashboard-chat-preferences';
 import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { WorkspaceOpenRouterKey } from './workspace-openrouter-key';
 
 const sectionTitleClass = 'text-base font-semibold leading-tight tracking-tight text-neutral-900 sm:text-lg';
 
@@ -177,6 +178,7 @@ const RecordingPrivacyPanel = memo(function RecordingPrivacyPanel(props: {
 });
 
 const AiSettingsPanel = memo(function AiSettingsPanel(props: {
+  workspaceId: string;
   initialPopupModelId: string | null;
   initialDashboardModelId: string | null;
 }) {
@@ -242,6 +244,8 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
       </p>
 
       <div className="mt-6 space-y-6">
+        <WorkspaceOpenRouterKey workspaceId={props.workspaceId} />
+
         <div className="space-y-2">
           <label className="block text-xs font-medium text-neutral-700" htmlFor="popup-model">
             Popup transcription model
@@ -455,6 +459,7 @@ const SettingsMain = memo(function SettingsMain(props: {
     case 'ai':
       return (
         <AiSettingsPanel
+          workspaceId={workspaceId}
           initialPopupModelId={initialPopupModelId}
           initialDashboardModelId={initialDashboardModelId}
         />

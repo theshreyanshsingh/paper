@@ -17,6 +17,7 @@ Set at least:
 - **`RESEND_API_KEY`**, **`EMAIL_FROM`** — optional in dev; used by backend-owned auth mail (OTP, welcome, sign-in activity) and transcript mail. Without Resend in local dev, OTP codes are logged in the Worker console instead.
 - Optional OAuth: **`AUTH_GOOGLE_ID`** / **`AUTH_GOOGLE_SECRET`**, **`AUTH_GITHUB_ID`** / **`AUTH_GITHUB_SECRET`** — register redirect URLs: `{AUTH_URL}/api/auth/callback/google` and `{AUTH_URL}/api/auth/callback/github`.
 - **`REDIS_URL`** for job queues, **`OPENROUTER_API_KEY`** for embeddings/chat in jobs, and Worker values such as **`PAPER_INTERNAL_SECRET`** / **`PAPER_EXTENSION_JWT_SECRET`** for capture and the edge API.
+- Optional: **`PAPER_BYOK_ENCRYPTION_KEY`** (Worker) to let workspace owners and admins use their own OpenRouter key (**Settings → AI settings**). Generate it with `openssl rand -base64 32` (base64 of 32 bytes) and keep it stable: saved keys are encrypted with it and cannot be read if it changes. Leave it unset to keep every workspace on `OPENROUTER_API_KEY`. See [Bring your own OpenRouter key](configuration.md#bring-your-own-openrouter-key).
 
 ## 2) Start local data services
 
@@ -44,7 +45,7 @@ For local Worker development:
 - `bun run dev` in `apps/workers` forwards the repo-root `.env` into Wrangler and runs fast local Miniflare simulations of D1/R2.
 - `bun run dev:remote` in `apps/workers` uploads a temporary preview Worker to Cloudflare and connects bindings to the real remote D1/R2 resources.
 - Keep secrets in the repo-root `.env` locally.
-- For deployed Workers, set secrets with `wrangler secret put PAPER_INTERNAL_SECRET` and `wrangler secret put PAPER_EXTENSION_JWT_SECRET`.
+- For deployed Workers, set secrets with `wrangler secret put PAPER_INTERNAL_SECRET` and `wrangler secret put PAPER_EXTENSION_JWT_SECRET` (plus `wrangler secret put PAPER_BYOK_ENCRYPTION_KEY` if you enable bring-your-own OpenRouter keys).
 - `bunx wrangler login` is enough for local interactive Wrangler commands. `bunx wrangler whoami` shows the logged-in account and scopes, not an API key.
 - Cloudflare account credentials such as `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and R2 S3 keys are for Wrangler/tooling. They are not Worker runtime variables.
 

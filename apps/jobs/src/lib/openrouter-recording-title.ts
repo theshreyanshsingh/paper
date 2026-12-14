@@ -1,4 +1,5 @@
 import { getOpenRouterBaseUrl, getOpenRouterJsonHeaders } from './openrouter-client';
+import { throwIfOpenRouterKeyRejected, type OpenRouterCredential } from './openrouter-key';
 
 const MAX_TRANSCRIPT_CHARS = 12_000;
 
@@ -6,18 +7,23 @@ const SYSTEM = `You name meetings from transcript excerpts. Reply with one line 
 
 /**
  * Produces a display title for a recording when the user did not set one.
- * Uses the same OpenRouter key as STT/embedding. Returns undefined if the key is missing or the call fails.
+ * Uses the same OpenRouter key as STT/embedding (the recording workspace's, see `openrouter-key`).
+ * Returns undefined if there is no key or the call fails; throws `OpenRouterKeyRejectedError` when
+ * OpenRouter refuses the workspace's own key.
  */
-export async function generateRecordingTitleLlm(transcript: string): Promise<string | undefined> {
+export async function generateRecordingTitleLlm(
+  transcript: string,
+  credential: OpenRouterCredential | null
+): Promise<string | undefined> {
   const t = transcript.replace(/\s+/g, ' ').trim();
   if (t.length < 20) {
     return undefined;
   }
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
+  if (!credential) {
     console.warn('[recording-title-llm] skip (OPENROUTER_API_KEY not set)');
     return undefined;
   }
+  const apiKey = credential.apiKey;
   const model =
     process.env.OPENROUTER_TITLE_MODEL?.trim() ||
     'openai/gpt-4o-mini';
@@ -36,6 +42,7 @@ export async function generateRecordingTitleLlm(transcript: string): Promise<str
       ],
     }),
   });
+  await throwIfOpenRouterKeyRejected(credential, res);
   if (!res.ok) {
     const err = await res.text();
     console.warn('[recording-title-llm] OpenRouter error', res.status, err.slice(0, 500));

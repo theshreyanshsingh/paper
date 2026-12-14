@@ -49,9 +49,11 @@ function cleanTitleLine(raw: string): string | undefined {
   return cleaned.length > 256 ? `${cleaned.slice(0, 253).trim()}…` : cleaned;
 }
 
-async function generateAgentChatTitleLlm(env: PaperBindings, firstMessage: string): Promise<string | undefined> {
-  const apiKey = env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) return undefined;
+async function generateAgentChatTitleLlm(
+  env: PaperBindings,
+  apiKey: string,
+  firstMessage: string
+): Promise<string | undefined> {
 
   const t = firstMessage.replace(/\s+/g, ' ').trim();
   if (t.length < 1) return undefined;
@@ -84,6 +86,7 @@ async function generateAgentChatTitleLlm(env: PaperBindings, firstMessage: strin
   }
 
   if (!res.ok) {
+    // A refused workspace key also fails the main turn, which shows the reason; fall back here.
     console.warn('[agent-chat-title] OpenRouter error', res.status);
     return undefined;
   }
@@ -144,7 +147,7 @@ export async function maybeGenerateAgentThreadTitleAfterFirstMessage(
     return instant;
   }
 
-  const titleFromLlm = await generateAgentChatTitleLlm(ctx.env, firstUserText);
+  const titleFromLlm = await generateAgentChatTitleLlm(ctx.env, ctx.openRouterKey.apiKey, firstUserText);
   const title = (titleFromLlm?.trim() || deriveFallbackTitle(firstUserText) || '').trim();
   if (!title) return null;
 

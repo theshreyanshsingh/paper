@@ -1,5 +1,6 @@
 import type { PaperBindings } from '../types';
 import { getOpenRouterJsonHeaders } from '../lib/openrouter-client';
+import { throwIfWorkspaceKeyRejected, type OpenRouterCredential } from '../lib/workspace-ai-key';
 import { fetchWithRetry } from './fetch-retry';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
@@ -41,14 +42,15 @@ function normalizeSuggestedQuestions(raw: string[], max: number): string[] {
 /**
  * Produce follow-up questions via OpenRouter (non-stream). Model precedence:
  * OPENROUTER_FOLLOWUPS_MODEL → OPENROUTER_TITLE_MODEL → gpt-4o-mini.
+ * Returns undefined on failure; throws `OpenRouterKeyRejectedError` when a workspace key is refused.
  */
 export async function generateFollowUpSuggestionsLlm(params: {
   env: PaperBindings;
+  credential: OpenRouterCredential;
   lastUserMessage: string;
   lastAssistantMessage: string;
 }): Promise<string[] | undefined> {
-  const apiKey = params.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) return undefined;
+  const apiKey = params.credential.apiKey;
 
   const u = params.lastUserMessage.replace(/\s+/g, ' ').trim().slice(0, 6000);
   const a = params.lastAssistantMessage.replace(/\s+/g, ' ').trim().slice(0, 20_000);
@@ -89,6 +91,7 @@ export async function generateFollowUpSuggestionsLlm(params: {
     return undefined;
   }
 
+  await throwIfWorkspaceKeyRejected(params.credential, res);
   if (!res.ok) {
     console.warn('[follow-up-suggestions] OpenRouter error', res.status);
     return undefined;

@@ -1,5 +1,6 @@
 import { getOpenRouterBaseUrl, getOpenRouterJsonHeaders } from './openrouter-client';
 import { errorForResponse, fetchRetry, permanentError, retryableError } from './http';
+import { throwIfOpenRouterKeyRejected, type OpenRouterCredential } from './openrouter-key';
 
 /** Per-attempt timeout for a multimodal STT request (20 s clip ≈ a few seconds normally). */
 const STT_TIMEOUT_MS = 180_000;
@@ -66,6 +67,7 @@ const DEFAULT_OPENROUTER_STT_MODEL = 'google/gemini-3.1-flash-lite';
  */
 export async function transcribeWebmWithOpenRouter(
   buf: Buffer,
+  credential: OpenRouterCredential,
   opts?: { model?: string; maxTokens?: number }
 ): Promise<string> {
   if (buf.byteLength > MAX_WEBM_STT_BYTES) {
@@ -73,10 +75,7 @@ export async function transcribeWebmWithOpenRouter(
       `Recording too large for a single STT request (${buf.byteLength} bytes > ${MAX_WEBM_STT_BYTES}). Shorten the capture or add chunked STT.`
     );
   }
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    throw permanentError('OPENROUTER_API_KEY is not set');
-  }
+  const apiKey = credential.apiKey;
   const model =
     opts?.model?.trim() ||
     process.env.OPENROUTER_STT_MODEL?.trim() ||
@@ -113,6 +112,7 @@ export async function transcribeWebmWithOpenRouter(
     { timeoutMs: STT_TIMEOUT_MS, attempts: STT_ATTEMPTS, baseDelayMs: 2_000, label: 'OpenRouter STT' }
   );
   console.log('[stt] OpenRouter response', { ms: Date.now() - t0, status: res.status, ok: res.ok });
+  await throwIfOpenRouterKeyRejected(credential, res);
   if (!res.ok) {
     const t = await res.text();
     // Rare: heuristics miss video codec string; last resort for 400 is video_url + audio/* mime.
@@ -136,6 +136,7 @@ export async function transcribeWebmWithOpenRouter(
         }),
       }, { timeoutMs: STT_TIMEOUT_MS, attempts: STT_ATTEMPTS, label: 'OpenRouter STT (audio as video_url)' });
       console.log('[stt] OpenRouter retry (audio webm as video_url)', { ms: Date.now() - tRetry, status: retry.status });
+      await throwIfOpenRouterKeyRejected(credential, retry);
       if (retry.ok) {
         const j2 = (await retry.json()) as {
           choices?: Array<{
@@ -171,9 +172,10 @@ export async function transcribeWebmWithOpenRouter(
 
 export async function transcribeWebmWithOpenRouterTimedSegments(
   buf: Buffer,
+  credential: OpenRouterCredential,
   opts?: { model?: string }
 ): Promise<TimedTranscriptSegment[]> {
-  const raw = await transcribeWebmWithOpenRouterPrompt(buf, transcribeTimedText, opts);
+  const raw = await transcribeWebmWithOpenRouterPrompt(buf, transcribeTimedText, credential, opts);
   if (!raw.trim()) {
     // Gemini occasionally returns 200 with null content; never treat that as "no speech".
     throw retryableError('OpenRouter STT returned an empty response');
@@ -187,7 +189,7 @@ export async function transcribeWebmWithOpenRouterTimedSegments(
   // if the reply looks like a plain transcript use it, otherwise re-ask for plain text.
   const looksLikeJson = /^\s*(```|\{|\[)/.test(raw);
   const plain = (
-    looksLikeJson ? await transcribeWebmWithOpenRouter(buf, { ...opts, maxTokens: STT_PART_MAX_TOKENS }) : raw
+    looksLikeJson ? await transcribeWebmWithOpenRouter(buf, credential, { ...opts, maxTokens: STT_PART_MAX_TOKENS }) : raw
   ).trim();
   if (!plain) {
     // Same rule as above: an empty reply is a provider glitch, not silence.
@@ -203,6 +205,7 @@ export async function transcribeWebmWithOpenRouterTimedSegments(
 async function transcribeWebmWithOpenRouterPrompt(
   buf: Buffer,
   prompt: string,
+  credential: OpenRouterCredential,
   opts?: { model?: string }
 ): Promise<string> {
   if (buf.byteLength > MAX_WEBM_STT_BYTES) {
@@ -210,10 +213,7 @@ async function transcribeWebmWithOpenRouterPrompt(
       `Recording too large for a single STT request (${buf.byteLength} bytes > ${MAX_WEBM_STT_BYTES}). Shorten the capture or add chunked STT.`
     );
   }
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    throw permanentError('OPENROUTER_API_KEY is not set');
-  }
+  const apiKey = credential.apiKey;
   const model =
     opts?.model?.trim() ||
     process.env.OPENROUTER_STT_MODEL?.trim() ||
@@ -249,6 +249,7 @@ async function transcribeWebmWithOpenRouterPrompt(
     { timeoutMs: STT_TIMEOUT_MS, attempts: STT_ATTEMPTS, baseDelayMs: 2_000, label: 'OpenRouter STT' }
   );
   console.log('[stt] OpenRouter response', { ms: Date.now() - t0, status: res.status, ok: res.ok });
+  await throwIfOpenRouterKeyRejected(credential, res);
   if (!res.ok) {
     throw await errorForResponse('OpenRouter STT', res);
   }
