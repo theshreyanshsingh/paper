@@ -9,17 +9,20 @@ function appBaseUrl(env: PaperBindings): string {
 
 /**
  * After the meeting is `ready`, email each listed participant once, and add `recording_shares`
- * rows for teammates who already belong to the workspace.
+ * rows for teammates who already belong to the workspace. Does nothing unless the recording is
+ * `ready` with a transcript (a late call from a merge that a Regenerate replaced finds it
+ * `processing` with the transcript cleared).
  */
 export async function notifyRecordingParticipants(
   env: PaperBindings,
   input: { recordingId: string }
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<{ ok: true; skipped?: 'not_ready' } | { ok: false; error: string }> {
   if (!env.DB) {
     return { ok: false, error: 'D1 not bound' };
   }
   const rec = await env.DB.prepare(
     `SELECT r.id, r.workspace_id, r.user_id, r.title, r.status,
+            r.transcript_markdown IS NOT NULL AS has_transcript,
             u.email AS owner_email, u.name AS owner_name
      FROM recordings r
      JOIN users u ON u.id = r.user_id
@@ -32,14 +35,15 @@ export async function notifyRecordingParticipants(
       user_id: string;
       title: string | null;
       status: string;
+      has_transcript: number;
       owner_email: string;
       owner_name: string | null;
     }>();
   if (!rec) {
     return { ok: false, error: 'Not found' };
   }
-  if (rec.status !== 'ready') {
-    return { ok: false, error: 'Meeting is not ready' };
+  if (rec.status !== 'ready' || !rec.has_transcript) {
+    return { ok: true, skipped: 'not_ready' };
   }
 
   const invites = await env.DB.prepare(

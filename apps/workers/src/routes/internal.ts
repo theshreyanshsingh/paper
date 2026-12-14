@@ -338,7 +338,11 @@ const completeSttBody = z.object({
   aiSummaryError: openRouterKeyFailureCodeSchema.optional(),
 });
 
-/** Jobs: mark recording as ready after STT has written segments. */
+/**
+ * Jobs: mark recording as ready after STT has written segments (phase 1, with `transcriptMarkdown`),
+ * then add the title and AI summary (phase 2, without it). A phase 2 that arrives after a newer run
+ * took over is ignored and answers `{ ok: true, superseded: true }`.
+ */
 app.post('/recording/complete-stt', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
@@ -355,24 +359,40 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
   }
   const at = p.data.at ?? Math.floor(Date.now() / 1000);
   const t = p.data.suggestedTitle?.trim();
-  const cur = await c.env.DB.prepare(
-    'SELECT transcript_markdown, ai_summary_markdown FROM recordings WHERE id = ?1'
-  )
-    .bind(p.data.recordingId)
-    .first<{ transcript_markdown: string | null; ai_summary_markdown: string | null }>();
-  const nextTranscript =
-    p.data.transcriptMarkdown !== undefined ? p.data.transcriptMarkdown : cur?.transcript_markdown ?? null;
-  const nextAi =
-    p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
   const summaryError = p.data.aiSummaryError ? openRouterKeyFailureMessage(p.data.aiSummaryError) : null;
-  await c.env.DB.prepare(
-    `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = ?6 WHERE id = ?5`
-  )
-    .bind('ready', at, nextTranscript, nextAi, p.data.recordingId, summaryError)
-    .run();
+  if (p.data.transcriptMarkdown !== undefined) {
+    // Phase 1: the merge publishes the transcript and the recording becomes `ready`.
+    const cur = await c.env.DB.prepare('SELECT ai_summary_markdown FROM recordings WHERE id = ?1')
+      .bind(p.data.recordingId)
+      .first<{ ai_summary_markdown: string | null }>();
+    const nextAi =
+      p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
+    await c.env.DB.prepare(
+      `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = ?6 WHERE id = ?5`
+    )
+      .bind('ready', at, p.data.transcriptMarkdown, nextAi, p.data.recordingId, summaryError)
+      .run();
+  } else {
+    /**
+     * Phase 2 (no transcript in the body): title and AI summary for the transcript phase 1 published.
+     * Applies only while the row is still `ready`. Anything else means a newer run took over (e.g.
+     * Regenerate cleared the transcript and set `processing`), and this late summary must not
+     * bring back `ready` over it.
+     */
+    const r = await c.env.DB.prepare(
+      `UPDATE recordings SET updated_at = ?1, ai_summary_markdown = COALESCE(?2, ai_summary_markdown), merge_error = ?3
+       WHERE id = ?4 AND status = 'ready'`
+    )
+      .bind(at, p.data.aiSummaryMarkdown ?? null, summaryError, p.data.recordingId)
+      .run();
+    if ((r.meta?.changes ?? 0) === 0) {
+      return c.json({ ok: true, superseded: true });
+    }
+  }
   if (t && t.length > 0) {
     await c.env.DB.prepare(
-      'UPDATE recordings SET title = ?1, updated_at = ?2 WHERE id = ?3 AND (title IS NULL OR TRIM(COALESCE(title, \'\')) = \'\')'
+      `UPDATE recordings SET title = ?1, updated_at = ?2
+       WHERE id = ?3 AND status = 'ready' AND (title IS NULL OR TRIM(COALESCE(title, '')) = '')`
     )
       .bind(t.slice(0, 512), at, p.data.recordingId)
       .run();
@@ -502,7 +522,10 @@ const recordingReadyEmailBody = z.object({
   recordingId: z.string().min(1).max(128),
 });
 
-/** Jobs: email the host once that transcript + AI summary are ready (idempotent in DB). */
+/**
+ * Jobs: email the host once that transcript + AI summary are ready (idempotent in DB). Does nothing
+ * (`skipped: true, reason: 'not_ready'`) unless the recording is `ready` with a transcript.
+ */
 app.post('/recording/ready-email', requireInternal, async (c) => {
   let raw: unknown;
   try {
@@ -519,9 +542,6 @@ app.post('/recording/ready-email', requireInternal, async (c) => {
     if (r.error === 'Not found') {
       return c.json({ error: r.error }, 404);
     }
-    if (r.error === 'Recording is not ready') {
-      return c.json({ error: r.error }, 400);
-    }
     return c.json({ error: r.error }, 502);
   }
   return c.json(r);
@@ -531,7 +551,10 @@ const recordingParticipantNotifyBody = z.object({
   recordingId: z.string().min(1).max(128),
 });
 
-/** Jobs: email participant invitees + grant workspace shares once the meeting is ready. */
+/**
+ * Jobs: email participant invitees + grant workspace shares once the meeting is ready. Does nothing
+ * (`skipped: true, reason: 'not_ready'`) unless the recording is `ready` with a transcript.
+ */
 app.post('/recording/participant-notify', requireInternal, async (c) => {
   let raw: unknown;
   try {
@@ -548,10 +571,10 @@ app.post('/recording/participant-notify', requireInternal, async (c) => {
     if (r.error === 'Not found') {
       return c.json({ error: r.error }, 404);
     }
-    if (r.error === 'Meeting is not ready') {
-      return c.json({ error: r.error }, 400);
-    }
     return c.json({ error: r.error }, 502);
+  }
+  if (r.skipped) {
+    return c.json({ ok: true, skipped: true, reason: r.skipped });
   }
   return c.json({ ok: true });
 });
