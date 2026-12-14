@@ -96,7 +96,7 @@ export default function OnboardingPage() {
         setSubmitting(false);
       }
     })();
-  }, [step, displayName, heardAbout, primaryUse, companySize, router]);
+  }, [submitting, step, displayName, heardAbout, primaryUse, companySize, router]);
 
   const goBack = useCallback(() => {
     setError(null);

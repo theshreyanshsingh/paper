@@ -4,6 +4,7 @@ import { isInjectableUrl, isSupportedMeetingUrl } from '../lib/injectable-tab';
 import {
   getAppBaseUrl,
   getIncludeMicrophone,
+  getSession,
   getOauthState,
   getRecordingMode,
   setOauthState,
@@ -25,9 +26,19 @@ import {
   getCaptureState,
   getTabStreamId,
   listMeetingCandidates,
+  restoreCaptureState,
+  resumePendingUploads,
   startCaptureWithMode,
   stopCapture,
+  syncCaptureStateWithOffscreen,
 } from './capture-state';
+
+// Service worker (re)started: restore capture state and resume any uploads left by a crash.
+void restoreCaptureState();
+void resumePendingUploads().catch((e) => console.warn('paper bg: resume on load failed', e));
+chrome.runtime.onStartup.addListener(() => {
+  void resumePendingUploads().catch((e) => console.warn('paper bg: resume on startup failed', e));
+});
 
 async function withServiceWorkerHeartbeat<T>(work: Promise<T>): Promise<T> {
   const heartbeat = setInterval(() => {
@@ -166,7 +177,7 @@ async function toggleUnsupportedTabPopup(tabId: number): Promise<void> {
           borderRadius: '20px',
           background: '#fff',
           padding: '22px',
-          boxShadow: '0 18px 55px rgba(23,23,23,.14)',
+          boxShadow: 'none',
         });
 
         const brand = document.createElement('div');
@@ -257,15 +268,18 @@ chrome.runtime.onInstalled.addListener(() => {
  * Web Speech injection. Closing this tab while recording finalizes uploads (same as explicit Stop).
  */
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (getCaptureState() !== 'capturing') {
-    return;
-  }
-  const sourceTabId = getCapturedSourceTabId();
-  if (sourceTabId == null || tabId !== sourceTabId) {
-    return;
-  }
-  console.log('paper bg: source tab closed, finalizing recording');
-  void stopCapture().catch((e) => {
+  void (async () => {
+    await restoreCaptureState();
+    if (getCaptureState() !== 'capturing') {
+      return;
+    }
+    const sourceTabId = getCapturedSourceTabId();
+    if (sourceTabId == null || tabId !== sourceTabId) {
+      return;
+    }
+    console.log('paper bg: source tab closed, finalizing recording');
+    await stopCapture();
+  })().catch((e) => {
     console.error('paper bg: stopCapture after source tab close failed', e);
   });
 });
@@ -463,6 +477,23 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
   const m = message as { type?: string; mode?: string; tabId?: number };
 
+  // Offscreen recorder heartbeat: receiving it keeps this service worker alive while recording.
+  if (m.type === 'PAPER_OFFSCREEN_KEEPALIVE') {
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  // Offscreen uploader got a 401: hand it the current session token (user may have re-signed in).
+  if (m.type === 'PAPER_GET_ACCESS_TOKEN') {
+    // Only the offscreen recorder/uploader may ask for the session token.
+    if (!sender.url || sender.url.split(/[?#]/)[0] !== chrome.runtime.getURL('offscreen.html')) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    void getSession().then((s) => sendResponse({ ok: true, token: s?.accessToken ?? null }));
+    return true;
+  }
+
   if (m.type === PAPER_MESSAGE.OPEN_EXTENSION_LOGIN) {
     void (async () => {
       const nonce = crypto.randomUUID();
@@ -513,7 +544,10 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
 
   if (m.type === PAPER_MESSAGE.GET_STATE) {
-    void getRecordingMode().then((mode) => {
+    void (async () => {
+      await syncCaptureStateWithOffscreen().catch(() => undefined);
+      return getRecordingMode();
+    })().then((mode) => {
       const currentState = getCaptureState();
       const ar = getActiveRecording();
       sendResponse({
@@ -530,8 +564,8 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   if (m.type === PAPER_MESSAGE.STOP_CAPTURE) {
     void (async () => {
       try {
-        await stopCapture();
-        sendResponse({ ok: true as const });
+        const outcome = await stopCapture();
+        sendResponse({ ok: true as const, ...outcome });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         console.error('paper bg: STOP_CAPTURE failed', msg);

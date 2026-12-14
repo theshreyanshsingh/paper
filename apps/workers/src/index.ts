@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { health } from './routes/health';
 import { createV1 } from './routes/v1';
 import { requestId } from './middleware/request-id';
+import { reconcileRecordings } from './lib/recording-reconcile';
 import type { PaperBindings } from './types';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
@@ -19,7 +20,6 @@ app.use(
       'Last-Event-ID',
       'X-Request-Id',
       'X-Workspace-Id',
-      'X-Paper-Internal',
       'Authorization',
     ],
     exposeHeaders: ['X-Request-Id'],
@@ -40,4 +40,21 @@ app.get('/', (c) =>
 );
 app.get('/favicon.ico', () => new Response(null, { status: 204 }));
 
-export default { fetch: app.fetch };
+app.notFound((c) => c.json({ error: 'Not found' }, 404));
+app.onError((err, c) => {
+  const requestId = c.res.headers.get('X-Request-Id') ?? c.req.header('X-Request-Id') ?? undefined;
+  console.error('[worker] unhandled error', { path: c.req.path, method: c.req.method, requestId }, err);
+  return c.json({ error: 'Internal error', ...(requestId ? { requestId } : {}) }, 500);
+});
+
+export default {
+  fetch: app.fetch,
+  /** Cron (see `[triggers]` in wrangler.toml): re-drive recordings stuck in uploading/processing. */
+  async scheduled(_controller: ScheduledController, env: PaperBindings, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      reconcileRecordings(env).catch((e) => {
+        console.error('[reconcile] failed', e);
+      })
+    );
+  },
+};

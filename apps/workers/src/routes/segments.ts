@@ -13,8 +13,18 @@ const bodySchema = z.object({
 });
 
 const bulkBodySchema = z.object({
-  segments: z.array(bodySchema).min(1).max(1_000),
+  segments: z.array(bodySchema).min(1).max(500),
+  /** First batch of a (re-)merge: delete existing segments + translations in the same transaction. */
+  replace: z.boolean().optional(),
 });
+
+async function readJson(c: { req: { json: () => Promise<unknown> } }): Promise<{ ok: true; value: unknown } | { ok: false }> {
+  try {
+    return { ok: true, value: await c.req.json() };
+  } catch {
+    return { ok: false };
+  }
+}
 
 const patchBodySchema = z.object({
   text: z.string().min(1).max(64_000),
@@ -25,7 +35,11 @@ const segments = new Hono<{ Bindings: PaperBindings }>();
 segments.post('/workspaces/:ws/meetings/:m/segments', requireInternal, async (c) => {
   const workspaceId = c.req.param('ws');
   const meetingId = c.req.param('m');
-  const raw: unknown = await c.req.json();
+  const body = await readJson(c);
+  if (!body.ok) {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const raw: unknown = body.value;
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) {
     return c.json({ error: parsed.error.flatten() }, 400);
@@ -72,7 +86,11 @@ segments.post('/workspaces/:ws/recordings/:rid/segments-bulk', requireInternal, 
   }
   const workspaceId = c.req.param('ws');
   const recordingId = c.req.param('rid');
-  const raw: unknown = await c.req.json();
+  const body = await readJson(c);
+  if (!body.ok) {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const raw: unknown = body.value;
   const parsed = bulkBodySchema.safeParse(raw);
   if (!parsed.success) {
     return c.json({ error: parsed.error.flatten() }, 400);
@@ -87,11 +105,14 @@ segments.post('/workspaces/:ws/recordings/:rid/segments-bulk', requireInternal, 
     return c.json({ error: 'Recording not found for workspace' }, 404);
   }
 
-  const row = await c.env.DB.prepare(
-    'SELECT COALESCE(MAX(sequence), -1) as n FROM recording_transcript_segments WHERE recording_id = ?1'
-  )
-    .bind(recordingId)
-    .first<{ n: number }>();
+  const replace = parsed.data.replace === true;
+  const row = replace
+    ? null
+    : await c.env.DB.prepare(
+        'SELECT COALESCE(MAX(sequence), -1) as n FROM recording_transcript_segments WHERE recording_id = ?1'
+      )
+        .bind(recordingId)
+        .first<{ n: number }>();
   const startSeq = (row?.n ?? -1) + 1;
   const now = Math.floor(Date.now() / 1000);
 
@@ -112,7 +133,13 @@ segments.post('/workspaces/:ws/recordings/:rid/segments-bulk', requireInternal, 
     ).bind(rec.id, recordingId, rec.sequence, rec.startMs, rec.endMs, rec.text, rec.speakerLabel, now)
   );
 
-  await c.env.DB.batch(statements);
+  const prelude = replace
+    ? [
+        c.env.DB.prepare('DELETE FROM recording_transcript_segments WHERE recording_id = ?1').bind(recordingId),
+        c.env.DB.prepare('DELETE FROM recording_language_variants WHERE recording_id = ?1').bind(recordingId),
+      ]
+    : [];
+  await c.env.DB.batch([...prelude, ...statements]);
 
   return c.json({
     segments: records.map((rec) => ({
@@ -132,7 +159,11 @@ segments.post('/workspaces/:ws/recordings/:rid/segments', requireInternal, async
   }
   const workspaceId = c.req.param('ws');
   const recordingId = c.req.param('rid');
-  const raw: unknown = await c.req.json();
+  const body = await readJson(c);
+  if (!body.ok) {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const raw: unknown = body.value;
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) {
     return c.json({ error: parsed.error.flatten() }, 400);
@@ -176,7 +207,11 @@ segments.patch(
     const workspaceId = c.req.param('ws');
     const meetingId = c.req.param('m');
     const segmentId = c.req.param('segmentId');
-    const raw: unknown = await c.req.json();
+    const body = await readJson(c);
+  if (!body.ok) {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const raw: unknown = body.value;
     const parsed = patchBodySchema.safeParse(raw);
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);

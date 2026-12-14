@@ -5,20 +5,17 @@ import { deleteEmbeddingsForSegment, insertEmbeddingChunk } from '../repositorie
 
 export async function processEmbedMessage(ev: EmbedEvent): Promise<void> {
   if (!process.env.OPENROUTER_API_KEY) {
-    // eslint-disable-next-line no-console
     console.log('[embed] skip (no OPENROUTER_API_KEY)', ev.meetingId, ev.segmentId);
     return;
   }
   const url = process.env.DATABASE_URL;
   if (!url) {
-    // eslint-disable-next-line no-console
     console.log('[embed] skip (no DATABASE_URL for pgvector)', ev.meetingId, ev.segmentId);
     return;
   }
 
   const rawText = ev.segmentText?.trim() ?? '';
   if (!rawText) {
-    // eslint-disable-next-line no-console
     console.log('[embed] skip (no segmentText)', ev.meetingId, ev.segmentId);
     return;
   }
@@ -49,6 +46,5 @@ export async function processEmbedMessage(ev: EmbedEvent): Promise<void> {
       },
     });
   }
-  // eslint-disable-next-line no-console
   console.log('[embed] stored vector row(s)', ev.meetingId, ev.segmentId, 'chunks', chunks.length);
 }

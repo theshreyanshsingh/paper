@@ -1,5 +1,12 @@
 import type { AgentAttachmentRef, AgentWirePayload } from '@paper/shared';
 import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
+import {
+  HISTORY_ROW_LIMIT,
+  LATEST_HISTORY_ROWS_SQL,
+  dropLeadingRowsUntilUser,
+  parseContentJson,
+  repairToolCallPairs,
+} from './history-repair';
 
 export type AgentUserMessagePersist = {
   text: string;
@@ -154,9 +161,11 @@ export async function loadUiChatTurns(
 ): Promise<UiChatTurn[]> {
   const rows = await db
     .prepare(
-      `SELECT id, role, content_json, created_at FROM agent_messages
-       WHERE thread_id = ?1 AND role IN ('user', 'assistant')
-       ORDER BY sort_key ASC LIMIT 200`
+      `SELECT id, role, content_json, created_at FROM (
+         SELECT id, role, content_json, created_at, sort_key FROM agent_messages
+         WHERE thread_id = ?1 AND role IN ('user', 'assistant')
+         ORDER BY sort_key DESC LIMIT 200
+       ) ORDER BY sort_key ASC`
     )
     .bind(threadId)
     .all<{ id: string; role: string; content_json: string; created_at: number }>();
@@ -217,12 +226,13 @@ export async function loadBranchChildThreadsByAnchor(
 /** OpenRouter/OpenAI-compatible `messages[]` rebuilt from persisted rows (order by sort_key). */
 export async function loadOpenAiMessages(db: D1Database, threadId: string): Promise<Array<Record<string, unknown>>> {
   const rows = await db
-    .prepare(`SELECT role, content_json FROM agent_messages WHERE thread_id = ?1 ORDER BY sort_key ASC LIMIT 160`)
-    .bind(threadId)
+    .prepare(LATEST_HISTORY_ROWS_SQL)
+    .bind(threadId, HISTORY_ROW_LIMIT)
     .all<{ role: string; content_json: string }>();
   const messages: Array<Record<string, unknown>> = [];
-  for (const r of rows.results ?? []) {
-    const j = JSON.parse(r.content_json) as Record<string, unknown>;
+  for (const r of dropLeadingRowsUntilUser(rows.results ?? [])) {
+    const j = parseContentJson(r.content_json);
+    if (!j) continue;
     if (r.role === 'user') {
       messages.push({ role: 'user', content: String(j.text ?? '') });
     } else if (r.role === 'assistant') {
@@ -246,7 +256,7 @@ export async function loadOpenAiMessages(db: D1Database, threadId: string): Prom
       });
     }
   }
-  return messages;
+  return repairToolCallPairs(messages);
 }
 
 export async function nextStreamSeq(db: D1Database, threadId: string): Promise<number> {
@@ -372,19 +382,40 @@ export async function renameAgentThreadForOwner(
   return (res.meta?.changes ?? 0) > 0;
 }
 
-/** Delete a root agent thread (cascades messages/events). Returns whether a row was deleted. */
+/** Delete a root agent thread and its delegate sub-threads (cascades messages/events). Returns whether the root was deleted. */
 export async function deleteAgentThreadForOwner(
   db: D1Database,
   threadId: string,
   workspaceId: string,
   creatorD1UserId: string
 ): Promise<boolean> {
-  const res = await db
-    .prepare(
-      `DELETE FROM agent_threads
-       WHERE id = ?1 AND workspace_id = ?2 AND created_by_user_id = ?3 AND parent_thread_id IS NULL`
-    )
-    .bind(threadId, workspaceId, creatorD1UserId)
-    .run();
-  return (res.meta?.changes ?? 0) > 0;
+  /**
+   * `parent_thread_id` is `ON DELETE SET NULL`, so delegate sub-threads would otherwise survive as
+   * orphan root threads. Delete all descendants first (guarded by root ownership), then the root,
+   * in one transactional batch.
+   */
+  const [, res] = await db.batch([
+    db
+      .prepare(
+        `WITH RECURSIVE descendants(id) AS (
+           SELECT id FROM agent_threads WHERE parent_thread_id = ?1
+           UNION
+           SELECT t.id FROM agent_threads t JOIN descendants d ON t.parent_thread_id = d.id
+         )
+         DELETE FROM agent_threads
+         WHERE id IN (SELECT id FROM descendants)
+           AND EXISTS (
+             SELECT 1 FROM agent_threads r
+             WHERE r.id = ?1 AND r.workspace_id = ?2 AND r.created_by_user_id = ?3 AND r.parent_thread_id IS NULL
+           )`
+      )
+      .bind(threadId, workspaceId, creatorD1UserId),
+    db
+      .prepare(
+        `DELETE FROM agent_threads
+         WHERE id = ?1 AND workspace_id = ?2 AND created_by_user_id = ?3 AND parent_thread_id IS NULL`
+      )
+      .bind(threadId, workspaceId, creatorD1UserId),
+  ]);
+  return (res?.meta?.changes ?? 0) > 0;
 }

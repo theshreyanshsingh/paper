@@ -21,6 +21,8 @@ const delegateSchema = {
 
 export function buildAgentTools(opts: {
   runDelegate: (task: string) => Promise<string>;
+  /** When false, `paper_delegate` is not offered (e.g. next level would exceed max depth). */
+  enableDelegate?: boolean;
   /** Dashboard “Deep research” — Tavily `paper_web_search` + `paper_verify_web_source`. */
   enableWebSearch?: boolean;
 }): WorkerTool[] {
@@ -59,5 +61,5 @@ export function buildAgentTools(opts: {
     },
   };
 
-  return [...recording, echo, delegate, ...webTools];
+  return [...recording, echo, ...(opts.enableDelegate === false ? [] : [delegate]), ...webTools];
 }

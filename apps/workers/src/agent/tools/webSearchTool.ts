@@ -1,8 +1,11 @@
 import { z } from 'zod';
 import type { WorkerTool } from './types';
 import { MAX_TOOL_OUTPUT_CHARS } from '../context';
+import { fetchWithRetry } from '../fetch-retry';
 
 const TAVILY_URL = 'https://api.tavily.com/search';
+/** Tavily advanced search can be slow; bound it so a stalled call never hangs the agent turn. */
+const TAVILY_TIMEOUT_MS = 45_000;
 
 /** Tavily allows up to 20; we stay slightly below common limits and scale down in batch mode for latency. */
 export const TAVILY_MAX_RESULTS_CAP = 15;
@@ -117,8 +120,11 @@ async function tavilyRequest(
   signal: AbortSignal | undefined
 ): Promise<{ ok: true; data: TavilySearchResponse } | { ok: false; detail: string }> {
   let res: Response;
+  let text: string;
   try {
-    res = await fetch(TAVILY_URL, {
+    res = await fetchWithRetry(
+      TAVILY_URL,
+      {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -129,12 +135,13 @@ async function tavilyRequest(
         include_answer: true,
         ...(searchDepth === 'advanced' ? { chunks_per_source: 3 } : {}),
       }),
-      signal,
-    });
+      },
+      { signal, headersTimeoutMs: TAVILY_TIMEOUT_MS, timeoutCoversBody: true, maxRetries: 1 }
+    );
+    text = await res.text();
   } catch (e) {
     return { ok: false, detail: e instanceof Error ? e.message : 'network_error' };
   }
-  const text = await res.text();
   try {
     const data = JSON.parse(text) as TavilySearchResponse;
     if (!res.ok) return { ok: false, detail: `HTTP ${res.status}` };

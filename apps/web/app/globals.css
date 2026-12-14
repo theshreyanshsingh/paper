@@ -161,3 +161,19 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
   background-clip: text;
   color: transparent;
 }
+
+/* Floating feature tiles (marketing hero). */
+@keyframes paper-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
+}
+.paper-float { animation: paper-float 5s ease-in-out infinite; }
+.paper-float-slow { animation: paper-float 7s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .paper-float, .paper-float-slow { animation: none; }
+}
+
+/* Marketing anchors (#features, #faq, …) land below the sticky 4rem header. */
+section[id] {
+  scroll-margin-top: 4rem;
+}

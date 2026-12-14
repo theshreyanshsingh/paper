@@ -52,7 +52,7 @@ export async function mergeAndStoreFullRecording(
   const now = Math.floor(Date.now() / 1000);
   await db
     .prepare(
-      'UPDATE recordings SET merged_r2_key = ?1, merged_at = ?2, merge_error = NULL, updated_at = ?2 WHERE id = ?3'
+      'UPDATE recordings SET merged_r2_key = ?1, merged_at = ?2 WHERE id = ?3'
     )
     .bind(streamSentinelForPrefix(r2Prefix), now, recordingId)
     .run();

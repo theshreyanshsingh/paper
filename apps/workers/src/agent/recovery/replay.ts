@@ -14,9 +14,15 @@ export async function fetchStreamEventsSince(
     )
     .bind(threadId, afterSeq, limit)
     .all<{ seq: number; payload_json: string; created_at: number }>();
-  return (rows.results ?? []).map((r) => ({
-    seq: r.seq,
-    payload: JSON.parse(r.payload_json) as AgentWirePayload,
-    created_at: r.created_at,
-  }));
+  const out: Array<{ seq: number; payload: AgentWirePayload; created_at: number }> = [];
+  for (const r of rows.results ?? []) {
+    let payload: AgentWirePayload;
+    try {
+      payload = JSON.parse(r.payload_json) as AgentWirePayload;
+    } catch {
+      continue;
+    }
+    out.push({ seq: r.seq, payload, created_at: r.created_at });
+  }
+  return out;
 }

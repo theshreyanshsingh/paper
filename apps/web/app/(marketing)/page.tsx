@@ -4,18 +4,14 @@ import { FeaturesBento } from '@/components/marketing/features-bento';
 import { FeatureSpotlight } from '@/components/marketing/feature-spotlight';
 import { FinalCtaSection } from '@/components/marketing/final-cta-section';
 import { HeroSection } from '@/components/marketing/hero-section';
+import { AssistantGraphic, WorkspaceGraphic } from '@/components/marketing/illustrations';
 import { StepsSection } from '@/components/marketing/steps-section';
 import { UseCasesSection } from '@/components/marketing/use-cases-section';
-import { DifferentiationSection } from '@/components/marketing/differentiation-section';
+import { CrewSection } from '@/components/marketing/crew-section';
+import { PlatformsSection } from '@/components/marketing/platforms-section';
+import { PrivacySection } from '@/components/marketing/privacy-section';
 import { HomeJsonLd } from '@/components/seo/json-ld';
 import { homeTitle, siteDescription, siteName, siteUrl } from '@/lib/seo';
-
-/** Landing zig-zag feature screenshots (`public/marketing/landing-features`). */
-const landingFeatureImg = {
-  recording: '/marketing/landing-features/1.png',
-  workspaces: '/marketing/landing-features/2.png',
-  assistant: '/marketing/landing-features/3.png',
-} as const;
 
 const keywords = [
   'Chrome extension meetings',
@@ -61,39 +57,33 @@ export default function MarketingPage() {
       <HomeJsonLd />
       <main>
         <HeroSection />
-        <UseCasesSection />
-        <StepsSection />
-        <FeaturesBento />
         <FeatureSpotlight
-          kicker="Recording & transcript"
-          title="Capture the call, revisit it on your terms."
-          body="Paper listens through your Chrome tab while Meet, Teams, or Zoom runs in the browser. When processing finishes you open Paper for playback and a searchable transcript. Paper does not paint rolling captions inside the video tab during the live call."
-          align="left"
-          imageSrc={landingFeatureImg.recording}
-          imageAlt="Paper recording and transcript view in the product"
-          imagePriority
+          id="features"
+          kicker="Assistant"
+          title="Ask anything about a meeting."
+          subtitle="Answers come from the transcript."
+          body="Ask for a recap, action items, or who said what. Paper answers from what was actually said in the call, so replies trace back to the transcript instead of generic filler."
+          points={['Recaps and action items on demand', 'Follow-up questions in plain English', 'Translate transcripts and summaries']}
+          align="right"
+          graphic={<AssistantGraphic className="block h-auto w-full" />}
         />
+        <CrewSection />
+        <PlatformsSection />
         <FeatureSpotlight
           kicker="Workspaces"
-          title="Your team’s context, kept together."
-          body="Every meeting sits in a workspace so notes, search, and the assistant stay tied to the right people and projects, not a giant, mixed folder of random calls."
-          align="right"
-          imageSrc={landingFeatureImg.workspaces}
-          imageAlt="Paper workspace organizing meetings and context"
-          imageRaise
-        />
-        <FeatureSpotlight
-          kicker="Assistant"
-          title="Ask in plain English, grounded in your transcript."
-          body="After processing finishes, ask for a recap, action items, or clarifying questions. Paper reads what was captured so replies stay tied to what people actually said instead of generic filler."
+          title="Your team’s meetings,"
+          subtitle="organized in one place."
+          body="Every meeting lives in a workspace, so search, history, and the assistant stay tied to the right people and projects instead of one giant folder of random calls."
+          points={['Separate workspaces per team or client', 'Search across every past meeting', 'Invite teammates to share context']}
           align="left"
-          imageSrc={landingFeatureImg.assistant}
-          imageAlt="Paper assistant answering from meeting transcript"
-          imageRaise
+          graphic={<WorkspaceGraphic className="block h-auto w-full" />}
         />
-        <DifferentiationSection />
-        <FaqSection />
+        <StepsSection />
+        <UseCasesSection />
+        <FeaturesBento />
+        <PrivacySection />
         <FinalCtaSection />
+        <FaqSection />
       </main>
     </>
   );

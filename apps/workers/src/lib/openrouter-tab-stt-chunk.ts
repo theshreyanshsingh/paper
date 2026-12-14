@@ -2,6 +2,7 @@
  * OpenRouter STT for short MediaRecorder WebM chunks (tab/system audio) — mirrors jobs `openrouter-stt.ts`.
  */
 import type { PaperBindings } from '../types';
+import { getOpenRouterJsonHeaders } from './openrouter-client';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const MAX_CHUNK_BYTES = 6 * 1024 * 1024;
@@ -10,11 +11,6 @@ type ChatPart =
   | { type: 'text'; text: string }
   | { type: 'video_url'; video_url: { url: string } }
   | { type: 'input_audio'; input_audio: { data: string; format: string } };
-
-function attributionHeaders(env: PaperBindings): Record<string, string> {
-  const referer = env.PAPER_APP_URL?.trim() || 'https://github.com/paper-ship/paper';
-  return { 'HTTP-Referer': referer, 'X-Title': 'Paper' };
-}
 
 function webmBufferHasVideoTrack(buf: Uint8Array): boolean {
   const n = Math.min(buf.length, 512 * 1024);
@@ -96,11 +92,7 @@ export async function transcribeWebmChunkWithOpenRouter(
 
   const res = await fetch(`${OPENROUTER_URL}/chat/completions`, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      ...attributionHeaders(env),
-    },
+    headers: getOpenRouterJsonHeaders(env, apiKey),
     body: JSON.stringify({
       model,
       messages: [{ role: 'user', content }],
@@ -112,11 +104,7 @@ export async function transcribeWebmChunkWithOpenRouter(
     if (res.status === 400 && !hasVideo) {
       const retry = await fetch(`${OPENROUTER_URL}/chat/completions`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          ...attributionHeaders(env),
-        },
+        headers: getOpenRouterJsonHeaders(env, apiKey),
         body: JSON.stringify({
           model,
           messages: [

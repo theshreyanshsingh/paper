@@ -1,12 +1,20 @@
 /**
- * Main column + header: centered, ~**60% of viewport** on `md+` (`w-3/5`); full width on small screens.
+ * Narrow column used by secondary marketing pages (blog, pricing, privacy).
  */
 export const mktContainer = 'mx-auto w-full min-w-0 max-w-full px-4 sm:px-6 md:w-3/5';
 
+/** Wide column for the landing page and the marketing header/footer. */
+export const mktWide = 'mx-auto w-full min-w-0 max-w-6xl px-4 sm:px-6 lg:px-8';
+
 /**
- * Instrument Serif: reserve for the hero h1 and top-level section titles only. Body/labels use `font-sans`.
+ * Section / hero titles. Marketing pages render in Space Grotesk (see `(marketing)/layout.tsx`),
+ * so titles use the sans stack with tight tracking.
  */
-export const mktSerifTitle = 'font-serif font-semibold tracking-tight text-neutral-900';
+export const mktSerifTitle = 'font-sans font-semibold tracking-tight text-neutral-900';
+
+/** Large two-tone section heading (second line muted), used across the landing page. */
+export const mktSectionTitle =
+  'font-sans text-3xl font-semibold leading-[1.1] tracking-tight text-neutral-900 sm:text-4xl md:text-[2.75rem]';
 
 /** Default marketing CTA: border button, no accent color. */
 export const mktButton =

@@ -9,7 +9,6 @@ export async function sendResendEmail(input: {
 }): Promise<{ id: string } | { skipped: true }> {
   const key = process.env.RESEND_API_KEY;
   if (!key) {
-    // eslint-disable-next-line no-console
     console.log('[resend] skip (no RESEND_API_KEY)', input.idempotencyKey);
     return { skipped: true };
   }

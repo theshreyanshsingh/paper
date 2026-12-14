@@ -6,10 +6,14 @@ import type { PaperBindings } from '../types';
 
 const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
 
-/** Polling + heartbeats: keeps the connection open until the client aborts (or `maxDurationMs`). */
+/**
+ * Polling + heartbeats: keeps the connection open until the client aborts (or `maxDurationMs`).
+ * Streams are capped at ~25 min; clients reconnect with `Last-Event-ID` to resume.
+ */
 const POLL_MS = 2_000;
 const HEARTBEAT_MS = 20_000;
-const DEFAULT_MAX_MS = 1000 * 60 * 30; // 30 minutes
+const MAX_STREAM_MS = 1000 * 60 * 25; // 25 minutes (hard cap)
+const POLL_BATCH_LIMIT = 500;
 
 app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, async (c) => {
   if (!c.env.DB) {
@@ -23,8 +27,8 @@ app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, a
   );
 
   const maxDurationMs = Math.min(
-    Math.max(1, Number(c.req.query('maxMs')) || DEFAULT_MAX_MS),
-    1000 * 60 * 120
+    Math.max(1, Number(c.req.query('maxMs')) || MAX_STREAM_MS),
+    MAX_STREAM_MS
   );
 
   const meeting = await c.env.DB.prepare(
@@ -49,6 +53,8 @@ app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, a
     start(controller) {
       let lastSeq = afterSequence;
       let closed = false;
+      /** Prevents overlapping polls when a D1 query takes longer than POLL_MS. */
+      let polling = false;
       const close = () => {
         if (closed) return;
         closed = true;
@@ -91,16 +97,18 @@ app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, a
       };
 
       const poll = async () => {
-        if (closed) return;
+        if (closed || polling) return;
+        polling = true;
         try {
           const out = await db
             .prepare(
               `SELECT id, meeting_id, sequence, start_ms, end_ms, text
                FROM transcript_segments
                WHERE meeting_id = ?1 AND sequence > ?2
-               ORDER BY sequence ASC`
+               ORDER BY sequence ASC
+               LIMIT ?3`
             )
-            .bind(meetingId, lastSeq)
+            .bind(meetingId, lastSeq, POLL_BATCH_LIMIT)
             .all<{
               id: string;
               meeting_id: string;
@@ -110,6 +118,7 @@ app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, a
               text: string;
             }>();
           for (const r of out.results ?? []) {
+            if (closed) break;
             if (r.sequence > lastSeq) {
               lastSeq = r.sequence;
             }
@@ -119,6 +128,8 @@ app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, a
           if (!closed) {
             close();
           }
+        } finally {
+          polling = false;
         }
       };
 
@@ -152,7 +163,14 @@ app.get('/workspaces/:ws/meetings/:m/transcript/stream', requireExtensionAuth, a
     },
   });
 
-  return new Response(body);
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    },
+  });
 });
 
 export { app as transcriptSseRoutes };

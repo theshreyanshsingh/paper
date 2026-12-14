@@ -1,5 +1,6 @@
 import { auth } from '@/auth';
 import { updateWorkspaceRecordingSummary } from '@/lib/recordings';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 import { NextResponse } from 'next/server';
 
 type Ctx = { params: Promise<{ workspaceId: string; recordingId: string }> };
@@ -31,9 +32,6 @@ export async function PATCH(req: Request, { params }: Ctx): Promise<NextResponse
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    return NextResponse.json(
-      { ok: false, error: error instanceof Error ? error.message : 'Save failed' },
-      { status: 502 }
-    );
+    return workerErrorResponse(error, 'Save failed', { ok: false });
   }
 }

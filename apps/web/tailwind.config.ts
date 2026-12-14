@@ -10,6 +10,25 @@ const config: Config = {
         serif: ['var(--font-serif)', 'Georgia', 'Cambria', 'serif'],
         mono: ['var(--font-mono)', 'ui-monospace', 'monospace'],
       },
+      // Product rule: no drop shadows anywhere. Every `shadow-*` utility renders as no shadow
+      // (focus rings use `ring-*`, which is separate and still works).
+      boxShadow: {
+        DEFAULT: 'none',
+        sm: 'none',
+        md: 'none',
+        lg: 'none',
+        xl: 'none',
+        '2xl': 'none',
+        inner: 'none',
+      },
+      dropShadow: {
+        DEFAULT: 'none',
+        sm: 'none',
+        md: 'none',
+        lg: 'none',
+        xl: 'none',
+        '2xl': 'none',
+      },
       colors: {
         paper: {
           bg: 'var(--paper-bg)',

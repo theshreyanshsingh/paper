@@ -19,7 +19,7 @@ export function mountZoom(): void {
   root.style.fontSize = '12px';
   root.style.border = '1px solid #e5e5e5';
   root.style.borderRadius = '8px';
-  root.style.boxShadow = '0 1px 2px rgba(0,0,0,0.04)';
+  root.style.boxShadow = 'none';
   root.textContent = 'Paper: ready on Zoom web';
   document.body.appendChild(root);
 }

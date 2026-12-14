@@ -10,20 +10,26 @@ import {
 import type Redis from 'ioredis';
 import { generateRecordingAiSummaryLlm } from '../lib/openrouter-recording-summary';
 import { generateRecordingTitleLlm } from '../lib/openrouter-recording-title';
-import { RECORDING_TIMESLICE_MS, transcribeWebmWithOpenRouter } from '../lib/openrouter-stt';
+import { RECORDING_TIMESLICE_MS } from '../lib/openrouter-stt';
 import type { SttSegment } from './stt-provider';
 import { getObjectBytes, listObjectKeysForPrefix } from '../lib/r2-s3-read';
+import { deferError, errMessage, internalApiConfig, internalFetch, internalFetchOk, retryableError } from '../lib/http';
+import { transcribePartObject, upsertPartStt } from './recording-part-stt';
+import { deleteEmbeddingsForMeeting } from '../repositories/vectors';
 
 const synthMeetingId = (recordingId: string) => `rec:${recordingId}`;
 
 const RECORDING_SEGMENT_TEXT_MAX = 64_000;
-const PART_STT_WAIT_MAX_MS = 90_000;
-const PART_STT_WAIT_INTERVAL_MS = 1_500;
-const ALLOW_FRAGMENT_STT_FALLBACK = process.env.PAPER_ALLOW_FRAGMENT_STT_FALLBACK === '1';
+const PART_STT_WAIT_MIN_MS = 60_000;
+const PART_STT_WAIT_CAP_MS = 4 * 60_000;
+const PART_STT_WAIT_INTERVAL_MS = 2_000;
+/** Parts still missing after the wait are transcribed inline by the merge job, this many at a time. */
+const INLINE_PART_STT_CONCURRENCY = 3;
+/** Longer than a worst-case merge (4 min wait + inline STT); released explicitly when done. */
+const MERGE_LOCK_TTL_MS = 20 * 60_000;
+/** Retry the merge this many times when some parts failed STT before publishing with gaps. */
+const PARTIAL_FAILURE_RETRIES = 2;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function formatMsClock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -53,7 +59,7 @@ type CompleteSttPayload = {
   aiSummaryMarkdown?: string;
 };
 
-async function postCompleteStt(base: string, secret: string, payload: CompleteSttPayload): Promise<boolean> {
+async function postCompleteStt(payload: CompleteSttPayload): Promise<void> {
   const at = payload.at ?? Math.floor(Date.now() / 1000);
   const body: Record<string, unknown> = { recordingId: payload.recordingId, at };
   if (payload.suggestedTitle && payload.suggestedTitle.trim().length > 0) {
@@ -65,27 +71,11 @@ async function postCompleteStt(base: string, secret: string, payload: CompleteSt
   if (payload.aiSummaryMarkdown != null) {
     body.aiSummaryMarkdown = payload.aiSummaryMarkdown;
   }
-  const status = await fetch(`${base}/v1/internal/recording/complete-stt`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
-    body: JSON.stringify(body),
-  });
-  if (!status.ok) {
-    console.warn('[recording-stt] complete-stt failed', status.status, await status.text());
-    return false;
-  }
-  return true;
+  await internalFetchOk('/v1/internal/recording/complete-stt', { method: 'POST', body });
 }
 
-async function resolveBrowserSpeechPayload(
-  base: string,
-  secret: string,
-  recordingId: string
-): Promise<string | null> {
-  const r = await fetch(`${base}/v1/internal/recording/${encodeURIComponent(recordingId)}/browser-speech`, {
-    method: 'GET',
-    headers: { 'X-Paper-Internal': secret },
-  });
+async function resolveBrowserSpeechPayload(base: string, recordingId: string): Promise<string | null> {
+  const r = await internalFetch(`/v1/internal/recording/${encodeURIComponent(recordingId)}/browser-speech`);
   let apiHost = '';
   try {
     apiHost = new URL(base).host;
@@ -121,113 +111,101 @@ async function resolveBrowserSpeechPayload(
   return buf.toString('utf8');
 }
 
-async function fetchRecordingPartStt(
-  base: string,
-  secret: string,
-  recordingId: string
-): Promise<{ partIndex: number; text: string }[]> {
-  const r = await fetch(`${base}/v1/internal/recording/${encodeURIComponent(recordingId)}/part-stt`, {
-    headers: { 'X-Paper-Internal': secret },
-  });
-  if (!r.ok) {
-    console.warn('[recording-stt] part-stt GET failed', recordingId, r.status, await r.text().catch(() => ''));
-    return [];
-  }
-  const j = (await r.json()) as { parts?: { partIndex: number; text: string }[] };
+type PartSttRow = { partIndex: number; text: string };
+
+async function fetchRecordingPartStt(recordingId: string): Promise<PartSttRow[]> {
+  const r = await internalFetchOk(`/v1/internal/recording/${encodeURIComponent(recordingId)}/part-stt`);
+  const j = (await r.json()) as { parts?: PartSttRow[] };
   return Array.isArray(j.parts) ? j.parts : [];
 }
 
-async function waitForExpectedPartStt(
-  base: string,
-  secret: string,
-  recordingId: string,
-  expectedParts: number
-): Promise<{ partIndex: number; text: string }[]> {
-  let rows = await fetchRecordingPartStt(base, secret, recordingId);
-  if (expectedParts <= 0 || rows.length >= expectedParts) {
-    return rows;
-  }
+function partIndexFromKey(key: string): number | null {
+  const m = /\/part-(\d+)\.webm$/i.exec(key);
+  return m ? Number(m[1]) : null;
+}
 
-  const deadline = Date.now() + PART_STT_WAIT_MAX_MS;
-  while (Date.now() < deadline) {
-    console.log('[recording-stt] waiting for part STT rows', recordingId, rows.length, '/', expectedParts);
-    await sleep(PART_STT_WAIT_INTERVAL_MS);
-    rows = await fetchRecordingPartStt(base, secret, recordingId);
-    if (rows.length >= expectedParts) {
-      return rows;
+/**
+ * Part indices that have media in R2 (source of truth for what was uploaded). Falls back to
+ * `0..expectedParts-1` if listing fails.
+ */
+async function uploadedPartKeys(ev: RecordingTranscriptionRequestedEvent): Promise<Map<number, string>> {
+  const out = new Map<number, string>();
+  const keys = await listObjectKeysForPrefix(ev.r2Prefix);
+  if (!('error' in keys)) {
+    for (const k of keys) {
+      const idx = partIndexFromKey(k);
+      if (idx != null) out.set(idx, k);
+    }
+    return out;
+  }
+  console.warn('[recording-stt] R2 list failed; assuming parts 0..expected-1', ev.recordingId, keys.error);
+  const prefix = ev.r2Prefix.replace(/\/$/, '');
+  for (let i = 0; i < (ev.expectedParts ?? 0); i++) {
+    out.set(i, `${prefix}/part-${String(i).padStart(5, '0')}.webm`);
+  }
+  return out;
+}
+
+/**
+ * Wait for the per-part STT jobs (queued at upload time) to land, then transcribe whatever is
+ * still missing inline. A part whose STT failed (OpenRouter outage, crash, dropped queue event)
+ * therefore no longer empties the whole transcript.
+ */
+async function collectPartStt(ev: RecordingTranscriptionRequestedEvent): Promise<{ rows: PartSttRow[]; uploaded: number; failed: number }> {
+  const uploaded = await uploadedPartKeys(ev);
+  const want = uploaded.size;
+  let rows = await fetchRecordingPartStt(ev.recordingId);
+  const have = () => new Set(rows.map((r) => r.partIndex));
+  const missingCount = () => [...uploaded.keys()].filter((i) => !have().has(i)).length;
+
+  if (missingCount() > 0) {
+    const budget = Math.min(PART_STT_WAIT_CAP_MS, PART_STT_WAIT_MIN_MS + missingCount() * 2_000);
+    const deadline = Date.now() + budget;
+    let lastProgressAt = Date.now();
+    let lastCount = rows.length;
+    while (Date.now() < deadline && missingCount() > 0) {
+      console.log('[recording-stt] waiting for part STT rows', ev.recordingId, rows.length, '/', want);
+      await new Promise((r) => setTimeout(r, PART_STT_WAIT_INTERVAL_MS));
+      rows = await fetchRecordingPartStt(ev.recordingId);
+      if (rows.length > lastCount) {
+        lastCount = rows.length;
+        lastProgressAt = Date.now();
+      } else if (Date.now() - lastProgressAt > 45_000) {
+        break; // no progress: the remaining part jobs are probably failing / lost.
+      }
     }
   }
 
-  console.warn(
-    '[recording-stt] timed out waiting for part STT rows; merging available rows',
-    recordingId,
-    rows.length,
-    '/',
-    expectedParts
-  );
-  return rows;
+  const present = have();
+  const missing = [...uploaded.entries()].filter(([i]) => !present.has(i)).sort((a, b) => a[0] - b[0]);
+  let failed = 0;
+  if (missing.length > 0) {
+    console.warn('[recording-stt] transcribing missing parts inline', ev.recordingId, missing.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < missing.length) {
+        const [idx, key] = missing[cursor++]!;
+        try {
+          const text = await transcribePartObject(key, ev.openRouterSttModel);
+          await upsertPartStt(ev.recordingId, idx, text);
+          rows.push({ partIndex: idx, text });
+        } catch (e) {
+          failed++;
+          console.warn('[recording-stt] inline part STT failed', ev.recordingId, idx, errMessage(e));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(INLINE_PART_STT_CONCURRENCY, missing.length) }, worker));
+  }
+  rows.sort((a, b) => a.partIndex - b.partIndex);
+  return { rows, uploaded: want, failed };
 }
 
 function isNoSpeechText(text: string): boolean {
   return /^\(no speech detected\)$/i.test(text.trim());
 }
 
-function isRecordingPartKey(key: string): boolean {
-  return /\/part-\d+\.webm$/i.test(key);
-}
-
-async function transcribeConcatenatedRecording(
-  ev: RecordingTranscriptionRequestedEvent,
-  wallClockMs: number | undefined
-): Promise<{ transcriptMarkdown: string; segments: SttSegment[] } | null> {
-  const keys = await listObjectKeysForPrefix(ev.r2Prefix);
-  if ('error' in keys) {
-    console.warn('[recording-stt] full STT R2 list failed', ev.recordingId, keys.error);
-    return null;
-  }
-  const partKeys = keys.filter(isRecordingPartKey).sort();
-  if (partKeys.length === 0) {
-    console.warn('[recording-stt] full STT no R2 part keys', ev.recordingId, ev.r2Prefix);
-    return null;
-  }
-  if (ev.expectedParts != null && partKeys.length < ev.expectedParts) {
-    console.warn('[recording-stt] full STT missing R2 parts', ev.recordingId, partKeys.length, '/', ev.expectedParts);
-    return null;
-  }
-
-  const buffers: Buffer[] = [];
-  let total = 0;
-  for (const key of partKeys) {
-    const buf = await getObjectBytes(key);
-    if ('error' in buf) {
-      console.warn('[recording-stt] full STT R2 get failed', ev.recordingId, key, buf.error);
-      return null;
-    }
-    buffers.push(buf);
-    total += buf.byteLength;
-  }
-
-  const text = (await transcribeWebmWithOpenRouter(Buffer.concat(buffers, total), {
-    model: ev.openRouterSttModel,
-  })).trim();
-  if (!text || isNoSpeechText(text)) {
-    return null;
-  }
-
-  const endMs = wallClockMs ?? Math.max(RECORDING_TIMESLICE_MS, partKeys.length * RECORDING_TIMESLICE_MS);
-  const segment: SttSegment = {
-    text: text.slice(0, RECORDING_SEGMENT_TEXT_MAX),
-    startMs: 0,
-    endMs,
-    speakerLabel: undefined,
-  };
-  return {
-    segments: [segment],
-    transcriptMarkdown: segmentsToTranscriptMarkdown([segment]),
-  };
-}
-
-function segmentsFromPartStt(
+export function segmentsFromPartStt(
   parts: { partIndex: number; text: string }[],
   wallClockMs: number | undefined
 ): SttSegment[] {
@@ -237,7 +215,10 @@ function segmentsFromPartStt(
   for (const p of sorted) {
     const startMs = p.partIndex * slice;
     const timed = parseTimedPartSttText(p.text);
-    if (timed.length > 0) {
+    if (timed === null && (p.text.trim() === '' || isNoSpeechText(p.text))) {
+      continue;
+    }
+    if (timed !== null) {
       for (const seg of timed) {
         let segStartMs = startMs + Math.round(seg.startSec * 1000);
         let segEndMs = startMs + Math.round(seg.endSec * 1000);
@@ -252,26 +233,30 @@ function segmentsFromPartStt(
       }
       continue;
     }
+    // Legacy plain-text row.
     let endMs = (p.partIndex + 1) * slice;
     if (wallClockMs != null && endMs > wallClockMs) {
       endMs = Math.max(startMs + 1, wallClockMs);
     }
-    const body = p.text.trim().length > 0 ? p.text.trim() : '.';
-    out.push({ text: body, startMs, endMs, speakerLabel: undefined });
+    out.push({ text: p.text.trim(), startMs, endMs, speakerLabel: undefined });
   }
   return out;
 }
 
-function parseTimedPartSttText(text: string): Array<{ startSec: number; endSec: number; text: string }> {
+/**
+ * `null` = not a timed row (legacy plain text). `[]` = timed row with no speech (silence) — must
+ * NOT fall through to the plain-text path, or the raw JSON ends up in the transcript.
+ */
+function parseTimedPartSttText(text: string): Array<{ startSec: number; endSec: number; text: string }> | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return [];
+    return null;
   }
-  const payload = parsed as { kind?: unknown; segments?: unknown };
-  if (payload.kind !== 'timed_segments_v1' || !Array.isArray(payload.segments)) {
-    return [];
+  const payload = parsed as { kind?: unknown; segments?: unknown } | null;
+  if (!payload || payload.kind !== 'timed_segments_v1' || !Array.isArray(payload.segments)) {
+    return null;
   }
   const out: Array<{ startSec: number; endSec: number; text: string }> = [];
   for (const row of payload.segments) {
@@ -301,17 +286,50 @@ function flattenForTitle(s: string): string {
 /** Writes recording transcript rows in D1 and queues embedding chunks. */
 export async function processRecordingTranscription(
   ev: RecordingTranscriptionRequestedEvent,
-  ctx: { redis: Redis }
+  ctx: { redis: Redis; attempt?: number }
 ): Promise<void> {
-  const base = process.env.PAPER_API_BASE?.replace(/\/$/, '');
-  const secret = process.env.PAPER_INTERNAL_SECRET;
-  if (!base || !secret) {
-    console.log(
-      '[recording-stt] skip (set PAPER_API_BASE + PAPER_INTERNAL_SECRET)',
-      ev.recordingId
-    );
-    return;
+  const { base } = internalApiConfig();
+  /**
+   * One merge per recording at a time (late parts, reconciler re-drives and finalize retries can
+   * enqueue several). Concurrent merges would interleave segment batches; a later one would
+   * overwrite a newer transcript. If locked, retry shortly — the follow-up merge then sees all parts.
+   */
+  const lockKey = `paper:lock:merge:${ev.recordingId}`;
+  const lockToken = `${process.pid}-${Date.now()}-${Math.random()}`;
+  const locked = await ctx.redis.set(lockKey, lockToken, 'PX', MERGE_LOCK_TTL_MS, 'NX');
+  if (locked !== 'OK') {
+    throw deferError(`merge already running for ${ev.recordingId}`, 60_000);
   }
+  const startedAt = Date.now();
+  const lastStartKey = `paper:merge:last-start:${ev.recordingId}`;
+  try {
+    /**
+     * Coalesce: a merge reads every part in R2, so a request queued before the last *successful*
+     * merge started is already covered (bursts of late parts / re-drives collapse to ~2 merges).
+     * 5 s margin for clock skew between the Worker (which stamps `occurredAt`) and this host.
+     */
+    const requestedAt = ev.occurredAt ? Date.parse(ev.occurredAt) : Number.NaN;
+    const lastStart = Number((await ctx.redis.get(lastStartKey).catch(() => null)) ?? 0);
+    if (Number.isFinite(requestedAt) && lastStart > 0 && requestedAt + 5_000 < lastStart) {
+      console.log('[recording-stt] skip: already merged after this request', ev.recordingId);
+      return;
+    }
+    await runMerge(ev, ctx, base);
+    await ctx.redis.set(lastStartKey, String(startedAt), 'EX', 30 * 24 * 3600).catch(() => undefined);
+  } finally {
+    // Release only our own lock.
+    await ctx.redis
+      .eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end", 1, lockKey, lockToken)
+      .catch(() => undefined);
+  }
+}
+
+async function runMerge(
+  ev: RecordingTranscriptionRequestedEvent,
+  ctx: { redis: Redis; attempt?: number },
+  base: string
+): Promise<void> {
+  const { secret } = internalApiConfig();
 
   console.log('[recording-stt] start', ev.recordingId);
 
@@ -320,7 +338,7 @@ export async function processRecordingTranscription(
       ? Math.round(ev.recordingWallClockSec * 1000)
       : undefined;
 
-  const rawCol = await resolveBrowserSpeechPayload(base, secret, ev.recordingId);
+  const rawCol = await resolveBrowserSpeechPayload(base, ev.recordingId);
   const parsedRaw = parseBrowserSpeechRawColumn(rawCol);
   const useBrowserSpeech = parsedRaw.plainTextForModel.trim().length > 0;
 
@@ -345,63 +363,45 @@ export async function processRecordingTranscription(
     ];
   };
 
-  const partRows =
-    ev.expectedParts != null
-      ? await waitForExpectedPartStt(base, secret, ev.recordingId, ev.expectedParts)
-      : await fetchRecordingPartStt(base, secret, ev.recordingId);
-  const partRowsComplete = ev.expectedParts != null ? partRows.length >= ev.expectedParts : partRows.length > 0;
-
-  if (partRowsComplete) {
-    console.log('[recording-stt] using standalone part STT rows', ev.recordingId, partRows.length);
-    segments = segmentsFromPartStt(partRows, wallClockMs);
+  const part = await collectPartStt(ev);
+  if (part.rows.length > 0) {
+    segments = segmentsFromPartStt(part.rows, wallClockMs);
     transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
-  } else {
-    const fullRecordingStt = await transcribeConcatenatedRecording(ev, wallClockMs).catch((e) => {
-      console.warn('[recording-stt] full recording STT failed; falling back', ev.recordingId, e);
-      return null;
-    });
-
-    if (fullRecordingStt) {
-      console.log('[recording-stt] using full recording STT', ev.recordingId);
-      segments = fullRecordingStt.segments;
-      transcriptMarkdown = fullRecordingStt.transcriptMarkdown;
-    } else if (useBrowserSpeech) {
-      console.log('[recording-stt] full STT unavailable; using browser speech only', ev.recordingId);
-      if (parsedRaw.payload) {
-        const timed = mergeTimedSegmentsForCap(
-          browserSpeechPayloadToTimedSegments(parsedRaw.payload, {
-            wallClockMs,
-            textMax: BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX,
-          }),
-          BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
-          BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
-        );
-        if (timed.length > 0) {
-          segments = timed.map((s) => ({
-            text: s.text,
-            startMs: s.startMs,
-            endMs: s.endMs,
-            speakerLabel: s.speakerLabel,
-          }));
-          transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
-        } else {
-          legacyBrowserSpeechSingleSegment();
-        }
+    console.log('[recording-stt] part STT rows', ev.recordingId, part.rows.length, '/', part.uploaded, 'inlineFailed', part.failed);
+  }
+  if (segments.length === 0 && useBrowserSpeech) {
+    console.log('[recording-stt] no part STT text; using browser speech', ev.recordingId);
+    if (parsedRaw.payload) {
+      const timed = mergeTimedSegmentsForCap(
+        browserSpeechPayloadToTimedSegments(parsedRaw.payload, {
+          wallClockMs,
+          textMax: BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX,
+        }),
+        BROWSER_SPEECH_JOB_MAX_EMBED_SEGMENTS,
+        BROWSER_SPEECH_JOB_SEGMENT_TEXT_MAX
+      );
+      if (timed.length > 0) {
+        segments = timed.map((s) => ({ text: s.text, startMs: s.startMs, endMs: s.endMs, speakerLabel: s.speakerLabel }));
+        transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
       } else {
         legacyBrowserSpeechSingleSegment();
       }
-    } else if (ALLOW_FRAGMENT_STT_FALLBACK && partRows.length > 0) {
-      console.warn('[recording-stt] using partial part STT fallback', ev.recordingId, partRows.length);
-      segments = segmentsFromPartStt(partRows, wallClockMs);
-      transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
     } else {
-      console.warn(
-        '[recording-stt] no complete part STT, full STT unavailable, and browser speech missing — empty transcript',
-        ev.recordingId,
-        ev.r2Prefix
-      );
-      transcriptMarkdown = '';
+      legacyBrowserSpeechSingleSegment();
     }
+  }
+  if (part.failed > 0 && (ctx.attempt ?? 0) < PARTIAL_FAILURE_RETRIES) {
+    // Some parts failed STT (likely a transient provider error): retry the merge before
+    // publishing a transcript with gaps. Parts that succeeded are already stored and not redone.
+    throw retryableError(`STT failed for ${part.failed}/${part.uploaded} part(s) of ${ev.recordingId}; retrying merge`);
+  }
+  if (segments.length === 0 && part.uploaded > 0 && part.failed > 0 && part.rows.length === 0) {
+    // Every part failed STT (e.g. OpenRouter outage). Do not publish an empty "ready" transcript:
+    // throw so the queue retries later; after max attempts the recording is marked failed.
+    throw retryableError(`STT failed for all ${part.failed} part(s) of ${ev.recordingId}`);
+  }
+  if (segments.length === 0) {
+    console.warn('[recording-stt] no speech found', ev.recordingId, 'parts', part.uploaded);
   }
 
   const fullText = segments.map((s) => s.text).join(' ').trim();
@@ -454,25 +454,25 @@ export async function processRecordingTranscription(
    */
   if (segments.length > 0) {
     const meetingId = synthMeetingId(ev.recordingId);
-    const BATCH = 500;
+    // A re-merge replaces every segment (new ids), so vectors from the previous merge would stay
+    // searchable forever. Clear them first; the embed jobs queued below rebuild the index.
+    if (process.env.DATABASE_URL) {
+      try {
+        const n = await deleteEmbeddingsForMeeting({ databaseUrl: process.env.DATABASE_URL, meetingId });
+        if (n > 0) console.log('[recording-stt] cleared stale vectors', ev.recordingId, n);
+      } catch (e) {
+        console.warn('[recording-stt] could not clear old vectors (continuing)', ev.recordingId, errMessage(e));
+      }
+    }
+    const BATCH = 200;
     for (let off = 0; off < segments.length; off += BATCH) {
       const slice = segments.slice(off, off + BATCH);
-      const r = await fetch(
-        `${base}/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/recordings/${encodeURIComponent(
-          ev.recordingId
-        )}/segments-bulk`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': secret },
-          body: JSON.stringify({ segments: slice }),
-        }
+      // `replace` on the first batch makes a retried merge idempotent (no duplicated transcript).
+      const r = await internalFetchOk(
+        `/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/recordings/${encodeURIComponent(ev.recordingId)}/segments-bulk`,
+        { method: 'POST', body: { segments: slice, replace: off === 0 } },
+        { timeoutMs: 60_000 }
       );
-      if (!r.ok) {
-        console.error('[recording-stt] segments-bulk failed', r.status, await r.text());
-        const [titleOnFail] = await llmsPromise;
-        await postCompleteStt(base, secret, { recordingId: ev.recordingId, suggestedTitle: titleOnFail });
-        return;
-      }
       const j = (await r.json()) as {
         segments: { id: string; sequence: number; text: string; startMs: number; endMs: number }[];
       };
@@ -517,7 +517,7 @@ export async function processRecordingTranscription(
    * Per `complete-stt` route, title is only set if currently empty, so the Phase 2 update is
    * additive and safe.
    */
-  await postCompleteStt(base, secret, {
+  await postCompleteStt({
     recordingId: ev.recordingId,
     transcriptMarkdown,
   });
@@ -525,13 +525,20 @@ export async function processRecordingTranscription(
 
   /** Phase 2 — wait for LLM, push title + summary as a follow-up update. */
   const [suggestedTitle, aiSummaryMarkdown] = await llmsPromise;
-  const completeOk = await postCompleteStt(base, secret, {
+  // Transcript is already published; a failed summary update must not re-run the whole merge.
+  const completeOk = await postCompleteStt({
     recordingId: ev.recordingId,
     suggestedTitle,
     ...(aiSummaryMarkdown != null && aiSummaryMarkdown.length > 0
       ? { aiSummaryMarkdown }
       : {}),
-  });
+  }).then(
+    () => true,
+    (e: unknown) => {
+      console.warn('[recording-stt] phase 2 complete-stt failed', ev.recordingId, errMessage(e));
+      return false;
+    }
+  );
   console.log(
     '[recording-stt] phase 2 done (summary)',
     ev.recordingId,

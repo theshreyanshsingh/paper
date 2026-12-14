@@ -1,5 +1,12 @@
+import { FeatureGlyph, type GlyphIcon, type GlyphTone } from '@/components/marketing/feature-glyph';
+
+const stepLook: { tone: GlyphTone; icon: GlyphIcon }[] = [
+  { tone: 'lime', icon: 'puzzle' },
+  { tone: 'orange', icon: 'tab' },
+  { tone: 'violet', icon: 'lines' },
+];
 import { MotionSection } from '@/components/marketing/motion-section';
-import { mktContainer, mktKickerPill, mktSerifTitle } from '@/lib/marketing';
+import { mktKickerPill, mktSectionTitle, mktSerifTitle, mktWide } from '@/lib/marketing';
 
 const steps = [
   {
@@ -21,26 +28,27 @@ const steps = [
 
 export function StepsSection() {
   return (
-    <MotionSection className="bg-white">
-      <div className={`${mktContainer} py-16 sm:py-20`}>
+    <MotionSection className="bg-white" id="how-it-works">
+      <div className={`${mktWide} py-14 sm:py-20`}>
         <div className="flex flex-col items-center text-center">
           <p className={mktKickerPill}>How it works</p>
-          <h2
-            className={`${mktSerifTitle} text-3xl leading-tight sm:text-4xl`}
-          >
-            From first install to first recap,
+          <h2 className={mktSectionTitle}>
+            Get started in minutes.
             <br />
-            three simple steps.
+            <span className="text-neutral-500">Three steps to your first recap.</span>
           </h2>
         </div>
-        <div className="mt-12 overflow-hidden rounded-2xl border border-neutral-200 bg-white sm:mt-16">
+        <div className="mt-12 overflow-hidden rounded-[1.5rem] border border-neutral-200 bg-neutral-50/60 sm:mt-16">
           <div className="grid grid-cols-1 md:grid-cols-3">
             {steps.map((s, i) => (
               <div
                 key={s.n}
                 className={`p-8 md:p-10 ${i > 0 ? 'md:border-l md:border-neutral-200' : ''}`}
               >
-                <p className="text-left font-sans text-sm font-medium text-neutral-500">{s.n}</p>
+                <div className="flex items-center gap-3">
+                  <FeatureGlyph tone={stepLook[i]!.tone} icon={stepLook[i]!.icon} className="h-12 w-12" />
+                  <p className="font-sans text-sm font-medium text-neutral-500">Step {s.n}</p>
+                </div>
                 <h3
                   className={`${mktSerifTitle} mt-4 text-left text-lg sm:text-xl`}
                 >

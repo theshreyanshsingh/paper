@@ -1,9 +1,24 @@
 import type { RecordingMode } from '@paper/shared';
 import { MAX_RECORDING_PARTICIPANT_EMAILS } from '@paper/shared';
-import { getApiBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
+import { getApiBaseUrl, getAppBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
+import { hasPendingWork } from '../lib/upload-queue';
 
 type ActiveRecording = { recordingId: string; recordingPageUrl: string; startedAt: number };
-type OffscreenResponse = { ok: true } | { ok: false; error: string } | undefined;
+type OffscreenResponse =
+  | { ok: true; finalized?: boolean; pendingParts?: number }
+  | { ok: false; error: string }
+  | undefined;
+type OffscreenStatus =
+  | { ok: true; recording: boolean; recordingId: string | null; startedAt: number | null; uploading: boolean }
+  | undefined;
+
+/**
+ * The MV3 service worker is killed after ~30 s idle, wiping module state. Capture state is
+ * mirrored in `chrome.storage.session` (survives SW restarts, cleared when the browser closes)
+ * and reconciled against the offscreen recorder, which is the source of truth.
+ */
+const CAPTURE_STATE_KEY = 'paperCaptureState';
+type PersistedCaptureState = { active: ActiveRecording; capturedSourceTabId: number | null };
 export type MeetingCandidate = { id: number; title: string; url: string; score: number };
 
 let state: 'idle' | 'capturing' = 'idle';
@@ -13,6 +28,91 @@ let active: ActiveRecording | null = null;
  * finalizes uploads (same as explicit Stop). No raw transcript / browser-speech is collected.
  */
 let capturedSourceTabId: number | null = null;
+
+async function persistState(): Promise<void> {
+  try {
+    if (state === 'capturing' && active) {
+      const v: PersistedCaptureState = { active, capturedSourceTabId };
+      await chrome.storage.session.set({ [CAPTURE_STATE_KEY]: v });
+    } else {
+      await chrome.storage.session.remove(CAPTURE_STATE_KEY);
+    }
+  } catch (e) {
+    console.warn('paper bg: persist capture state failed', e);
+  }
+}
+
+let restored: Promise<void> | null = null;
+/** Restore capture state after a service-worker restart. Safe to call repeatedly. */
+export function restoreCaptureState(): Promise<void> {
+  if (!restored) {
+    restored = (async () => {
+      try {
+        const raw = await chrome.storage.session.get(CAPTURE_STATE_KEY);
+        const v = raw[CAPTURE_STATE_KEY] as PersistedCaptureState | undefined;
+        if (v?.active?.recordingId && state === 'idle') {
+          active = v.active;
+          capturedSourceTabId = v.capturedSourceTabId ?? null;
+          state = 'capturing';
+        }
+      } catch (e) {
+        console.warn('paper bg: restore capture state failed', e);
+      }
+    })();
+  }
+  return restored;
+}
+
+async function offscreenStatus(): Promise<OffscreenStatus> {
+  if (!(await chrome.offscreen.hasDocument().catch(() => false))) {
+    return undefined;
+  }
+  try {
+    return (await chrome.runtime.sendMessage({ target: 'paper-offscreen', type: 'PAPER_OFFSCREEN_STATUS' })) as OffscreenStatus;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reconcile our view with the offscreen recorder: if it is still recording (e.g. after a service
+ * worker restart lost `state`), report capturing; if it stopped (track ended, tab closed), go idle.
+ */
+export async function syncCaptureStateWithOffscreen(): Promise<void> {
+  await restoreCaptureState();
+  const st = await offscreenStatus();
+  if (st?.ok && st.recording && st.recordingId) {
+    if (state !== 'capturing' || active?.recordingId !== st.recordingId) {
+      state = 'capturing';
+      active = {
+        recordingId: st.recordingId,
+        recordingPageUrl: active?.recordingId === st.recordingId ? active.recordingPageUrl : '',
+        startedAt: st.startedAt ?? Date.now(),
+      };
+      await persistState();
+    }
+    return;
+  }
+  if (state === 'capturing') {
+    state = 'idle';
+    active = null;
+    capturedSourceTabId = null;
+    await persistState();
+  }
+}
+
+/** Make sure queued uploads from a crash / browser restart get resumed. */
+export async function resumePendingUploads(): Promise<void> {
+  if (!(await hasPendingWork())) {
+    return;
+  }
+  await ensureOffscreenDocument();
+  try {
+    await chrome.runtime.sendMessage({ target: 'paper-offscreen', type: 'PAPER_OFFSCREEN_RESUME_UPLOADS' });
+  } catch (e) {
+    console.warn('paper bg: resume uploads message failed', e);
+  }
+}
 
 export function getCaptureState(): 'idle' | 'capturing' {
   return state;
@@ -196,24 +296,40 @@ export async function startCaptureWithMode(
     startedAt: Date.now(),
   };
   state = 'capturing';
+  await persistState();
 }
 
-export async function stopCapture(): Promise<void> {
-  if (state === 'idle') {
-    return;
+export type StopOutcome = { finalized: boolean; pendingParts: number };
+
+export async function stopCapture(): Promise<StopOutcome> {
+  await restoreCaptureState();
+  const hasOffscreen = await chrome.offscreen.hasDocument().catch(() => false);
+  // Even if our state says idle (lost on SW restart), the offscreen recorder may still be running:
+  // always forward Stop when the document exists.
+  if (state === 'idle' && !hasOffscreen) {
+    return { finalized: true, pendingParts: 0 };
   }
-  const recordingPageUrl = active?.recordingPageUrl;
+  let recordingPageUrl = active?.recordingPageUrl;
+  if (!recordingPageUrl && active?.recordingId) {
+    recordingPageUrl = await recordingPageUrlFor(active.recordingId);
+  }
+  const wasCapturing = state === 'capturing';
 
   let errMsg: string | undefined;
+  let outcome: StopOutcome = { finalized: true, pendingParts: 0 };
   try {
-    const response = (await chrome.runtime.sendMessage({
-      target: 'paper-offscreen',
-      type: 'PAPER_OFFSCREEN_STOP_RECORDING',
-    })) as OffscreenResponse;
-    if (response == null) {
-      errMsg = 'No response from the recording process (is the extension context still open?)';
-    } else if (response.ok === false) {
-      errMsg = response.error?.trim() || 'Recording did not finish uploading to storage';
+    if (hasOffscreen) {
+      const response = (await chrome.runtime.sendMessage({
+        target: 'paper-offscreen',
+        type: 'PAPER_OFFSCREEN_STOP_RECORDING',
+      })) as OffscreenResponse;
+      if (response == null) {
+        errMsg = 'No response from the recording process (is the extension context still open?)';
+      } else if (response.ok === false) {
+        errMsg = response.error?.trim() || 'Recording did not finish uploading to storage';
+      } else {
+        outcome = { finalized: response.finalized !== false, pendingParts: response.pendingParts ?? 0 };
+      }
     }
   } catch (e) {
     errMsg = e instanceof Error ? e.message : String(e);
@@ -221,12 +337,25 @@ export async function stopCapture(): Promise<void> {
     state = 'idle';
     active = null;
     capturedSourceTabId = null;
+    await persistState();
   }
-  if (recordingPageUrl) {
+  if (recordingPageUrl && wasCapturing) {
     void chrome.tabs.create({ url: recordingPageUrl });
   }
   if (errMsg) {
     throw new Error(errMsg);
+  }
+  return outcome;
+}
+
+async function recordingPageUrlFor(recordingId: string): Promise<string | undefined> {
+  try {
+    const session = await getSession();
+    if (!session) return undefined;
+    const app = (await getAppBaseUrl()).replace(/\/$/, '');
+    return `${app}/w/${encodeURIComponent(session.workspaceId)}/recordings/${encodeURIComponent(recordingId)}`;
+  } catch {
+    return undefined;
   }
 }
 

@@ -259,7 +259,12 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }
-  const raw: unknown = await c.req.json();
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
   const p = completeSttBody.safeParse(raw);
   if (!p.success) {
     return c.json({ error: p.error.flatten() }, 400);
@@ -276,7 +281,7 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
   const nextAi =
     p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
   await c.env.DB.prepare(
-    `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4 WHERE id = ?5`
+    `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = NULL WHERE id = ?5`
   )
     .bind('ready', at, nextTranscript, nextAi, p.data.recordingId)
     .run();
@@ -288,6 +293,40 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
       .run();
   }
   return c.json({ ok: true });
+});
+
+const recordingMarkFailedBody = z.object({
+  recordingId: z.string().min(1).max(128),
+  error: z.string().max(2_000).optional(),
+});
+
+/**
+ * Jobs: STT exhausted its retries (dead-lettered). Mark the recording `failed` so the web page
+ * stops showing "processing" forever and offers Regenerate. Never downgrades a `ready` row.
+ */
+app.post('/recording/mark-failed', requireInternal, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
+  const p = recordingMarkFailedBody.safeParse(raw);
+  if (!p.success) {
+    return c.json({ error: p.error.flatten() }, 400);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const r = await c.env.DB.prepare(
+    "UPDATE recordings SET status = 'failed', merge_error = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('processing', 'uploading')"
+  )
+    // `merge_error` is shown to users: store a fixed message and keep the technical detail in logs.
+    .bind('Transcription failed after several attempts. Use Regenerate to try again.', now, p.data.recordingId)
+    .run();
+  if (p.data.error) console.warn('[internal/mark-failed]', p.data.recordingId, p.data.error.slice(0, 1_000));
+  return c.json({ ok: true, updated: (r.meta?.changes ?? 0) > 0 });
 });
 
 /** Jobs: raw Web Speech from D1 and/or R2 (large captures). */
@@ -776,7 +815,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const r = await c.env.DB.prepare(
-    `SELECT r.id, r.user_id, r.title, r.source_tab_title, r.source_url, r.status, r.r2_prefix, r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.capture_mode, r.created_at, r.summary_markdown, r.transcript_markdown, r.ai_summary_markdown, r.merged_r2_key, r.merged_at, r.merge_error, r.ui_language_id,
+    `SELECT r.id, r.user_id, r.title, r.source_tab_title, r.source_url, r.status, r.r2_prefix, r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.capture_mode, r.created_at, r.summary_markdown, r.transcript_markdown, r.ai_summary_markdown, r.merged_r2_key, r.merged_at, r.merge_error, r.ui_language_id, r.updated_at,
             u.name AS owner_name, u.email AS owner_email
      FROM recordings r
      LEFT JOIN users u ON u.id = r.user_id
@@ -803,6 +842,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
       merged_r2_key: string | null;
       merged_at: number | null;
       merge_error: string | null;
+      updated_at: number | null;
       ui_language_id: string;
       owner_name: string | null;
       owner_email: string | null;
@@ -918,6 +958,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     mergedR2Key: r.merged_r2_key,
     mergedAt: r.merged_at,
     mergeError: r.merge_error,
+    updatedAt: r.updated_at,
     canMutateRecording,
     recordedByName: r.owner_name,
     recordedByEmail: r.owner_email,
@@ -1297,11 +1338,21 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
   if (!rec.r2_prefix) {
     return c.json({ error: 'Recording has no media prefix' }, 400);
   }
+  const now = Math.floor(Date.now() / 1000);
   if (rec.status === 'uploading') {
-    return c.json({ error: 'Recording is still uploading' }, 409);
+    // Allow recovering a recording whose extension died mid-capture (no part for 10+ minutes).
+    const last = await c.env.DB.prepare('SELECT updated_at, uploaded_parts FROM recordings WHERE id = ?1')
+      .bind(rec.id)
+      .first<{ updated_at: number; uploaded_parts: number }>();
+    if (!last || now - last.updated_at < 600 || last.uploaded_parts < 1) {
+      return c.json({ error: 'Recording is still uploading' }, 409);
+    }
+    rec.expected_parts = last.uploaded_parts;
+    await c.env.DB.prepare('UPDATE recordings SET expected_parts = ?1, ended_at = COALESCE(ended_at, ?2) WHERE id = ?3')
+      .bind(last.uploaded_parts, last.updated_at, rec.id)
+      .run();
   }
 
-  const now = Math.floor(Date.now() / 1000);
   await c.env.DB.prepare('DELETE FROM recording_language_variants WHERE recording_id = ?1')
     .bind(rec.id)
     .run();
@@ -1309,7 +1360,7 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
     .bind(rec.id)
     .run();
   await c.env.DB.prepare(
-    'UPDATE recordings SET status = ?1, updated_at = ?2, summary_markdown = NULL, transcript_markdown = NULL, ai_summary_markdown = NULL, summary_email_sent_at = NULL, ui_language_id = ?3 WHERE id = ?4'
+    'UPDATE recordings SET status = ?1, updated_at = ?2, summary_markdown = NULL, transcript_markdown = NULL, ai_summary_markdown = NULL, summary_email_sent_at = NULL, ui_language_id = ?3, stt_attempts = 0, merge_error = NULL WHERE id = ?4'
   )
     .bind('processing', now, 'en-global', rec.id)
     .run();

@@ -68,6 +68,18 @@ export async function deleteEmbeddingsForSegment(input: {
   }
 }
 
+/** Drops every vector row of a meeting (used before a re-merge writes fresh segment ids). */
+export async function deleteEmbeddingsForMeeting(input: { databaseUrl: string; meetingId: string }): Promise<number> {
+  const c = new Client({ connectionString: input.databaseUrl });
+  await c.connect();
+  try {
+    const r = await c.query('DELETE FROM embed_chunks WHERE meeting_id = $1', [input.meetingId]);
+    return r.rowCount ?? 0;
+  } finally {
+    await c.end();
+  }
+}
+
 export async function searchSimilarChunks(input: {
   databaseUrl: string;
   workspaceId: string;
