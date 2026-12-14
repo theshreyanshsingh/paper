@@ -2,9 +2,9 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { DoodleIcon, ScribbleUnderline } from '@/components/marketing/doodles';
+import { DoodleArrow, DoodleIcon, ScribbleUnderline } from '@/components/marketing/doodles';
 import { mktCard, mktIconWiggle } from '@/lib/marketing';
-import { cloudPrice, cloudYearlyPerMonth, selfHostingGuideUrl } from '@/lib/pricing';
+import { cloudPrice, cloudYearlyPerMonth, cloudYearlySavingsPercent, selfHostingGuideUrl } from '@/lib/pricing';
 
 type Interval = 'monthly' | 'yearly';
 
@@ -33,27 +33,53 @@ export function PricingPlans() {
   return (
     <div>
       <div className="flex flex-col items-center gap-2">
-        <div
-          role="radiogroup"
-          aria-label="Billing period"
-          className="inline-flex rounded-full border border-neutral-300 bg-white p-1"
-        >
-          {(['monthly', 'yearly'] as const).map((v) => (
-            <button
-              key={v}
-              type="button"
-              role="radio"
-              aria-checked={interval === v}
-              onClick={() => setInterval(v)}
-              className={`min-h-9 rounded-full px-4 font-sans text-sm font-medium transition ${
-                interval === v ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:text-neutral-900'
-              }`}
-            >
-              {v === 'monthly' ? 'Monthly' : 'Yearly'}
-            </button>
-          ))}
+        <div className="relative">
+          <div
+            role="radiogroup"
+            aria-label="Billing period"
+            className="inline-flex rounded-full border border-neutral-300 bg-white p-1"
+          >
+            {(['monthly', 'yearly'] as const).map((v) => {
+              const on = interval === v;
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  onClick={() => setInterval(v)}
+                  className={`inline-flex min-h-9 items-center gap-2 rounded-full px-4 font-sans text-sm font-medium transition ${
+                    on ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:text-neutral-900'
+                  }`}
+                >
+                  {v === 'monthly' ? 'Monthly' : 'Yearly'}
+                  {v === 'yearly' ? (
+                    <span
+                      className={`rounded-full border px-1.5 py-px text-[11px] font-semibold leading-4 transition ${
+                        on ? 'border-white/50 text-white' : 'border-neutral-900 text-neutral-900'
+                      }`}
+                    >
+                      Save {cloudYearlySavingsPercent}%
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+          {/* Hand-drawn margin note pointing at the yearly option (wide screens only). */}
+          <div
+            aria-hidden
+            className="pointer-events-none absolute left-full top-1/2 ml-1 hidden -translate-y-[85%] items-end gap-1 sm:flex"
+          >
+            <DoodleArrow className="h-7 w-12 -scale-x-100 rotate-[18deg] text-neutral-500" />
+            <span className="-rotate-6 whitespace-nowrap pb-4 font-sans text-xs font-medium text-neutral-600">
+              2 months on us
+            </span>
+          </div>
         </div>
-        <p className="font-sans text-xs text-neutral-500">Yearly: two months free</p>
+        <p className="font-sans text-xs text-neutral-500">
+          Pay yearly and get 2 months free: ${cloudPrice.yearly} instead of ${cloudPrice.monthly * 12}.
+        </p>
       </div>
 
       <div className="mx-auto mt-10 grid max-w-4xl gap-5 md:grid-cols-2">

@@ -11,6 +11,12 @@ export const cloudPrice = {
 /** What a yearly plan works out to per month, for display ("$10/mo"). */
 export const cloudYearlyPerMonth = cloudPrice.yearly / 12;
 
+/**
+ * Yearly saving as a whole percent, rounded down so it never overstates
+ * ($120 vs 12 × $12 = $144 → 16.67% → "16%").
+ */
+export const cloudYearlySavingsPercent = Math.floor((1 - cloudPrice.yearly / (cloudPrice.monthly * 12)) * 100);
+
 export const githubRepoUrl = 'https://github.com/theshreyanshsingh/paper';
 export const selfHostingGuideUrl = `${githubRepoUrl}/blob/main/docs/self-hosting.md`;
 
