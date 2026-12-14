@@ -19,6 +19,13 @@ import {
 } from '@/lib/meeting-summary-editor';
 import { omitEmptyStructuredSummarySections } from '@/lib/omit-empty-summary-sections';
 import {
+  isAiSummaryPending,
+  isInFlightRecordingStatus,
+  isTerminalRecordingStatus,
+  recordingPollMode,
+  type RecordingPollMode,
+} from '@/lib/recording-poll';
+import {
   DEFAULT_MEETING_LANGUAGE_ID,
   MEETING_LANGUAGE_OPTIONS,
   MEETING_LANGUAGE_STORAGE_KEY,
@@ -198,10 +205,6 @@ function transcriptPlaceholderText(row: Row): string {
   return emptyTranscriptStatusText(row);
 }
 
-function isInFlightRecordingStatus(status: string): boolean {
-  return status === 'processing' || status === 'uploading';
-}
-
 /** In-flight longer than this (no row activity) → "taking longer than expected" + allow Regenerate. */
 const STUCK_RECORDING_AFTER_SEC = 15 * 60;
 /** After this much continuous polling, slow the in-flight poll interval. */
@@ -222,10 +225,6 @@ function recordingLastActivitySec(row: Row): number {
     if (typeof c === 'number' && Number.isFinite(c) && c > best) best = c;
   }
   return best;
-}
-
-function isTerminalRecordingStatus(status: string): boolean {
-  return status === 'ready' || status === 'failed' || status === 'aborted';
 }
 
 /** FNV-1a-ish hash so snapshot changes when any segment text changes (not only ids). */
@@ -303,6 +302,11 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   /** Unix seconds when this client last queued a reprocess (row has no `updatedAt` yet). */
   const [regenerateRequestedAtSec, setRegenerateRequestedAtSec] = useState<number | null>(null);
+  /**
+   * The transcript is `ready` but the AI summary is still being written (see `isAiSummaryPending`),
+   * as of the last poll. Editing or regenerating now would save or wipe the transcript fallback.
+   */
+  const [aiSummaryPending, setAiSummaryPending] = useState(false);
   const [recordingContentTab, setRecordingContentTab] = useState<'summary' | 'transcript'>('summary');
   const [editedSummary, setEditedSummary] = useState('');
   const summaryReadRef = useRef<HTMLDivElement>(null);
@@ -604,6 +608,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     setRecordingActionError(null);
     setLoadError(null);
     setRegenerateRequestedAtSec(null);
+    setAiSummaryPending(false);
   }, [workspaceId, recordingId]);
 
   useEffect(() => {
@@ -648,8 +653,8 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     let cancelled = false;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let lastSnap = '';
-    /** Latest known status (from the server); drives the next poll delay. */
-    let lastStatus: string | null = null;
+    /** From the latest server row; drives the next poll delay. */
+    let lastMode: RecordingPollMode | null = null;
     let consecutiveErrors = 0;
     const pollStartedAt = Date.now();
 
@@ -664,7 +669,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
       if (consecutiveErrors > 0) {
         return Math.min(MAX_ERROR_BACKOFF_MS, 2_000 * 2 ** Math.min(consecutiveErrors, 5));
       }
-      if (lastStatus != null && isInFlightRecordingStatus(lastStatus)) {
+      if (lastMode === 'inFlight') {
         return Date.now() - pollStartedAt > SLOW_POLL_AFTER_MS ? SLOW_IN_FLIGHT_POLL_MS : FAST_POLL_MS;
       }
       return IDLE_POLL_MS;
@@ -719,7 +724,9 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
 
       consecutiveErrors = 0;
       setLoadError(null);
-      lastStatus = data.status;
+      const polledAtSec = Math.floor(Date.now() / 1000);
+      lastMode = recordingPollMode(data, polledAtSec);
+      setAiSummaryPending(isAiSummaryPending(data, polledAtSec));
 
       const snap = recordingPollSnapshot(data);
       if (snap !== lastSnap) {
@@ -727,7 +734,8 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         setRow(data);
       }
 
-      if (isTerminalRecordingStatus(data.status)) {
+      // `ready` is not the end yet while the AI summary is still being written (phase 2 of the merge).
+      if (lastMode === 'stop') {
         stopPolling();
         return;
       }
@@ -865,6 +873,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   const recordingLooksStuck =
     recordingInFlight &&
     nowSec - Math.max(recordingLastActivitySec(row), regenerateRequestedAtSec ?? 0) > STUCK_RECORDING_AFTER_SEC;
+  const summaryPendingTitle = 'Summary is still being written';
 
   return (
     <div className="mx-auto flex h-full min-h-0 w-full max-w-7xl flex-col px-4 py-6 sm:px-6 lg:px-8">
@@ -936,12 +945,13 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                     disabled={
                       translateBusy ||
                       regenerateSttBusy ||
+                      aiSummaryPending ||
                       row.status === 'processing' ||
                       row.status === 'uploading'
                     }
                     className="max-w-full min-w-0 cursor-pointer truncate rounded-md border border-transparent bg-transparent px-2 py-1 text-xs text-neutral-600 outline-none hover:bg-neutral-100 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-50"
                     aria-label="Meeting language"
-                    title="Switch saved language or add a translation"
+                    title={aiSummaryPending ? summaryPendingTitle : 'Switch saved language or add a translation'}
                   >
                     {MEETING_LANGUAGE_OPTIONS.map((m) => (
                       <option key={m.id} value={m.id}>
@@ -1033,10 +1043,12 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                     }
                     openEditor();
                   }}
-                  className={`inline-flex cursor-pointer items-center rounded-md px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-100 ${summaryEditing ? '' : 'gap-1'}`}
+                  disabled={!summaryEditing && aiSummaryPending}
+                  title={!summaryEditing && aiSummaryPending ? summaryPendingTitle : undefined}
+                  className={`inline-flex cursor-pointer items-center rounded-md px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-45 ${summaryEditing ? '' : 'gap-1'}`}
                   whileTap={{ scale: 0.98 }}
                   onMouseEnter={() => {
-                    if (!summaryEditing) pencilIconRef.current?.startAnimation();
+                    if (!summaryEditing && !aiSummaryPending) pencilIconRef.current?.startAnimation();
                   }}
                   onMouseLeave={() => pencilIconRef.current?.stopAnimation()}
                 >
@@ -1045,13 +1057,18 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                 </motion.button>
                 <motion.button
                   type="button"
-                  title="Re-run speech-to-text and regenerate the summary from the recording"
+                  title={
+                    aiSummaryPending
+                      ? summaryPendingTitle
+                      : 'Re-run speech-to-text and regenerate the summary from the recording'
+                  }
                   aria-label="Regenerate transcript and summary from recording"
                   aria-busy={regenerateSttBusy}
                   disabled={
                     regenerateSttBusy ||
                     translateBusy ||
                     summaryEditing ||
+                    aiSummaryPending ||
                     (recordingInFlight && !recordingLooksStuck)
                   }
                   onClick={() => {
@@ -1060,7 +1077,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                   className="inline-flex h-8 min-w-8 cursor-pointer items-center justify-center rounded-md px-2 py-1 text-neutral-700 transition hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-45"
                   whileTap={{ scale: 0.98 }}
                   onMouseEnter={() => {
-                    if (!regenerateSttBusy && !translateBusy && !summaryEditing)
+                    if (!regenerateSttBusy && !translateBusy && !summaryEditing && !aiSummaryPending)
                       regenerateIconRef.current?.startAnimation();
                   }}
                   onMouseLeave={() => regenerateIconRef.current?.stopAnimation()}

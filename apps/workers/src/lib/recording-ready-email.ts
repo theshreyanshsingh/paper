@@ -8,19 +8,25 @@ function appBaseUrl(env: PaperBindings): string {
 
 /**
  * Notifies the recording owner (once) that the transcript and AI summary are available.
- * Idempotent: skips if `summary_email_sent_at` is already set.
+ * Idempotent: skips if `summary_email_sent_at` is already set. Does nothing unless the recording
+ * is `ready` with a transcript (a late call from a merge that a Regenerate replaced finds it
+ * `processing` with the transcript cleared).
  */
 export async function sendRecordingSummaryReadyEmail(
   env: PaperBindings,
   input: { recordingId: string }
 ): Promise<
-  { ok: true; skipped: true; reason: 'already_sent' | 'no_resend' } | { ok: true; sent: true } | { ok: false; error: string }
+  | { ok: true; skipped: true; reason: 'already_sent' | 'no_resend' | 'not_ready' }
+  | { ok: true; sent: true }
+  | { ok: false; error: string }
 > {
   if (!env.DB) {
     return { ok: false, error: 'D1 not bound' };
   }
   const row = await env.DB.prepare(
-    'SELECT r.id, r.workspace_id, r.user_id, r.title, r.status, r.summary_email_sent_at, u.email AS user_email FROM recordings r JOIN users u ON u.id = r.user_id WHERE r.id = ?1'
+    `SELECT r.id, r.workspace_id, r.user_id, r.title, r.status, r.summary_email_sent_at,
+            r.transcript_markdown IS NOT NULL AS has_transcript, u.email AS user_email
+     FROM recordings r JOIN users u ON u.id = r.user_id WHERE r.id = ?1`
   )
     .bind(input.recordingId)
     .first<{
@@ -30,13 +36,14 @@ export async function sendRecordingSummaryReadyEmail(
       title: string | null;
       status: string;
       summary_email_sent_at: number | null;
+      has_transcript: number;
       user_email: string;
     }>();
   if (!row) {
     return { ok: false, error: 'Not found' };
   }
-  if (row.status !== 'ready') {
-    return { ok: false, error: 'Recording is not ready' };
+  if (row.status !== 'ready' || !row.has_transcript) {
+    return { ok: true, skipped: true, reason: 'not_ready' };
   }
   if (row.summary_email_sent_at != null && row.summary_email_sent_at > 0) {
     return { ok: true, skipped: true, reason: 'already_sent' };

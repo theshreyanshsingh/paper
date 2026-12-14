@@ -36,8 +36,11 @@ import {
 } from '../lib/r2-delete-outbox';
 import { chainLazyReadableByteStreams } from '../lib/r2-stream-chain';
 import { isStreamSentinelKey } from '../lib/recording-merge';
-import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
-import { isWorkspaceMember } from '../agent/thread-recordings';
+import {
+  isWorkspaceMember,
+  viewerCanAccessWorkspaceRecording,
+  viewerOwnsWorkspaceRecording,
+} from '../lib/recording-access';
 import { isKnownMeetingLanguageId, meetingLanguageLabel } from '../lib/meeting-language-labels';
 import { translateRecordingLocale, type CanonicalSegment } from '../lib/openrouter-translate-recording';
 import {
@@ -338,7 +341,11 @@ const completeSttBody = z.object({
   aiSummaryError: openRouterKeyFailureCodeSchema.optional(),
 });
 
-/** Jobs: mark recording as ready after STT has written segments. */
+/**
+ * Jobs: mark recording as ready after STT has written segments (phase 1, with `transcriptMarkdown`),
+ * then add the title and AI summary (phase 2, without it). A phase 2 that arrives after a newer run
+ * took over is ignored and answers `{ ok: true, superseded: true }`.
+ */
 app.post('/recording/complete-stt', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
@@ -355,24 +362,40 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
   }
   const at = p.data.at ?? Math.floor(Date.now() / 1000);
   const t = p.data.suggestedTitle?.trim();
-  const cur = await c.env.DB.prepare(
-    'SELECT transcript_markdown, ai_summary_markdown FROM recordings WHERE id = ?1'
-  )
-    .bind(p.data.recordingId)
-    .first<{ transcript_markdown: string | null; ai_summary_markdown: string | null }>();
-  const nextTranscript =
-    p.data.transcriptMarkdown !== undefined ? p.data.transcriptMarkdown : cur?.transcript_markdown ?? null;
-  const nextAi =
-    p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
   const summaryError = p.data.aiSummaryError ? openRouterKeyFailureMessage(p.data.aiSummaryError) : null;
-  await c.env.DB.prepare(
-    `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = ?6 WHERE id = ?5`
-  )
-    .bind('ready', at, nextTranscript, nextAi, p.data.recordingId, summaryError)
-    .run();
+  if (p.data.transcriptMarkdown !== undefined) {
+    // Phase 1: the merge publishes the transcript and the recording becomes `ready`.
+    const cur = await c.env.DB.prepare('SELECT ai_summary_markdown FROM recordings WHERE id = ?1')
+      .bind(p.data.recordingId)
+      .first<{ ai_summary_markdown: string | null }>();
+    const nextAi =
+      p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
+    await c.env.DB.prepare(
+      `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = ?6 WHERE id = ?5`
+    )
+      .bind('ready', at, p.data.transcriptMarkdown, nextAi, p.data.recordingId, summaryError)
+      .run();
+  } else {
+    /**
+     * Phase 2 (no transcript in the body): title and AI summary for the transcript phase 1 published.
+     * Applies only while the row is still `ready`. Anything else means a newer run took over (e.g.
+     * Regenerate cleared the transcript and set `processing`), and this late summary must not
+     * bring back `ready` over it.
+     */
+    const r = await c.env.DB.prepare(
+      `UPDATE recordings SET updated_at = ?1, ai_summary_markdown = COALESCE(?2, ai_summary_markdown), merge_error = ?3
+       WHERE id = ?4 AND status = 'ready'`
+    )
+      .bind(at, p.data.aiSummaryMarkdown ?? null, summaryError, p.data.recordingId)
+      .run();
+    if ((r.meta?.changes ?? 0) === 0) {
+      return c.json({ ok: true, superseded: true });
+    }
+  }
   if (t && t.length > 0) {
     await c.env.DB.prepare(
-      'UPDATE recordings SET title = ?1, updated_at = ?2 WHERE id = ?3 AND (title IS NULL OR TRIM(COALESCE(title, \'\')) = \'\')'
+      `UPDATE recordings SET title = ?1, updated_at = ?2
+       WHERE id = ?3 AND status = 'ready' AND (title IS NULL OR TRIM(COALESCE(title, '')) = '')`
     )
       .bind(t.slice(0, 512), at, p.data.recordingId)
       .run();
@@ -481,17 +504,31 @@ app.post('/recording/:recordingId/part-stt', requireInternal, async (c) => {
   return c.json({ ok: true });
 });
 
-/** Jobs: list incremental part STT rows for merge (ordered by part_index). */
+/**
+ * Jobs: list incremental part STT rows for merge (ordered by part_index). `?partIndex=N` returns
+ * only that part's row (the part job checks whether it was already transcribed).
+ */
 app.get('/recording/:recordingId/part-stt', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }
   const recordingId = c.req.param('recordingId');
-  const q = await c.env.DB.prepare(
-    'SELECT part_index, text FROM recording_part_stt WHERE recording_id = ?1 ORDER BY part_index ASC'
-  )
-    .bind(recordingId)
-    .all<{ part_index: number; text: string }>();
+  const partIndexRaw = c.req.query('partIndex');
+  let partIndex: number | null = null;
+  if (partIndexRaw !== undefined) {
+    partIndex = Number(partIndexRaw);
+    if (!Number.isInteger(partIndex) || partIndex < 0) {
+      return c.json({ error: 'Invalid partIndex' }, 400);
+    }
+  }
+  const q = await (partIndex === null
+    ? c.env.DB.prepare(
+        'SELECT part_index, text FROM recording_part_stt WHERE recording_id = ?1 ORDER BY part_index ASC'
+      ).bind(recordingId)
+    : c.env.DB.prepare(
+        'SELECT part_index, text FROM recording_part_stt WHERE recording_id = ?1 AND part_index = ?2'
+      ).bind(recordingId, partIndex)
+  ).all<{ part_index: number; text: string }>();
   const rows = q.results ?? [];
   return c.json({
     parts: rows.map((r) => ({ partIndex: r.part_index, text: r.text })),
@@ -502,7 +539,10 @@ const recordingReadyEmailBody = z.object({
   recordingId: z.string().min(1).max(128),
 });
 
-/** Jobs: email the host once that transcript + AI summary are ready (idempotent in DB). */
+/**
+ * Jobs: email the host once that transcript + AI summary are ready (idempotent in DB). Does nothing
+ * (`skipped: true, reason: 'not_ready'`) unless the recording is `ready` with a transcript.
+ */
 app.post('/recording/ready-email', requireInternal, async (c) => {
   let raw: unknown;
   try {
@@ -519,9 +559,6 @@ app.post('/recording/ready-email', requireInternal, async (c) => {
     if (r.error === 'Not found') {
       return c.json({ error: r.error }, 404);
     }
-    if (r.error === 'Recording is not ready') {
-      return c.json({ error: r.error }, 400);
-    }
     return c.json({ error: r.error }, 502);
   }
   return c.json(r);
@@ -531,7 +568,10 @@ const recordingParticipantNotifyBody = z.object({
   recordingId: z.string().min(1).max(128),
 });
 
-/** Jobs: email participant invitees + grant workspace shares once the meeting is ready. */
+/**
+ * Jobs: email participant invitees + grant workspace shares once the meeting is ready. Does nothing
+ * (`skipped: true, reason: 'not_ready'`) unless the recording is `ready` with a transcript.
+ */
 app.post('/recording/participant-notify', requireInternal, async (c) => {
   let raw: unknown;
   try {
@@ -548,10 +588,10 @@ app.post('/recording/participant-notify', requireInternal, async (c) => {
     if (r.error === 'Not found') {
       return c.json({ error: r.error }, 404);
     }
-    if (r.error === 'Meeting is not ready') {
-      return c.json({ error: r.error }, 400);
-    }
     return c.json({ error: r.error }, 502);
+  }
+  if (r.skipped) {
+    return c.json({ ok: true, skipped: true, reason: r.skipped });
   }
   return c.json({ ok: true });
 });
@@ -766,6 +806,11 @@ app.post('/recording/list', requireInternal, async (c) => {
     });
   }
 
+  /** Recordings belong to the workspace: a removed member no longer lists their own. */
+  if (!(await isWorkspaceMember(c.env.DB, b.workspaceId, d1UserId))) {
+    return c.json({ recordings: [], nextCursor: null, totalCount: 0 });
+  }
+
   const mineWhereFragments: string[] = [];
   const mineBinds: unknown[] = [b.workspaceId, d1UserId];
   if (hasCursor) {
@@ -968,12 +1013,12 @@ app.post('/recording/lookup', requireInternal, async (c) => {
   if (!allowed) {
     return c.json({ error: 'Not found' }, 404);
   }
-  const canMutateRecording = r.user_id === map.d1_user_id;
   /**
    * False when the recording was shared with the viewer from a workspace they aren't in. Ask Paper
    * then asks about it from a thread in the viewer's own workspace (see agent `checkRecordingAttachable`).
    */
   const viewerIsWorkspaceMember = await isWorkspaceMember(c.env.DB, b.workspaceId, map.d1_user_id);
+  const canMutateRecording = r.user_id === map.d1_user_id && viewerIsWorkspaceMember;
   const participantRows = await c.env.DB.prepare(
     `SELECT email FROM recording_participant_invites WHERE recording_id = ?1 ORDER BY created_at ASC`
   )
@@ -1125,7 +1170,7 @@ app.post('/recording/update-summary', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string; status: string; ui_language_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   if (rec.status === 'uploading') {
@@ -1187,7 +1232,7 @@ app.post('/recording/update-title', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string; ui_language_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
@@ -1241,6 +1286,9 @@ app.post('/recording/delete', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const d1UserId = map.d1_user_id;
+  if (!(await isWorkspaceMember(c.env.DB, b.workspaceId, d1UserId))) {
+    return c.json({ error: 'Not found' }, 404);
+  }
   const now = Math.floor(Date.now() / 1000);
   const stmts: D1PreparedStatement[] = [];
   const prefixes: string[] = [];
@@ -1350,7 +1398,7 @@ app.post('/recording/share', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
@@ -1417,7 +1465,7 @@ app.post('/recording/list-shares', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const rows = await c.env.DB.prepare(
@@ -1474,17 +1522,8 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
       ended_at: number | null;
       status: string;
     }>();
-  if (!rec) {
-    return c.json({ error: 'Not found' }, 404);
-  }
-  const allowed = await viewerCanAccessWorkspaceRecording(
-    c.env.DB,
-    b.workspaceId,
-    rec.id,
-    rec.user_id,
-    map.d1_user_id
-  );
-  if (!allowed || rec.user_id !== map.d1_user_id) {
+  // Only the recorder, while still a member: Regenerate spends the workspace's OpenRouter key.
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   if (!rec.r2_prefix) {
@@ -1615,7 +1654,7 @@ app.post('/recording/set-ui-language', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
@@ -1677,7 +1716,8 @@ app.post('/recording/translate-locale', requireInternal, async (c) => {
       summary_markdown: string | null;
       ai_summary_markdown: string | null;
     }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  // Only the recorder, while still a member: translating spends the workspace's OpenRouter key.
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   if (rec.status !== 'ready') {
@@ -3145,7 +3185,13 @@ const channelMessageListBody = z.object({
   workspaceId: z.string().min(1),
   channelId: z.string().min(1),
   limit: z.coerce.number().int().min(1).max(100).optional(),
+  /**
+   * Older page: messages before the oldest one shown. Timestamps are whole seconds, so send that
+   * message's id too (`beforeId`): pages are keyed on (created_at, id) and messages posted in the
+   * same second as the boundary are not skipped. Without it, only `created_at < beforeCreatedAt`.
+   */
   beforeCreatedAt: z.number().int().optional(),
+  beforeId: z.string().min(1).max(128).optional(),
 });
 
 app.post('/workspace/channel-messages-list', requireInternal, async (c) => {
@@ -3196,11 +3242,12 @@ app.post('/workspace/channel-messages-list', requireInternal, async (c) => {
           `SELECT m.id, m.user_id as userId, m.body, m.created_at as createdAt, u.email, u.name
            FROM workspace_channel_messages m
            JOIN users u ON u.id = m.user_id
-           WHERE m.channel_id = ?1 AND m.created_at < ?2
-           ORDER BY m.created_at DESC
-           LIMIT ?3`
+           WHERE m.channel_id = ?1 AND (m.created_at < ?2 OR (m.created_at = ?2 AND m.id < ?3))
+           ORDER BY m.created_at DESC, m.id DESC
+           LIMIT ?4`
         )
-        .bind(b.channelId, b.beforeCreatedAt, limit)
+        // No `beforeId`: '' sorts before every id, so the tie branch matches nothing (old behavior).
+        .bind(b.channelId, b.beforeCreatedAt, b.beforeId ?? '', limit)
         .all<{
           id: string;
           userId: string;
@@ -3216,7 +3263,7 @@ app.post('/workspace/channel-messages-list', requireInternal, async (c) => {
            FROM workspace_channel_messages m
            JOIN users u ON u.id = m.user_id
            WHERE m.channel_id = ?1
-           ORDER BY m.created_at DESC
+           ORDER BY m.created_at DESC, m.id DESC
            LIMIT ?2`
         )
         .bind(b.channelId, limit)
