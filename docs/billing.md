@@ -9,7 +9,7 @@ Billing involves two separate switches:
 | Switch | Where | Effect |
 | --- | --- | --- |
 | `STRIPE_SECRET_KEY` (plus the other Stripe vars) | Web app | Shows the Billing section and enables checkout, the customer portal and the webhook. Nothing is blocked. |
-| `PAPER_BILLING_REQUIRED=true` | Worker | Blocks **new** recordings and uploads in workspaces without an `active` or `trialing` subscription. |
+| `PAPER_BILLING_REQUIRED=true` | Worker | Blocks **new** recordings and uploads in workspaces without an `active` or `trialing` subscription, and requires each workspace's own OpenRouter key (no platform-key fallback). |
 
 Deploying the Stripe keys without the flag changes nothing for existing users.
 
@@ -125,16 +125,25 @@ The extension shows the message. Recordings already in progress finish uploading
 
 Reading, searching, exporting and deleting existing meetings and documents always stay allowed, and so do members, settings and billing.
 
+### Each workspace brings its own OpenRouter key
+
+Paper Cloud's price covers hosting only, so with the flag on AI never runs on the platform `OPENROUTER_API_KEY` for workspace data. A paid workspace that has not saved its own key in **Settings → AI settings**:
+
+- cannot start a recording or upload a knowledge document. These answer HTTP **409** with `"code": "openrouter_key_required"`, a message the extension shows, and `settingsUrl` (`https://<app>/w/<workspaceId>/settings?section=ai`);
+- gets the same `openrouter_key_required` message from any AI work that is already queued or that a user starts (transcription, summaries, Ask Paper, translation, search). Nothing falls back to the platform key.
+
+The AI settings panel tells owners and admins the key is required. The weekly digest still goes out without its AI "week in review" for such a workspace.
+
 `past_due`, `unpaid`, `paused`, `incomplete`, `canceled` and "never subscribed" all count as not entitled. Stripe's retry and dunning settings (**Settings → Billing → Subscriptions and emails**) control how long a failed payment stays `past_due` before the subscription is canceled or marked unpaid.
 
 **Rollout order:**
 
 1. Apply the migration.
 2. Deploy the web app with the Stripe vars and the Worker without the flag.
-3. Let existing workspace owners subscribe.
+3. Let existing workspace owners subscribe and add their OpenRouter keys (this needs `PAPER_BYOK_ENCRYPTION_KEY` set on the Worker).
 4. Set `PAPER_BILLING_REQUIRED=true` on the Worker.
 
-Turning the flag on blocks every workspace that has not subscribed, including old ones.
+Turning the flag on blocks every workspace that has not subscribed or has no OpenRouter key of its own, including old ones.
 
 Only the workspace **owner** can subscribe, open the portal, or see the Subscribe and Manage billing buttons. Other members see the status. The Worker enforces this check, not just the UI.
 

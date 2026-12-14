@@ -1,6 +1,13 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { normalizeOpenRouterKeyInput, OPENROUTER_KEY_UNAVAILABLE_CODE, OPENROUTER_KEY_UNAVAILABLE_MESSAGE, type WorkspaceAiKeyStatus } from '@paper/shared';
+import {
+  normalizeOpenRouterKeyInput,
+  OPENROUTER_KEY_REQUIRED_CODE,
+  OPENROUTER_KEY_REQUIRED_MESSAGE,
+  OPENROUTER_KEY_UNAVAILABLE_CODE,
+  OPENROUTER_KEY_UNAVAILABLE_MESSAGE,
+  type WorkspaceAiKeyStatus,
+} from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import {
   deleteWorkspaceOpenRouterKey,
@@ -10,6 +17,7 @@ import {
   readWorkspaceAiKeyStatus,
   storeWorkspaceOpenRouterKey,
   verifyOpenRouterKey,
+  requiresWorkspaceOpenRouterKey,
 } from '../lib/workspace-ai-key';
 import type { PaperBindings } from '../types';
 
@@ -72,7 +80,7 @@ function canManageKey(role: string): boolean {
 
 async function statusBody(env: PaperBindings, workspaceId: string, role: string): Promise<WorkspaceAiKeyStatus> {
   const [stored, available] = await Promise.all([readWorkspaceAiKeyStatus(env.DB, workspaceId), isByokAvailable(env)]);
-  return { available, ...stored, canEdit: canManageKey(role) };
+  return { available, ...stored, canEdit: canManageKey(role), required: requiresWorkspaceOpenRouterKey(env) };
 }
 
 const userWorkspaceBody = z.object({
@@ -144,6 +152,8 @@ const resolveBody = z.object({ workspaceId: z.string().min(1).max(128) });
  * - `{ source: 'platform' }`: no workspace key; jobs use their own `OPENROUTER_API_KEY`.
  * - 409 `openrouter_key_unavailable`: a key is on file but cannot be decrypted. Jobs must fail the
  *   work, not fall back to the platform key.
+ * - 409 `openrouter_key_required`: Paper Cloud (`PAPER_BILLING_REQUIRED`) and no workspace key.
+ *   Jobs fail the work with that message; the platform key is not used.
  */
 app.post('/resolve', requireInternal, async (c) => {
   const body = await readJson(c, resolveBody);
@@ -153,6 +163,9 @@ app.post('/resolve', requireInternal, async (c) => {
   if (own.kind === 'key') return c.json({ source: 'workspace', apiKey: own.apiKey });
   if (own.kind === 'unreadable') {
     return c.json({ error: OPENROUTER_KEY_UNAVAILABLE_MESSAGE, code: OPENROUTER_KEY_UNAVAILABLE_CODE }, 409);
+  }
+  if (requiresWorkspaceOpenRouterKey(c.env)) {
+    return c.json({ error: OPENROUTER_KEY_REQUIRED_MESSAGE, code: OPENROUTER_KEY_REQUIRED_CODE }, 409);
   }
   return c.json({ source: 'platform' });
 });

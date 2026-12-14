@@ -2,10 +2,14 @@ import {
   isOpenRouterKeyRejection,
   OPENROUTER_KEY_REJECTED_CODE,
   OPENROUTER_KEY_REJECTED_MESSAGE,
+  OPENROUTER_KEY_REQUIRED_CODE,
+  OPENROUTER_KEY_REQUIRED_MESSAGE,
   OPENROUTER_KEY_UNAVAILABLE_CODE,
   OPENROUTER_KEY_UNAVAILABLE_MESSAGE,
+  workspaceAiSettingsPath,
 } from '@paper/shared';
 import type { PaperBindings } from '../types';
+import { isBillingRequired } from './workspace-billing';
 import { decryptSecret, encryptSecret, importByokEncryptionKey } from './byok-crypto';
 import { getOpenRouterAttributionHeaders } from './openrouter-client';
 
@@ -15,7 +19,17 @@ import { getOpenRouterAttributionHeaders } from './openrouter-client';
  *
  * Rule: once a workspace has a key, its AI calls never fall back to the platform key, not even when
  * the key cannot be decrypted or OpenRouter refuses it. That would bill the platform.
+ *
+ * Paper Cloud (`PAPER_BILLING_REQUIRED` on): every workspace must bring its own key. Without one,
+ * AI work fails with `openrouter_key_required` and new recordings and uploads are refused up front
+ * ({@link openRouterKeyBlockForNewContent}); the platform key is never used for workspace data.
+ * Self-hosted installs (flag off) keep the platform-key fallback.
  */
+
+/** Paper Cloud: AI for workspace data runs only on the workspace's own key. */
+export function requiresWorkspaceOpenRouterKey(env: Pick<PaperBindings, 'PAPER_BILLING_REQUIRED'>): boolean {
+  return isBillingRequired(env);
+}
 
 /** Which key an AI call runs on, and for which workspace (for rejection handling). */
 export type OpenRouterCredential = {
@@ -28,7 +42,7 @@ export type ResolveOpenRouterKeyResult =
   | { ok: true; credential: OpenRouterCredential }
   | {
       ok: false;
-      code: typeof OPENROUTER_KEY_UNAVAILABLE_CODE | 'platform_key_missing';
+      code: typeof OPENROUTER_KEY_UNAVAILABLE_CODE | typeof OPENROUTER_KEY_REQUIRED_CODE | 'platform_key_missing';
       /** Safe to show to users. */
       message: string;
     };
@@ -95,13 +109,47 @@ export async function lookupWorkspaceOpenRouterKey(env: PaperBindings, workspace
 
 /**
  * HTTP status for a failed {@link resolveOpenRouterKey}: 409 when the workspace's own key cannot be
- * read (a 4xx, so web proxies show the message to the user), 503 when the platform key is missing.
+ * read or is required and missing (a 4xx, so web proxies show the message to the user), 503 when
+ * the platform key is missing.
  */
-export function openRouterKeyFailureStatus(result: { code: 'openrouter_key_unavailable' | 'platform_key_missing' }): 409 | 503 {
-  return result.code === OPENROUTER_KEY_UNAVAILABLE_CODE ? 409 : 503;
+export function openRouterKeyFailureStatus(result: {
+  code: 'openrouter_key_unavailable' | 'openrouter_key_required' | 'platform_key_missing';
+}): 409 | 503 {
+  return result.code === 'platform_key_missing' ? 503 : 409;
 }
 
-/** The key an AI call for `workspaceId` must use: the workspace's own, else the platform key. */
+export type OpenRouterKeyBlock = {
+  error: string;
+  code: typeof OPENROUTER_KEY_REQUIRED_CODE;
+  settingsUrl: string;
+};
+
+/**
+ * Paper Cloud: why a workspace may not start new AI work (a recording or an upload) for lack of its
+ * own OpenRouter key, or `null` when it may. With the flag off this returns `null` without touching
+ * D1. A key that is on file but unreadable is not blocked here: that surfaces where the key is used.
+ */
+export async function openRouterKeyBlockForNewContent(
+  env: PaperBindings,
+  workspaceId: string,
+  what: 'recording' | 'upload'
+): Promise<OpenRouterKeyBlock | null> {
+  if (!requiresWorkspaceOpenRouterKey(env)) return null;
+  if (await readKeyRow(env.DB, workspaceId)) return null;
+  const appBase = (env.PAPER_APP_URL ?? 'http://localhost:3000').replace(/\/$/, '');
+  const settingsUrl = `${appBase}${workspaceAiSettingsPath(workspaceId)}`;
+  const thing = what === 'recording' ? 'record' : 'upload documents';
+  return {
+    error: `Add your OpenRouter key before you ${thing}. Paper Cloud runs AI on your workspace's own key; a workspace owner or admin can add it at ${settingsUrl}`,
+    code: OPENROUTER_KEY_REQUIRED_CODE,
+    settingsUrl,
+  };
+}
+
+/**
+ * The key an AI call for `workspaceId` must use: the workspace's own, else the platform key (never
+ * on Paper Cloud, where a workspace without its own key gets `openrouter_key_required`).
+ */
 export async function resolveOpenRouterKey(env: PaperBindings, workspaceId: string): Promise<ResolveOpenRouterKeyResult> {
   const own = await lookupWorkspaceOpenRouterKey(env, workspaceId);
   if (own.kind === 'key') {
@@ -109,6 +157,9 @@ export async function resolveOpenRouterKey(env: PaperBindings, workspaceId: stri
   }
   if (own.kind === 'unreadable') {
     return { ok: false, code: OPENROUTER_KEY_UNAVAILABLE_CODE, message: OPENROUTER_KEY_UNAVAILABLE_MESSAGE };
+  }
+  if (requiresWorkspaceOpenRouterKey(env)) {
+    return { ok: false, code: OPENROUTER_KEY_REQUIRED_CODE, message: OPENROUTER_KEY_REQUIRED_MESSAGE };
   }
   const platform = env.OPENROUTER_API_KEY?.trim();
   if (!platform) {

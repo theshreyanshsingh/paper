@@ -7,7 +7,7 @@ import { scheduleMergeInWaitUntil } from '../lib/recording-merge';
 import { hasWritableR2Storage, putR2Object } from '../lib/r2-put';
 import { readBodyWithLimit } from '../lib/read-body-limited';
 import { transcribeWebmChunkWithOpenRouter } from '../lib/openrouter-tab-stt-chunk';
-import { isOpenRouterKeyRejectedError, resolveOpenRouterKey } from '../lib/workspace-ai-key';
+import { isOpenRouterKeyRejectedError, openRouterKeyBlockForNewContent, resolveOpenRouterKey } from '../lib/workspace-ai-key';
 import { billingBlockForNewContent } from '../lib/workspace-billing';
 import type { PaperBindings } from '../types';
 
@@ -131,6 +131,11 @@ app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => 
   const billingBlock = await billingBlockForNewContent(c.env, workspaceId, 'recording');
   if (billingBlock) {
     return c.json(billingBlock, 402);
+  }
+  // Paper Cloud: transcription and summaries run on the workspace's own key, so ask for it up front.
+  const keyBlock = await openRouterKeyBlockForNewContent(c.env, workspaceId, 'recording');
+  if (keyBlock) {
+    return c.json(keyBlock, 409);
   }
   let raw: unknown;
   try {

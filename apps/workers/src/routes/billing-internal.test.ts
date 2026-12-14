@@ -43,6 +43,7 @@ async function run(sql: string, ...binds: unknown[]): Promise<void> {
 
 beforeEach(async () => {
   for (const t of [
+    'workspace_ai_keys',
     'workspace_billing',
     'knowledge_documents',
     'recording_participant_invites',
@@ -421,8 +422,17 @@ describe('enforcement (PAPER_BILLING_REQUIRED)', () => {
     expect(((await get.json()) as { billingRequired: boolean }).billingRequired).toBe(true);
   });
 
+  /** A key row is enough for the up-front check (it never decrypts the key). */
+  async function addWorkspaceKey(): Promise<void> {
+    await run(
+      `INSERT INTO workspace_ai_keys (workspace_id, key_ciphertext, key_last4, created_at, updated_at)
+       VALUES ('ws_a', 'v1.aaaa.bbbb', 'abcd', 0, 0)`
+    );
+  }
+
   it('when on, lets active and trialing workspaces record, and blocks past_due', async () => {
     const env = { ...baseEnv, PAPER_BILLING_REQUIRED: 'true' };
+    await addWorkspaceKey();
     for (const [status, expected] of [
       ['active', 200],
       ['trialing', 200],
@@ -433,5 +443,33 @@ describe('enforcement (PAPER_BILLING_REQUIRED)', () => {
       await call('/billing/sync', syncBody({ status }));
       expect((await startRecording(env)).status).toBe(expected);
     }
+  });
+
+  it('when on, a paid workspace without its own OpenRouter key cannot record or upload, with a link to AI settings', async () => {
+    const env = { ...baseEnv, PAPER_BILLING_REQUIRED: 'true' };
+    await call('/billing/sync', syncBody({ status: 'active' }));
+
+    const blocked = await startRecording(env);
+    expect(blocked.status).toBe(409);
+    const body = (await blocked.json()) as { error: string; code: string; settingsUrl: string };
+    expect(body.code).toBe('openrouter_key_required');
+    expect(body.settingsUrl).toBe('https://paper.example/w/ws_a/settings?section=ai');
+    expect(body.error).toContain(body.settingsUrl);
+    expect(await recordingCount()).toBe(0);
+
+    const upload = await call(
+      '/workspace/knowledge-upload',
+      { webUserId: 'web_u_member', workspaceId: 'ws_a', filename: 'a.txt', contentType: 'text/plain', dataBase64: 'aGk=' },
+      env
+    );
+    expect(upload.status).toBe(409);
+    expect(((await upload.json()) as { code: string }).code).toBe('openrouter_key_required');
+
+    await addWorkspaceKey();
+    expect((await startRecording(env)).status).toBe(200);
+  });
+
+  it('when off, a workspace without its own key still records (self-hosted keeps the platform key)', async () => {
+    expect((await startRecording(baseEnv)).status).toBe(200);
   });
 });

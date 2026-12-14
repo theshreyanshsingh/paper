@@ -44,6 +44,7 @@ import {
   isOpenRouterKeyRejectedError,
   openRouterKeyFailureStatus,
   resolveOpenRouterKey,
+  openRouterKeyBlockForNewContent,
 } from '../lib/workspace-ai-key';
 import type { PaperBindings } from '../types';
 import { agentInternalRoutes } from './agent-internal';
@@ -2666,6 +2667,11 @@ app.post('/workspace/knowledge-upload', requireInternal, async (c) => {
   const billingBlock = await billingBlockForNewContent(c.env, b.workspaceId, 'upload');
   if (billingBlock) {
     return c.json(billingBlock, 402);
+  }
+  // Paper Cloud: document embeddings run on the workspace's own key.
+  const keyBlock = await openRouterKeyBlockForNewContent(c.env, b.workspaceId, 'upload');
+  if (keyBlock) {
+    return c.json(keyBlock, 409);
   }
   const allowed =
     /^application\/pdf$/i.test(b.contentType) ||

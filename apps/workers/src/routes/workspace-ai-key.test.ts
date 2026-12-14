@@ -170,6 +170,26 @@ describe('internal route auth', () => {
   });
 });
 
+describe('Paper Cloud (PAPER_BILLING_REQUIRED): every workspace brings its own key', () => {
+  it('refuses AI work for a workspace without a key instead of using the platform key', async () => {
+    env = { ...env, PAPER_BILLING_REQUIRED: 'true' } as PaperBindings;
+    expect(await resolveOpenRouterKey(env, 'ws_1')).toMatchObject({ ok: false, code: 'openrouter_key_required' });
+
+    const jobs = await call('/workspace/ai-key/resolve', { workspaceId: 'ws_1' });
+    expect(jobs.status).toBe(409);
+    expect(await jobs.json()).toMatchObject({ code: 'openrouter_key_required' });
+
+    await storeKey();
+    expect(await resolveOpenRouterKey(env, 'ws_1')).toMatchObject({ ok: true, credential: { source: 'workspace' } });
+  });
+
+  it('tells the settings page the key is required', async () => {
+    env = { ...env, PAPER_BILLING_REQUIRED: 'true' } as PaperBindings;
+    const res = await call('/workspace/ai-key/status', { webUserId: 'web_owner', workspaceId: 'ws_1' });
+    expect(await res.json()).toMatchObject({ set: false, required: true });
+  });
+});
+
 describe('key resolution (workspace key vs platform key, no fallback)', () => {
   it('uses the platform key for a workspace without its own key', async () => {
     expect(await resolveOpenRouterKey(env, 'ws_1')).toEqual({
@@ -239,7 +259,7 @@ describe('set / status / remove', () => {
     expect(text).not.toContain(WS_KEY);
     const status = JSON.parse(text) as Record<string, unknown>;
     expect(status).toMatchObject({ available: true, set: true, last4: 'abcd', canEdit: true });
-    expect(Object.keys(status).sort()).toEqual(['addedAt', 'available', 'canEdit', 'last4', 'set', 'verifiedAt']);
+    expect(Object.keys(status).sort()).toEqual(['addedAt', 'available', 'canEdit', 'last4', 'required', 'set', 'verifiedAt']);
     expect(typeof status.addedAt).toBe('number');
     expect(typeof status.verifiedAt).toBe('number');
 

@@ -84,7 +84,10 @@ export const WorkspaceOpenRouterKey = memo(function WorkspaceOpenRouterKey(props
   }, [draft, url]);
 
   const remove = useCallback(async () => {
-    if (!window.confirm('Remove this workspace’s OpenRouter key? AI features will use Paper’s default key again.')) {
+    const after = status?.required
+      ? 'New recordings and AI features stop until a new key is added.'
+      : 'AI features will use Paper’s default key again.';
+    if (!window.confirm(`Remove this workspace’s OpenRouter key? ${after}`)) {
       return;
     }
     setBusy('remove');
@@ -103,7 +106,7 @@ export const WorkspaceOpenRouterKey = memo(function WorkspaceOpenRouterKey(props
     } finally {
       setBusy(null);
     }
-  }, [url]);
+  }, [status?.required, url]);
 
   const canEdit = status?.canEdit === true;
   const available = status?.available !== false;
@@ -144,6 +147,11 @@ export const WorkspaceOpenRouterKey = memo(function WorkspaceOpenRouterKey(props
                   {verified ? ` · verified ${verified}` : ''}
                 </span>
               </>
+            ) : status.required ? (
+              <span className="text-amber-800">
+                No key yet. Add one to record meetings and use AI in this workspace: Paper Cloud runs AI on your own
+                OpenRouter key.
+              </span>
             ) : (
               <span className="text-neutral-500">No key set. Paper’s default key is used.</span>
             )}

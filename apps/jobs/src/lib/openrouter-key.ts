@@ -1,9 +1,10 @@
 import {
   isOpenRouterKeyRejection,
   OPENROUTER_KEY_REJECTED_CODE,
-  OPENROUTER_KEY_REJECTED_MESSAGE,
+  OPENROUTER_KEY_REQUIRED_CODE,
   OPENROUTER_KEY_UNAVAILABLE_CODE,
-  OPENROUTER_KEY_UNAVAILABLE_MESSAGE,
+  openRouterKeyFailureCodeSchema,
+  openRouterKeyFailureMessage,
   type OpenRouterKeyFailureCode,
 } from '@paper/shared';
 import { errMessage, internalFetch, permanentError, retryableError, type JobError } from './http';
@@ -62,11 +63,15 @@ async function currentEpoch(workspaceId: string): Promise<string | null> {
 
 export type OpenRouterKeyJobError = JobError & { code: OpenRouterKeyFailureCode };
 
+const KEY_FAILURE_NAMES: Record<OpenRouterKeyFailureCode, string> = {
+  [OPENROUTER_KEY_REJECTED_CODE]: 'OpenRouterKeyRejectedError',
+  [OPENROUTER_KEY_UNAVAILABLE_CODE]: 'OpenRouterKeyUnavailableError',
+  [OPENROUTER_KEY_REQUIRED_CODE]: 'OpenRouterKeyRequiredError',
+};
+
 function keyFailure(code: OpenRouterKeyFailureCode): OpenRouterKeyJobError {
-  const e = permanentError(
-    code === OPENROUTER_KEY_REJECTED_CODE ? OPENROUTER_KEY_REJECTED_MESSAGE : OPENROUTER_KEY_UNAVAILABLE_MESSAGE
-  ) as OpenRouterKeyJobError;
-  e.name = code === OPENROUTER_KEY_REJECTED_CODE ? 'OpenRouterKeyRejectedError' : 'OpenRouterKeyUnavailableError';
+  const e = permanentError(openRouterKeyFailureMessage(code)) as OpenRouterKeyJobError;
+  e.name = KEY_FAILURE_NAMES[code];
   e.code = code;
   return e;
 }
@@ -74,7 +79,8 @@ function keyFailure(code: OpenRouterKeyFailureCode): OpenRouterKeyJobError {
 /** The workspace key-related reason a job failed, if any (for user-visible failure reasons). */
 export function openRouterKeyFailureCode(e: unknown): OpenRouterKeyFailureCode | undefined {
   const code = e instanceof Error ? (e as Partial<OpenRouterKeyJobError>).code : undefined;
-  return code === OPENROUTER_KEY_REJECTED_CODE || code === OPENROUTER_KEY_UNAVAILABLE_CODE ? code : undefined;
+  const parsed = openRouterKeyFailureCodeSchema.safeParse(code);
+  return parsed.success ? parsed.data : undefined;
 }
 
 export function isOpenRouterKeyRejectedError(e: unknown): boolean {
@@ -88,8 +94,10 @@ async function askWorker(workspaceId: string): Promise<WorkerAnswer> {
     { attempts: 3, timeoutMs: 10_000, baseDelayMs: 500, label: 'internal ai-key/resolve' }
   );
   if (res.status === 409) {
-    // A key is on file but the Worker cannot decrypt it: fail the work, never use the platform key.
-    throw keyFailure(OPENROUTER_KEY_UNAVAILABLE_CODE);
+    // A key is on file but the Worker cannot decrypt it, or (Paper Cloud) the workspace has no key:
+    // fail the work, never use the platform key.
+    const j = (await res.json().catch(() => null)) as { code?: unknown } | null;
+    throw keyFailure(j?.code === OPENROUTER_KEY_REQUIRED_CODE ? OPENROUTER_KEY_REQUIRED_CODE : OPENROUTER_KEY_UNAVAILABLE_CODE);
   }
   if (!res.ok) {
     // Includes 404 from a Worker that predates this route (deploy the Worker first): retry later.

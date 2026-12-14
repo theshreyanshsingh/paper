@@ -13,15 +13,34 @@ export const OPENROUTER_KEY_REJECTED_MESSAGE =
 export const OPENROUTER_KEY_UNAVAILABLE_MESSAGE =
   "This workspace's OpenRouter key can't be used right now: the server can't decrypt it. Ask your Paper administrator to check PAPER_BYOK_ENCRYPTION_KEY, or remove and re-add the key in Settings → AI settings.";
 
+/**
+ * Paper Cloud (`PAPER_BILLING_REQUIRED` on): AI runs only on the workspace's own key, and this
+ * workspace has none, so nothing falls back to the platform key.
+ */
+export const OPENROUTER_KEY_REQUIRED_MESSAGE =
+  "Paper Cloud runs AI on your workspace's own OpenRouter key, and this workspace doesn't have one yet. A workspace owner or admin can add it in Settings → AI settings.";
+
 /** Machine-readable codes carried on wire events, job failures and recording failure reasons. */
 export const OPENROUTER_KEY_REJECTED_CODE = 'openrouter_key_rejected';
 export const OPENROUTER_KEY_UNAVAILABLE_CODE = 'openrouter_key_unavailable';
+export const OPENROUTER_KEY_REQUIRED_CODE = 'openrouter_key_required';
 
-export const openRouterKeyFailureCodeSchema = z.enum([OPENROUTER_KEY_REJECTED_CODE, OPENROUTER_KEY_UNAVAILABLE_CODE]);
+export const openRouterKeyFailureCodeSchema = z.enum([
+  OPENROUTER_KEY_REJECTED_CODE,
+  OPENROUTER_KEY_UNAVAILABLE_CODE,
+  OPENROUTER_KEY_REQUIRED_CODE,
+]);
 export type OpenRouterKeyFailureCode = z.infer<typeof openRouterKeyFailureCodeSchema>;
 
 export function openRouterKeyFailureMessage(code: OpenRouterKeyFailureCode): string {
-  return code === OPENROUTER_KEY_REJECTED_CODE ? OPENROUTER_KEY_REJECTED_MESSAGE : OPENROUTER_KEY_UNAVAILABLE_MESSAGE;
+  if (code === OPENROUTER_KEY_REJECTED_CODE) return OPENROUTER_KEY_REJECTED_MESSAGE;
+  if (code === OPENROUTER_KEY_REQUIRED_CODE) return OPENROUTER_KEY_REQUIRED_MESSAGE;
+  return OPENROUTER_KEY_UNAVAILABLE_MESSAGE;
+}
+
+/** Settings → AI settings for a workspace (where owners and admins add the OpenRouter key). */
+export function workspaceAiSettingsPath(workspaceId: string): string {
+  return `/w/${encodeURIComponent(workspaceId)}/settings?section=ai`;
 }
 
 /**
@@ -57,6 +76,8 @@ export const workspaceAiKeyStatusSchema = z.object({
   verifiedAt: z.number().int().nullable(),
   /** Workspace owners and admins only. */
   canEdit: z.boolean(),
+  /** Paper Cloud: AI runs only on the workspace's own key (no platform-key fallback). */
+  required: z.boolean().default(false),
 });
 export type WorkspaceAiKeyStatus = z.infer<typeof workspaceAiKeyStatusSchema>;
 

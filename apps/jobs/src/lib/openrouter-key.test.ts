@@ -78,6 +78,14 @@ describe('resolveOpenRouterCredential', () => {
     expect((err as Error).message).toBe(OPENROUTER_KEY_UNAVAILABLE_MESSAGE);
   });
 
+  it('Paper Cloud: a workspace without its own key fails with the add-your-key message, not the platform key', async () => {
+    worker = () => Response.json({ error: 'x', code: 'openrouter_key_required' }, { status: 409 });
+    const err = await resolveOpenRouterCredential('ws_cloud').catch((e: unknown) => e);
+    expect(isPermanentError(err)).toBe(true);
+    expect(openRouterKeyFailureCode(err)).toBe('openrouter_key_required');
+    expect((err as Error).message).toContain('Settings → AI settings');
+  });
+
   it('never falls back when the Worker cannot answer: retryable failure, nothing cached', async () => {
     worker = () => new Response('down', { status: 503, headers: { 'Retry-After': '0' } });
     const err = await resolveOpenRouterCredential('ws_byok').catch((e: unknown) => e);
