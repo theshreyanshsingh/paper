@@ -439,8 +439,9 @@ async function pipeAgentTurnToSse(
    */
   const key = await resolveOpenRouterKey(c.env, params.workspaceId);
   if (!key.ok) {
-    // 409 (workspace key unreadable) reaches the user through the web proxy; 503 = platform key missing.
-    return c.json({ error: key.message }, openRouterKeyFailureStatus(key));
+    // 409 (workspace key required or unreadable) reaches the user through the web proxy; 503 =
+    // platform key missing. `code` tells the client this is not "thread already running" (also 409).
+    return c.json({ error: key.message, code: key.code }, openRouterKeyFailureStatus(key));
   }
   const db = c.env.DB!;
 

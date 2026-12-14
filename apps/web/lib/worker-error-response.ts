@@ -56,14 +56,21 @@ export async function workerHttpErrorResponse(
   const text = await res.text().catch(() => '');
   if (res.status >= 400 && res.status < 500) {
     let msg: string | null = null;
+    let code: string | null = null;
     try {
-      const j = JSON.parse(text) as { error?: unknown } | null;
+      const j = JSON.parse(text) as { error?: unknown; code?: unknown } | null;
       if (j && typeof j.error === 'string' && j.error.length <= 300) msg = j.error;
+      // Machine-readable reason (e.g. `openrouter_key_required`): lets clients tell apart errors
+      // that share a status code.
+      if (j && typeof j.code === 'string' && /^[a-z0-9_]{1,64}$/.test(j.code)) code = j.code;
     } catch {
       /* not JSON */
     }
     if (!msg) console.error('[worker]', fallbackMessage, res.status, text.slice(0, 2048));
-    return NextResponse.json({ ...extra, error: msg ?? fallbackMessage }, { status: res.status });
+    return NextResponse.json(
+      { ...extra, error: msg ?? fallbackMessage, ...(code ? { code } : {}) },
+      { status: res.status }
+    );
   }
   return workerErrorResponse(
     new Error(`Worker request failed (${res.status}): ${text.slice(0, 2048)}`),

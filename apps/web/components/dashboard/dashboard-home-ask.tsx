@@ -2693,15 +2693,19 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         router.replace(dashboardThreadHref(nextThread, workspaceIdForBody), { scroll: false });
       }
       if (!res.ok) {
-        if (res.status === 409) {
+        const msg = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown } | null;
+        const errText = msg && typeof msg.error === 'string' ? msg.error : '';
+        const code = msg && typeof msg.code === 'string' ? msg.code : '';
+        if (res.status === 409 && !code) {
           // The thread is still answering an earlier message (another tab, or a reply that kept
           // running after navigating away). Give the text back so it can be resent.
           setDraft((d) => d || draftText);
           throw new Error(THREAD_BUSY_MESSAGE);
         }
-        const msg = await res.json().catch(() => null);
-        const errText =
-          msg && typeof msg === 'object' && 'error' in msg ? String((msg as { error: unknown }).error) : '';
+        if (code === 'openrouter_key_required' || code === 'openrouter_key_unavailable') {
+          // Nothing was sent: keep the message so it can be resent once the key is added.
+          setDraft((d) => d || draftText);
+        }
         throw new Error(errText || `${res.status}`);
       }
       if (!res.body) throw new Error('No response stream');

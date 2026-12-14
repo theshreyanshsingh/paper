@@ -1481,6 +1481,14 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
   if (!rec.r2_prefix) {
     return c.json({ error: 'Recording has no media prefix' }, 400);
   }
+  // Regenerate deletes the transcript, summary and translations before the job runs. When the job
+  // cannot get an OpenRouter key (Paper Cloud workspace without one, or a key that can't be read),
+  // refuse now instead of wiping a recording the job will then fail on. A missing platform key in
+  // the Worker is not checked: on self-host the jobs process has its own.
+  const key = await resolveOpenRouterKey(c.env, b.workspaceId);
+  if (!key.ok && key.code !== 'platform_key_missing') {
+    return c.json({ error: key.message, code: key.code }, 409);
+  }
   const now = Math.floor(Date.now() / 1000);
   const resetStmts: D1PreparedStatement[] = [];
   if (rec.status === 'uploading') {

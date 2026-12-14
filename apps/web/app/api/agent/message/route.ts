@@ -167,7 +167,14 @@ export async function POST(req: Request) {
   }
 
   if (!streamRes.ok) {
-    return await workerHttpErrorResponse(streamRes, 'Agent request failed', { threadId });
+    const errRes = await workerHttpErrorResponse(streamRes, 'Agent request failed', { threadId });
+    if (threadId) {
+      // The thread may have just been created for this message: hand its id back so a retry
+      // reuses it instead of creating another empty conversation.
+      errRes.headers.set('X-Paper-Agent-Thread-Id', threadId);
+      errRes.headers.set('X-Paper-Agent-Workspace-Id', workspaceId);
+    }
+    return errRes;
   }
 
   const headersOut = new Headers({

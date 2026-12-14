@@ -183,6 +183,23 @@ describe('Paper Cloud (PAPER_BILLING_REQUIRED): every workspace brings its own k
     expect(await resolveOpenRouterKey(env, 'ws_1')).toMatchObject({ ok: true, credential: { source: 'workspace' } });
   });
 
+  it('refuses Regenerate without a key, before wiping the transcript', async () => {
+    env = { ...env, PAPER_BILLING_REQUIRED: 'true' } as PaperBindings;
+    await run(
+      `INSERT INTO recordings (id, workspace_id, user_id, title, capture_mode, status, r2_prefix, expected_parts, created_at, updated_at, ai_summary_markdown)
+       VALUES ('rec_regen', 'ws_1', 'u_owner', 'Standup', 'audio', 'ready', 'recordings/rec_regen', 1, ?1, ?1, '## General summary\nWe shipped.')`,
+      T0
+    );
+    const res = await call('/recording/requeue-stt', { webUserId: 'web_owner', workspaceId: 'ws_1', recordingId: 'rec_regen' });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'openrouter_key_required' });
+    const row = await db
+      .prepare('SELECT status, ai_summary_markdown FROM recordings WHERE id = ?1')
+      .bind('rec_regen')
+      .first<{ status: string; ai_summary_markdown: string | null }>();
+    expect(row).toEqual({ status: 'ready', ai_summary_markdown: '## General summary\nWe shipped.' });
+  });
+
   it('tells the settings page the key is required', async () => {
     env = { ...env, PAPER_BILLING_REQUIRED: 'true' } as PaperBindings;
     const res = await call('/workspace/ai-key/status', { webUserId: 'web_owner', workspaceId: 'ws_1' });
@@ -390,7 +407,7 @@ describe('AI calls bill the workspace key', () => {
     env = { ...env, PAPER_BYOK_ENCRYPTION_KEY: undefined } as PaperBindings;
     const res = await call(`/agent/threads/${threadId}/messages`, { webUserId: 'web_owner', workspaceId: 'ws_1', text: 'Hi again' });
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: OPENROUTER_KEY_UNAVAILABLE_MESSAGE });
+    expect(await res.json()).toEqual({ error: OPENROUTER_KEY_UNAVAILABLE_MESSAGE, code: 'openrouter_key_unavailable' });
     expect(calls).toHaveLength(0);
   });
 
