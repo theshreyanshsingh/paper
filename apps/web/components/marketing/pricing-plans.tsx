@@ -55,8 +55,8 @@ export function PricingPlans() {
                   {v === 'monthly' ? 'Monthly' : 'Yearly'}
                   {v === 'yearly' ? (
                     <span
-                      className={`rounded border px-1 py-px text-[11px] font-semibold leading-4 transition ${
-                        on ? 'border-white/50 text-white' : 'border-neutral-900 text-neutral-900'
+                      className={`rounded px-1 py-px text-[11px] font-semibold leading-4 transition ${
+                        on ? 'bg-white text-neutral-900' : 'bg-neutral-900 text-white'
                       }`}
                     >
                       Save {cloudYearlySavingsPercent}%
