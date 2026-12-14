@@ -1,21 +1,22 @@
+import { parseBillingIntervalParam } from '@paper/shared';
 import { auth } from '@/auth';
+import { isBillingEnabled } from '@/lib/billing/config';
 import { workerStatusFromError } from '@/lib/worker-error-response';
 import { fetchKnowledgeDocuments, fetchUserPreferences } from '@/lib/workspace-api';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
+import { WorkspaceBillingSection } from './workspace-billing-section';
 import { WorkspaceSettingsClient } from './workspace-settings-client';
-
-/** Sections reachable by `?section=` (validated here: the client module's exports are client-only). */
-const LINKABLE_SECTIONS = ['recording-privacy', 'ai', 'notifications'] as const;
 
 type Props = {
   params: Promise<{ workspaceId: string }>;
-  searchParams: Promise<{ section?: string | string[] }>;
+  /** `?section=<id>` opens that settings section (e.g. `billing`). */
+  searchParams: Promise<{ section?: string | string[]; plan?: string | string[] }>;
 };
 
 export default async function WorkspaceSettingsPage({ params, searchParams }: Props) {
   const { workspaceId } = await params;
-  const { section } = await searchParams;
+  const { section, plan } = await searchParams;
   const session = await auth();
   const email = session?.user?.email;
   if (!session?.user?.id || !email) {
@@ -61,7 +62,16 @@ export default async function WorkspaceSettingsPage({ params, searchParams }: Pr
       initialParticipantEmailsEnabled={prefs.participantEmailsEnabled !== false}
       initialWeeklyDigestEnabled={prefs.weeklyDigestEnabled !== false}
       initialTimezone={prefs.timezone ?? null}
-      initialSection={LINKABLE_SECTIONS.find((s) => s === section)}
+      initialSection={typeof section === 'string' ? section : undefined}
+      billingPanel={
+        isBillingEnabled() ? (
+          <WorkspaceBillingSection
+            workspaceId={workspaceId}
+            webUserId={session.user.id}
+            preferredPlan={parseBillingIntervalParam(plan)}
+          />
+        ) : undefined
+      }
     />
   );
 }

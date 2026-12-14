@@ -127,6 +127,7 @@ For deeper detail (OAuth redirect URLs, R2 S3 keys, mail), use **[`docs/self-hos
 - `docs/docker.md` — Compose services and profiles.
 - `docs/extension.md` — Build and load the Chrome extension.
 - `docs/openrouter.md` — OpenRouter API key and headers.
+- `docs/billing.md` — Paper Cloud billing with Stripe (optional; self-hosted installs leave it off).
 - `docs/api/streaming.md` — SSE and WebSocket.
 - `docs/rag/vectors.md` — Retrieval and pgvector.
 - `docs/agents/meeting-copilot.md` — Agent bootstrap and barge-in.

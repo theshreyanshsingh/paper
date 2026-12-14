@@ -53,4 +53,9 @@ export type PaperBindings = {
   OPENROUTER_APP_URL?: string;
   /** Tavily API key for dashboard agent `paper_web_search` (optional; missing key returns a clear tool message). */
   TAVILY_API_KEY?: string;
+  /**
+   * Paper Cloud billing enforcement (docs/billing.md). `true`/`1` blocks new recordings and uploads for
+   * workspaces without an active or trialing subscription. Unset (default): nothing is blocked.
+   */
+  PAPER_BILLING_REQUIRED?: string;
 };

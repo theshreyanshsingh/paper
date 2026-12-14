@@ -49,12 +49,15 @@ import type { PaperBindings } from '../types';
 import { agentInternalRoutes } from './agent-internal';
 import { workspaceAiKeyRoutes } from './workspace-ai-key';
 import { weeklyDigestInternalRoutes } from './weekly-digest-internal';
+import { billingInternalRoutes } from './billing-internal';
+import { billingBlockForNewContent } from '../lib/workspace-billing';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
 
 app.route('/agent', agentInternalRoutes);
 app.route('/workspace/ai-key', workspaceAiKeyRoutes);
 app.route('/weekly-digest', weeklyDigestInternalRoutes);
+app.route('/billing', billingInternalRoutes);
 
 /** `waitUntil` when the runtime provides it (Hono's getter throws in tests); otherwise fire-and-forget. */
 function runInBackground(c: Context<{ Bindings: PaperBindings }>, p: Promise<unknown>): void {
@@ -2659,6 +2662,10 @@ app.post('/workspace/knowledge-upload', requireInternal, async (c) => {
   const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
   if (!mem) {
     return c.json({ error: 'Forbidden' }, 403);
+  }
+  const billingBlock = await billingBlockForNewContent(c.env, b.workspaceId, 'upload');
+  if (billingBlock) {
+    return c.json(billingBlock, 402);
   }
   const allowed =
     /^application\/pdf$/i.test(b.contentType) ||

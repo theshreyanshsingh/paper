@@ -8,6 +8,7 @@ import { hasWritableR2Storage, putR2Object } from '../lib/r2-put';
 import { readBodyWithLimit } from '../lib/read-body-limited';
 import { transcribeWebmChunkWithOpenRouter } from '../lib/openrouter-tab-stt-chunk';
 import { isOpenRouterKeyRejectedError, resolveOpenRouterKey } from '../lib/workspace-ai-key';
+import { billingBlockForNewContent } from '../lib/workspace-billing';
 import type { PaperBindings } from '../types';
 
 function getExecutionContext(c: Context): ExecutionContext | undefined {
@@ -126,6 +127,11 @@ app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => 
   }
   const ext = c.get('ext');
   const workspaceId = c.req.param('ws');
+  // Paper Cloud: only with PAPER_BILLING_REQUIRED on. Parts of recordings already started still upload.
+  const billingBlock = await billingBlockForNewContent(c.env, workspaceId, 'recording');
+  if (billingBlock) {
+    return c.json(billingBlock, 402);
+  }
   let raw: unknown;
   try {
     raw = await c.req.json();

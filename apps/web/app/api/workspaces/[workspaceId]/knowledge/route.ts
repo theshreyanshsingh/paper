@@ -1,3 +1,4 @@
+import { workspaceBillingSettingsPath } from '@paper/shared';
 import { auth } from '@/auth';
 import { fetchKnowledgeDocuments, uploadKnowledgeDocument } from '@/lib/workspace-api';
 import { NextResponse } from 'next/server';
@@ -57,6 +58,16 @@ export async function POST(req: Request, { params }: Ctx): Promise<NextResponse>
   } catch (error) {
     if (workerStatusFromError(error) === 400) {
       return NextResponse.json({ error: 'Unsupported or invalid file' }, { status: 400 });
+    }
+    if (workerStatusFromError(error) === 402) {
+      // Paper Cloud enforcement (PAPER_BILLING_REQUIRED): this workspace has no active subscription.
+      return NextResponse.json(
+        {
+          error: 'Uploads are paused until this workspace has an active Paper Cloud subscription.',
+          billingUrl: workspaceBillingSettingsPath(workspaceId),
+        },
+        { status: 402 }
+      );
     }
     return workerErrorResponse(error, 'Upload failed');
   }
