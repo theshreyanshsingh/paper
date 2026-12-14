@@ -18,7 +18,13 @@ The loadable output is `apps/extension/dist/` (Vite places `app/popup/index.html
 
 ## Look and feel (marketing parity)
 
-The UI (popup HTML bundle + in-page inject) uses the same **light** direction as `apps/web` marketing: **Instrument Sans** / **Instrument Serif** (Google Fonts), white surface, neutral borders, and step **kicker** pills similar to `lib/marketing.ts`. Shared color names live in `packages/shared` as `paperBranding` / `paperUiCopy`. Styles: `apps/extension/app/popup/popup.css`. The manifest sets `content_security_policy` so extension pages can load fonts from `fonts.googleapis.com` / `fonts.gstatic.com`.
+The UI (in-page panel, the stand-alone fallback window, the unsupported-tab card and the "Enable microphone" frame) follows the `apps/web` marketing theme: paper background `#fafaf7`, white cards with a 1px `#e5e5e5` border and 16px radius, ink `#171717` with `#525252` / `#737373` for secondary text, no shadows and no accent colors (strong buttons get a 2px ink border), and hand-drawn ink icons ported as static paths from `apps/web/components/marketing/doodles.tsx` (`src/lib/doodles.ts`). Styles: `apps/extension/app/popup/popup.css`.
+
+**Font:** Space Grotesk (latin subset, variable weight), bundled in `apps/extension/font/` with its SIL Open Font License (`font/OFL.txt`, also copied into `dist/font/`). The bytes are inlined into the bundles and registered with the FontFace API under a private family name (`src/lib/paper-font.ts`), so nothing is fetched from Google and a page's CSP cannot block it. The manifest CSP for extension pages is `style-src 'self'; font-src 'self'` (no third-party origins).
+
+**Isolation from the host page:** the panel lives in a shadow root on a custom element (`<paper-ext-panel>`); the host's inline style starts with `all: initial !important` and every property it needs is set with `!important`, sizes are in px (never `rem`), and the font family name is private. Page CSS cannot reach the panel and the panel's CSS cannot leak out. The unsupported-tab card (`src/background/tab-notice.ts`) is isolated the same way.
+
+**Recording indicator:** inside the panel the recording dot is ink, like the site's hero drawing. The toolbar `REC` badge stays red: it sits in Chrome's toolbar, outside the panel, and is the one signal visible from every tab that a recording is running.
 
 ## Install in Chrome
 
