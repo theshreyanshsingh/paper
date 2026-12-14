@@ -38,30 +38,61 @@ export async function listObjectKeysForPrefix(prefix: string): Promise<string[] 
   const c = buildAwsClientFromEnv();
   if ('error' in c) return c;
   const p = prefix.replace(/\/?$/, '/');
-  const q = new URLSearchParams({ 'list-type': '2', prefix: p, 'max-keys': '1000' });
-  const url = `${r2S3Base(c.accountId)}/${encodeURIComponent(c.bucket)}?${q.toString()}`;
-  const res = await c.client.fetch(url, { method: 'GET' });
-  if (!res.ok) {
-    return { error: `R2 list failed ${res.status}: ${(await res.text()).slice(0, 200)}` };
-  }
-  const xml = await res.text();
   const keys: string[] = [];
-  for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) {
-    if (m[1]) keys.push(m[1]);
+  let token: string | undefined;
+  for (let page = 0; page < 50; page++) {
+    const q = new URLSearchParams({ 'list-type': '2', prefix: p, 'max-keys': '1000' });
+    if (token) q.set('continuation-token', token);
+    const url = `${r2S3Base(c.accountId)}/${encodeURIComponent(c.bucket)}?${q.toString()}`;
+    const res = await c.client.fetch(url, { method: 'GET', signal: AbortSignal.timeout(30_000) }).catch((e: unknown) => e as Error);
+    if (res instanceof Error) {
+      return { error: `R2 list failed: ${res.message}` };
+    }
+    if (!res.ok) {
+      return { error: `R2 list failed ${res.status}: ${(await res.text()).slice(0, 200)}` };
+    }
+    const xml = await res.text();
+    for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) {
+      if (m[1]) keys.push(decodeXmlEntities(m[1]));
+    }
+    const truncated = /<IsTruncated>true<\/IsTruncated>/.test(xml);
+    const next = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/)?.[1];
+    if (!truncated || !next) break;
+    token = decodeXmlEntities(next);
   }
   keys.sort();
   return keys;
 }
 
-export async function getObjectBytes(key: string): Promise<Buffer | { error: string }> {
+function decodeXmlEntities(s: string): string {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+export async function getObjectBytes(key: string): Promise<Buffer | { error: string; status?: number }> {
   const c = buildAwsClientFromEnv();
   if ('error' in c) return c;
   const path = encodeKeyForUrl(key);
   const url = `${r2S3Base(c.accountId)}/${encodeURIComponent(c.bucket)}/${path}`;
-  const res = await c.client.fetch(url, { method: 'GET' });
-  if (!res.ok) {
-    return { error: `R2 get ${key} ${res.status}: ${(await res.text()).slice(0, 200)}` };
+  let lastErr = '';
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await c.client.fetch(url, { method: 'GET', signal: AbortSignal.timeout(60_000) });
+      if (res.ok) {
+        return Buffer.from(await res.arrayBuffer());
+      }
+      lastErr = `R2 get ${key} ${res.status}: ${(await res.text()).slice(0, 200)}`;
+      if (res.status < 500 && res.status !== 429) {
+        return { error: lastErr, status: res.status };
+      }
+    } catch (e) {
+      lastErr = `R2 get ${key}: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    await new Promise((r) => setTimeout(r, 500 * attempt));
   }
-  const ab = await res.arrayBuffer();
-  return Buffer.from(ab);
+  return { error: lastErr };
 }

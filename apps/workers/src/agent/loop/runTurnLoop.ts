@@ -3,6 +3,7 @@ import {
   DEFAULT_MAX_AGENT_DEPTH,
   DEFAULT_MAX_AGENT_TURNS,
   DEEP_RESEARCH_MAX_MODEL_TURNS,
+  MAX_DELEGATIONS_PER_RUN,
   MAX_TOOL_OUTPUT_CHARS,
   type AgentExecutionContext,
 } from '../context';
@@ -28,10 +29,13 @@ import {
   finalizeToolsFromAccumulator,
   mergeToolPieces,
   parseOpenAiSseBody,
+  sanitizeToolCallArguments,
 } from './openrouter';
 import type { AccumulatedAssistantToolCall } from './openrouter';
 import type { PaperBindings } from '../../types';
 import { getOpenRouterJsonHeaders } from '../../lib/openrouter-client';
+import { fetchWithRetry } from '../fetch-retry';
+import { parseContentJson } from '../history-repair';
 
 /** First https URL after the Tavily citation block (full tool body, before wire truncation). */
 function firstCitationUrlFromWebSearchResult(full: string): string | undefined {
@@ -58,6 +62,8 @@ function previewForWireToolResult(toolName: string, rawResult: string): string {
 }
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+/** Max wait for OpenRouter response headers (stream body has its own idle watchdog). */
+const OPENROUTER_CONNECT_TIMEOUT_MS = 45_000;
 const DELEGATE_SUB_TURNS = 4;
 /** Batch streamed assistant tokens — kept small for snappy UI now that flushes are D1-free. */
 const ASSISTANT_DELTA_FLUSH_CHARS = 384;
@@ -188,12 +194,15 @@ async function invokeModelStream(params: {
     body.tools = params.tools;
     body.tool_choice = 'auto';
   }
-  return fetch(OPENROUTER_URL, {
-    method: 'POST',
-    headers: getOpenRouterJsonHeaders(params.env, params.apiKey),
-    body: JSON.stringify(body),
-    signal: params.signal,
-  });
+  return fetchWithRetry(
+    OPENROUTER_URL,
+    {
+      method: 'POST',
+      headers: getOpenRouterJsonHeaders(params.env, params.apiKey),
+      body: JSON.stringify(body),
+    },
+    { signal: params.signal, headersTimeoutMs: OPENROUTER_CONNECT_TIMEOUT_MS, maxRetries: 2 }
+  );
 }
 
 async function readLastAssistantText(db: PaperBindings['DB'], threadId: string): Promise<string | null> {
@@ -205,8 +214,8 @@ async function readLastAssistantText(db: PaperBindings['DB'], threadId: string):
     .bind(threadId)
     .first<{ content_json: string }>();
   if (!row) return null;
-  const j = JSON.parse(row.content_json) as { text?: string };
-  return typeof j.text === 'string' ? j.text : null;
+  const j = parseContentJson(row.content_json);
+  return j && typeof j.text === 'string' ? j.text : null;
 }
 
 export type RunAgentTurnLoopOpts = {
@@ -258,10 +267,19 @@ export async function runAgentTurnLoop(
     }, SSE_HEARTBEAT_TICK_MS);
   }
 
+  /** Root run owns the budget; delegate children share the same object via `...opts.ctx`. */
+  const delegationBudget =
+    opts.ctx.delegationBudget ?? (opts.ctx.delegationBudget = { remaining: MAX_DELEGATIONS_PER_RUN });
+  const canDelegate = opts.ctx.depth + 1 < DEFAULT_MAX_AGENT_DEPTH;
+
   const runDelegated = async (task: string): Promise<string> => {
-    if (opts.ctx.depth >= DEFAULT_MAX_AGENT_DEPTH) {
+    if (!canDelegate) {
       return 'paper_delegate refused: maximum delegate depth.';
     }
+    if (delegationBudget.remaining <= 0) {
+      return 'paper_delegate refused: delegation budget for this run is exhausted. Continue without delegating.';
+    }
+    delegationBudget.remaining -= 1;
     const t0 = nowSec();
     const childId = await createAgentThread(
       opts.ctx.db,
@@ -282,24 +300,34 @@ export async function runAgentTurnLoop(
       // Sub-agents run inside the parent's request lifetime; they don't get their own waitUntil.
       waitUntil: undefined,
     };
-    const sub = await runAgentTurnLoop({
-      ctx: childCtx,
-      sseWriter: null,
-      maxTurnOverrides: DELEGATE_SUB_TURNS,
-    });
-    const fin = (await readLastAssistantText(opts.ctx.db, childId)) ?? '';
-    await setThreadStatus(
-      opts.ctx.db,
-      childId,
-      sub.ok ? 'completed' : 'interrupted',
-      sub.error ?? null,
-      nowSec()
-    );
+    let sub: Awaited<ReturnType<typeof runAgentTurnLoop>>;
+    try {
+      sub = await runAgentTurnLoop({
+        ctx: childCtx,
+        sseWriter: null,
+        maxTurnOverrides: DELEGATE_SUB_TURNS,
+      });
+    } catch (err) {
+      sub = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    const fin = (await readLastAssistantText(opts.ctx.db, childId).catch(() => null)) ?? '';
+    try {
+      await setThreadStatus(
+        opts.ctx.db,
+        childId,
+        sub.ok ? 'completed' : 'interrupted',
+        sub.error ?? null,
+        nowSec()
+      );
+    } catch (err) {
+      console.error('[agent-delegate] status update failed', err);
+    }
     return trimOut(fin || (sub.error ? `Sub-agent error: ${sub.error}` : '(no output)'));
   };
 
   const tools = buildAgentTools({
     runDelegate: runDelegated,
+    enableDelegate: canDelegate,
     enableWebSearch: opts.ctx.clientContext?.deepResearch === true,
   });
 
@@ -458,6 +486,9 @@ export async function runAgentTurnLoop(
       }
 
       let accText = '';
+      /** Last non-empty `finish_reason` seen; absent at end-of-stream ⇒ truncated / interrupted. */
+      let finishReason: string | undefined;
+      let streamErrorMsg: string | undefined;
       const toolPieces = new Map<number, { id: string; name: string; arguments: string }>();
       let deltaBuf = '';
       let lastDeltaFlushAt = Date.now();
@@ -473,7 +504,18 @@ export async function runAgentTurnLoop(
       try {
         for await (const part of parseOpenAiSseBody(resp.body)) {
           if ('doneMarker' in part) continue;
-          const { deltaText, deltaToolPieces } = extractDelta(part.json);
+          if (part.json.error != null) {
+            const e = part.json.error as { message?: unknown } | string;
+            streamErrorMsg =
+              typeof e === 'string'
+                ? e
+                : typeof e?.message === 'string'
+                  ? e.message
+                  : JSON.stringify(part.json.error).slice(0, 900);
+            break;
+          }
+          const { deltaText, deltaToolPieces, finishReason: fr } = extractDelta(part.json);
+          if (fr) finishReason = fr;
           if (deltaText) {
             accText += deltaText;
             lastPreview = (lastPreview + deltaText).slice(-280);
@@ -493,13 +535,26 @@ export async function runAgentTurnLoop(
         const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
         await emitInterrupted(true, msg);
         await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', msg, nowSec());
-        return { ok: false, recoverable: true };
+        return { ok: false, recoverable: true, error: msg };
+      }
+
+      if (streamErrorMsg != null || !finishReason || finishReason === 'error') {
+        const msg =
+          streamErrorMsg != null
+            ? `openrouter_stream_error: ${streamErrorMsg}`
+            : finishReason === 'error'
+              ? 'openrouter_stream_error: finish_reason=error'
+              : 'openrouter_stream_truncated: stream ended without finish_reason';
+        await emit({ kind: 'error', code: 'openrouter_stream', message: msg.slice(0, 2048) });
+        await emitInterrupted(true, 'openrouter');
+        await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', msg.slice(0, 900), nowSec());
+        return { ok: false, recoverable: true, error: msg };
       }
 
       const toolCallsResolved = finalizeToolsFromAccumulator(toolPieces);
 
       if (toolCallsResolved.length > 0) {
-        const asTools = toolCallsResolved as AccumulatedAssistantToolCall[];
+        const asTools = sanitizeToolCallArguments(toolCallsResolved as AccumulatedAssistantToolCall[]);
         for (const tc of asTools) {
           const tn = tc.function?.name ?? 'unknown';
           if (tn === 'paper_web_search') {
@@ -570,8 +625,16 @@ export async function runAgentTurnLoop(
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    await emitInterrupted(true, msg);
-    await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', msg, nowSec());
+    try {
+      await emitInterrupted(true, msg);
+    } catch (emitErr) {
+      console.error('[agent-loop] emit interrupted failed', emitErr);
+    }
+    try {
+      await setThreadStatus(opts.ctx.db, opts.ctx.threadId, 'interrupted', msg.slice(0, 900), nowSec());
+    } catch (statusErr) {
+      console.error('[agent-loop] status update failed', statusErr);
+    }
     return { ok: false, recoverable: true, error: msg };
   } finally {
     if (heartbeatTimer) {

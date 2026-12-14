@@ -1,59 +1,73 @@
-import Image from 'next/image';
+import type { ReactNode } from 'react';
 import { MotionSection } from '@/components/marketing/motion-section';
-import { mktContainer, mktKickerPill, mktSerifTitle } from '@/lib/marketing';
+import { mktKickerPill, mktSectionTitle, mktWide } from '@/lib/marketing';
 
 type Props = {
   kicker: string;
+  /** First line of the heading (dark). */
   title: string;
+  /** Second line of the heading (muted). */
+  subtitle?: string;
   body: string;
+  /** Short supporting points shown under the body. */
+  points?: readonly string[];
   align: 'left' | 'right';
-  /** Public path under `/public`, e.g. `/marketing/landing-features/1.png` */
-  imageSrc: string;
-  imageAlt: string;
-  imagePriority?: boolean;
-  /**
-   * Some screenshots include large top margins in the PNG; raising reframes crop so UI sits higher in the frame.
-   */
-  imageRaise?: boolean;
+  /** Custom illustration shown next to the copy. */
+  graphic: ReactNode;
+  id?: string;
 };
 
 export function FeatureSpotlight({
   kicker,
   title,
+  subtitle,
   body,
+  points,
   align,
-  imageSrc,
-  imageAlt,
-  imagePriority,
-  imageRaise,
+  graphic,
+  id,
 }: Props) {
-  const imageClasses = imageRaise
-    ? 'origin-top object-cover object-[center_36%] scale-[1.15] -translate-y-[11%]'
-    : 'object-cover object-[center_10%]';
-
   return (
-    <MotionSection className="bg-white">
+    <MotionSection className="bg-white" id={id}>
       <div
-        className={`${mktContainer} flex flex-col gap-5 py-10 sm:gap-6 sm:py-12 md:flex-row md:items-start md:gap-8 md:py-14 lg:gap-10 ${
+        className={`${mktWide} flex flex-col gap-8 py-14 sm:py-20 md:flex-row md:items-center md:gap-12 lg:gap-16 ${
           align === 'right' ? 'md:flex-row-reverse' : ''
         }`}
       >
-        <div className="min-w-0 shrink-0 md:w-[min(100%,26rem)] lg:w-[min(100%,28rem)]">
+        <div className="min-w-0 md:w-[42%]">
           <p className={mktKickerPill}>{kicker}</p>
-          <h2 className={`${mktSerifTitle} text-2xl sm:text-3xl`}>{title}</h2>
-          <p className="mt-3 font-sans text-sm leading-relaxed text-neutral-800 sm:mt-4">{body}</p>
+          <h2 className={mktSectionTitle}>
+            {title}
+            {subtitle ? (
+              <>
+                <br />
+                <span className="text-neutral-500">{subtitle}</span>
+              </>
+            ) : null}
+          </h2>
+          <p className="mt-5 font-sans text-base leading-relaxed text-neutral-600">{body}</p>
+          {points && points.length > 0 ? (
+            <ul className="mt-6 space-y-2.5">
+              {points.map((p) => (
+                <li key={p} className="flex items-start gap-2.5 font-sans text-sm leading-relaxed text-neutral-800">
+                  <svg
+                    aria-hidden
+                    viewBox="0 0 20 20"
+                    className="mt-0.5 h-4 w-4 shrink-0 text-neutral-900"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                  >
+                    <path d="m5 10.5 3.2 3L15 7" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span>{p}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
         <div className="min-w-0 flex-1">
-          <div className="relative aspect-[16/10] w-full overflow-hidden rounded-2xl border border-neutral-300 bg-neutral-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)] sm:aspect-[16/9] sm:rounded-3xl">
-            <Image
-              src={imageSrc}
-              alt={imageAlt}
-              fill
-              sizes="(max-width: 640px) 100vw, (max-width: 1024px) 92vw, 640px"
-              className={imageClasses}
-              priority={imagePriority}
-            />
-          </div>
+          <div className="rounded-[1.5rem] border border-neutral-200 bg-neutral-50 p-3 sm:p-5">{graphic}</div>
         </div>
       </div>
     </MotionSection>

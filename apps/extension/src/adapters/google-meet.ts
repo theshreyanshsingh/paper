@@ -18,7 +18,7 @@ export function mountGoogleMeet(): void {
   root.style.fontSize = '12px';
   root.style.border = '1px solid #e5e5e5';
   root.style.borderRadius = '8px';
-  root.style.boxShadow = '0 1px 2px rgba(0,0,0,0.04)';
+  root.style.boxShadow = 'none';
   root.textContent = 'Paper: ready (workspace capture hooks next)';
   if (!document.getElementById('paper-panel-root')) {
     document.body.appendChild(root);

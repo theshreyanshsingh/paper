@@ -4,6 +4,13 @@ import { MAX_TOOL_OUTPUT_CHARS } from './context';
 import { fetchRecordingTranscriptForAgent } from './recording-queries';
 import { bytesToModelParts } from './attachment-text';
 import { mimeBase, AGENT_ATTACHMENT_MAX_BYTES } from './attachment-allowlist';
+import {
+  HISTORY_ROW_LIMIT,
+  LATEST_HISTORY_ROWS_SQL,
+  dropLeadingRowsUntilUser,
+  parseContentJson,
+  repairToolCallPairs,
+} from './history-repair';
 
 const MAX_ATTACHMENT_READ_BYTES = AGENT_ATTACHMENT_MAX_BYTES;
 
@@ -107,14 +114,15 @@ export async function loadOpenAiMessagesForModel(
   threadId: string
 ): Promise<Array<Record<string, unknown>>> {
   const rows = await db
-    .prepare(`SELECT role, content_json FROM agent_messages WHERE thread_id = ?1 ORDER BY sort_key ASC LIMIT 160`)
-    .bind(threadId)
+    .prepare(LATEST_HISTORY_ROWS_SQL)
+    .bind(threadId, HISTORY_ROW_LIMIT)
     .all<{ role: string; content_json: string }>();
 
   const messages: Array<Record<string, unknown>> = [];
 
-  for (const r of rows.results ?? []) {
-    const j = JSON.parse(r.content_json) as Record<string, unknown>;
+  for (const r of dropLeadingRowsUntilUser(rows.results ?? [])) {
+    const j = parseContentJson(r.content_json);
+    if (!j) continue;
     if (r.role === 'user') {
       const text = String(j.text ?? '');
       const rawRec = j.recordingIds;
@@ -232,5 +240,5 @@ export async function loadOpenAiMessagesForModel(
     }
   }
 
-  return messages;
+  return repairToolCallPairs(messages);
 }

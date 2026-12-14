@@ -1,3 +1,5 @@
+import { WORKER_FETCH_TIMEOUT_MS, WORKER_SLOW_FETCH_TIMEOUT_MS } from '@/lib/worker-error-response';
+
 function workerBase(): string {
   return (process.env.PAPER_API_BASE ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
 }
@@ -10,12 +12,17 @@ function internalSecret(): string {
   return internal;
 }
 
-async function postInternal<T>(path: string, body: unknown): Promise<T> {
+async function postInternal<T>(
+  path: string,
+  body: unknown,
+  timeoutMs: number = WORKER_FETCH_TIMEOUT_MS
+): Promise<T> {
   const res = await fetch(`${workerBase()}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': internalSecret() },
     body: JSON.stringify(body),
     cache: 'no-store',
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -24,7 +31,11 @@ async function postInternal<T>(path: string, body: unknown): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function postInternalResult<T>(path: string, body: unknown): Promise<
+export async function postInternalResult<T>(
+  path: string,
+  body: unknown,
+  timeoutMs: number = WORKER_FETCH_TIMEOUT_MS
+): Promise<
   { ok: true; data: T } | { ok: false; status: number; body: unknown }
 > {
   const res = await fetch(`${workerBase()}${path}`, {
@@ -32,6 +43,7 @@ export async function postInternalResult<T>(path: string, body: unknown): Promis
     headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': internalSecret() },
     body: JSON.stringify(body),
     cache: 'no-store',
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const data: unknown = await res.json().catch(() => null);
   if (!res.ok) {
@@ -186,7 +198,7 @@ export async function uploadKnowledgeDocument(input: {
   contentType: string;
   dataBase64: string;
 }): Promise<{ ok: boolean; id: string }> {
-  return postInternal('/v1/internal/workspace/knowledge-upload', input);
+  return postInternal('/v1/internal/workspace/knowledge-upload', input, WORKER_SLOW_FETCH_TIMEOUT_MS);
 }
 
 export type WorkspaceChannelListItem = {

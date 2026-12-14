@@ -53,6 +53,10 @@ type Row = {
   mergedR2Key: string | null;
   mergedAt: number | null;
   mergeError: string | null;
+  /** Optional: last pipeline error (STT/summary) when the backend exposes it. */
+  lastError?: string | null;
+  /** Optional: unix seconds of the last row update when the backend exposes it. */
+  updatedAt?: number | null;
   summaryMarkdown?: string | null;
   /** Jobs: full transcript as raw markdown. */
   transcriptMarkdown?: string | null;
@@ -122,15 +126,35 @@ function wallClockDurationSeconds(startedAt: number | null, endedAt: number | nu
   return endedAt - startedAt;
 }
 
+/** Most specific backend error message for a recording, if any. */
+function recordingErrorDetail(row: Row): string | null {
+  const last = typeof row.lastError === 'string' ? row.lastError.trim() : '';
+  if (last) return last;
+  const merge = typeof row.mergeError === 'string' ? row.mergeError.trim() : '';
+  return merge || null;
+}
+
+/** Plain-text status message when there are no transcript segments yet. */
+function emptyTranscriptStatusText(row: Row): string {
+  if (row.status === 'processing') {
+    return 'Paper is re-running transcription. This page refreshes automatically.';
+  }
+  if (row.status === 'ready') {
+    return 'No transcript text was produced for this recording.';
+  }
+  if (row.status === 'failed') {
+    const detail = recordingErrorDetail(row);
+    return `Transcription failed. Use Regenerate to try again.${detail ? ` (${detail})` : ''}`;
+  }
+  if (row.status === 'aborted') {
+    return 'This recording was cancelled before it finished uploading.';
+  }
+  return 'Paper is still preparing the transcript. This page refreshes automatically while processing continues.';
+}
+
 function transcriptBullets(row: Row): string {
   if (row.transcriptSegments.length === 0) {
-    if (row.status === 'processing') {
-      return '*Paper is re-running transcription. This page refreshes automatically.*';
-    }
-    if (row.status === 'ready') {
-      return '*No transcript text was produced for this recording.*';
-    }
-    return '*Paper is still preparing the transcript. This page refreshes automatically while processing continues.*';
+    return `*${emptyTranscriptStatusText(row)}*`;
   }
   return row.transcriptSegments.map((s) => `- ${s.text.replace(/\n+/g, ' ').trim()}`).join('\n');
 }
@@ -167,13 +191,33 @@ function formatTranscriptRange(startMs: number, endMs: number): string {
 
 function transcriptPlaceholderText(row: Row): string {
   if (row.transcriptSegments.length > 0) return '';
-  if (row.status === 'processing') {
-    return 'Paper is re-running transcription. This page refreshes automatically.';
+  return emptyTranscriptStatusText(row);
+}
+
+function isInFlightRecordingStatus(status: string): boolean {
+  return status === 'processing' || status === 'uploading';
+}
+
+/** In-flight longer than this (no row activity) → "taking longer than expected" + allow Regenerate. */
+const STUCK_RECORDING_AFTER_SEC = 15 * 60;
+/** After this much continuous polling, slow the in-flight poll interval. */
+const SLOW_POLL_AFTER_MS = 10 * 60 * 1000;
+const FAST_POLL_MS = 2_000;
+const SLOW_IN_FLIGHT_POLL_MS = 20_000;
+const IDLE_POLL_MS = 8_000;
+const MAX_ERROR_BACKOFF_MS = 60_000;
+
+/**
+ * Best available "last activity" timestamp (unix seconds) for stuck detection.
+ * The lookup API has no `updatedAt` today, so fall back to merge/end/start/create times.
+ */
+function recordingLastActivitySec(row: Row): number {
+  const candidates = [row.updatedAt, row.mergedAt, row.endedAt, row.startedAt, row.createdAt];
+  let best = 0;
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c > best) best = c;
   }
-  if (row.status === 'ready') {
-    return 'No transcript text was produced for this recording.';
-  }
-  return 'Paper is still preparing the transcript. This page refreshes automatically while processing continues.';
+  return best;
 }
 
 function isTerminalRecordingStatus(status: string): boolean {
@@ -223,6 +267,9 @@ function recordingPollSnapshot(r: Row): string {
     r.uiLanguageId ?? '',
     (r.availableTranslationLocales ?? []).slice().sort().join('\x1e'),
     r.title ?? '',
+    r.mergeError ?? '',
+    r.lastError ?? '',
+    String(r.updatedAt ?? ''),
   ].join('\x00');
 }
 
@@ -246,6 +293,12 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
   const [editorMountKey, setEditorMountKey] = useState(0);
   const [readSelection, setReadSelection] = useState<{ text: string; left: number; top: number } | null>(null);
   const [pollKick, setPollKick] = useState(0);
+  /** Set when a poll fails (network / non-2xx other than auth); last good `row` is kept. */
+  const [loadError, setLoadError] = useState<string | null>(null);
+  /** Unix seconds; ticks while in flight so the stuck banner can appear without a new poll result. */
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  /** Unix seconds when this client last queued a reprocess (row has no `updatedAt` yet). */
+  const [regenerateRequestedAtSec, setRegenerateRequestedAtSec] = useState<number | null>(null);
   const [recordingContentTab, setRecordingContentTab] = useState<'summary' | 'transcript'>('summary');
   const [editedSummary, setEditedSummary] = useState('');
   const summaryReadRef = useRef<HTMLDivElement>(null);
@@ -319,8 +372,10 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
             : `Could not regenerate transcript (${res.status}).`);
         setRecordingActionError(msg);
         console.warn('[regenerate-stt]', msg);
+        setPollKick((k) => k + 1);
         return false;
       }
+      setRegenerateRequestedAtSec(Math.floor(Date.now() / 1000));
       summaryDirty.current = false;
       setSummaryEditing(false);
       setHeaderLangOverride(null);
@@ -339,6 +394,12 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
       });
       setPollKick((k) => k + 1);
       return true;
+    } catch (e) {
+      setRecordingActionError(
+        e instanceof Error && e.message ? `Could not regenerate transcript: ${e.message}` : 'Could not regenerate transcript.'
+      );
+      setPollKick((k) => k + 1);
+      return false;
     } finally {
       setRegenerateSttBusy(false);
     }
@@ -403,6 +464,11 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         setHeaderLangOverride(null);
         setPollKick((k) => k + 1);
         return true;
+      } catch (e) {
+        setRecordingActionError(
+          e instanceof Error && e.message ? `Could not translate: ${e.message}` : 'Could not translate.'
+        );
+        return false;
       } finally {
         setTranslateBusy(false);
       }
@@ -410,18 +476,18 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     [workspaceId, recordingId, persistMeetingLanguage]
   );
 
+  /** `null` until a row is loaded; then the row's saved UI locale (or the default). */
+  const rowUiLanguageId =
+    row != null && row !== false && row !== 'accessDenied'
+      ? (row.uiLanguageId ?? DEFAULT_MEETING_LANGUAGE_ID)
+      : null;
+
   useEffect(() => {
-    if (row == null || row === false || row === 'accessDenied') return;
+    if (rowUiLanguageId == null) return;
     if (headerLangOverride) return;
     if (reprocessOpen) return;
-    const id = row.uiLanguageId ?? DEFAULT_MEETING_LANGUAGE_ID;
-    persistMeetingLanguage(id);
-  }, [
-    row !== null && row !== false && row !== 'accessDenied' ? row.uiLanguageId : undefined,
-    headerLangOverride,
-    reprocessOpen,
-    persistMeetingLanguage,
-  ]);
+    persistMeetingLanguage(rowUiLanguageId);
+  }, [rowUiLanguageId, headerLangOverride, reprocessOpen, persistMeetingLanguage]);
 
   const resolvedMeetingLanguageId = useMemo(() => {
     const raw =
@@ -532,6 +598,8 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     blockRowToEditedSummaryUntilSnapshotChangesRef.current = false;
     rowSnapshotAtEditCloseRef.current = '';
     setRecordingActionError(null);
+    setLoadError(null);
+    setRegenerateRequestedAtSec(null);
   }, [workspaceId, recordingId]);
 
   useEffect(() => {
@@ -562,76 +630,118 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
 
   const rowStatusForPoll =
     row != null && row !== false && row !== 'accessDenied' ? row.status : null;
+  const rowInFlight = rowStatusForPoll != null && isInFlightRecordingStatus(rowStatusForPoll);
+
+  /** Tick `nowSec` while in flight so the stuck banner appears even if polls return no changes. */
+  useEffect(() => {
+    if (!rowInFlight) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30_000);
+    return () => clearInterval(id);
+  }, [rowInFlight]);
 
   useEffect(() => {
     let cancelled = false;
-    let intervalId: ReturnType<typeof setInterval> | null = null;
-    const lastSnapRef = { current: '' as string };
-    lastSnapRef.current = '';
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let lastSnap = '';
+    /** Latest known status (from the server); drives the next poll delay. */
+    let lastStatus: string | null = null;
+    let consecutiveErrors = 0;
+    const pollStartedAt = Date.now();
 
     const stopPolling = () => {
-      if (intervalId != null) {
-        clearInterval(intervalId);
-        intervalId = null;
+      if (timeoutId != null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
       }
+    };
+
+    const nextDelayMs = (): number => {
+      if (consecutiveErrors > 0) {
+        return Math.min(MAX_ERROR_BACKOFF_MS, 2_000 * 2 ** Math.min(consecutiveErrors, 5));
+      }
+      if (lastStatus != null && isInFlightRecordingStatus(lastStatus)) {
+        return Date.now() - pollStartedAt > SLOW_POLL_AFTER_MS ? SLOW_IN_FLIGHT_POLL_MS : FAST_POLL_MS;
+      }
+      return IDLE_POLL_MS;
+    };
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      stopPolling();
+      timeoutId = setTimeout(() => {
+        timeoutId = null;
+        void fetchOnce();
+      }, nextDelayMs());
     };
 
     const url = `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}`;
 
-    const pollIntervalMs =
-      rowStatusForPoll === 'processing' || rowStatusForPoll === 'uploading' ? 2_000 : 8_000;
-
     async function fetchOnce() {
-      const res = await fetch(url, { credentials: 'same-origin' });
-      if (cancelled) return;
+      let data: Row;
+      try {
+        const res = await fetch(url, { credentials: 'same-origin' });
+        if (cancelled) return;
 
-      if (res.status === 401) {
-        const cb =
-          pathname && pathname.length > 0 ? pathname : `/w/${workspaceId}/recordings/${recordingId}`;
-        router.replace(`/login?callbackUrl=${encodeURIComponent(cb)}`);
-        setRow(false);
-        stopPolling();
-        return;
-      }
-      if (res.status === 403 || res.status === 404) {
-        setRow('accessDenied');
-        stopPolling();
-        return;
-      }
-      if (!res.ok) {
-        setRow(null);
-        stopPolling();
+        if (res.status === 401) {
+          const cb =
+            pathname && pathname.length > 0 ? pathname : `/w/${workspaceId}/recordings/${recordingId}`;
+          router.replace(`/login?callbackUrl=${encodeURIComponent(cb)}`);
+          setRow(false);
+          stopPolling();
+          return;
+        }
+        if (res.status === 403 || res.status === 404) {
+          setRow('accessDenied');
+          stopPolling();
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        data = (await res.json()) as Row;
+        if (cancelled) return;
+        if (!data || typeof data !== 'object' || typeof data.status !== 'string') {
+          throw new Error('Malformed response');
+        }
+      } catch (e) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        // Keep the last good row; surface a retryable error and back off.
+        setLoadError(e instanceof Error && e.message ? e.message : 'Request failed');
+        scheduleNext();
         return;
       }
 
-      const data = (await res.json()) as Row;
-      if (cancelled) return;
+      consecutiveErrors = 0;
+      setLoadError(null);
+      lastStatus = data.status;
 
       const snap = recordingPollSnapshot(data);
-      if (snap === lastSnapRef.current) {
-        if (isTerminalRecordingStatus(data.status)) {
-          stopPolling();
-        }
-        return;
+      if (snap !== lastSnap) {
+        lastSnap = snap;
+        setRow(data);
       }
-      lastSnapRef.current = snap;
-      setRow(data);
 
       if (isTerminalRecordingStatus(data.status)) {
         stopPolling();
+        return;
       }
+      scheduleNext();
     }
 
     void fetchOnce();
-    intervalId = setInterval(() => {
-      void fetchOnce();
-    }, pollIntervalMs);
 
     return () => {
       cancelled = true;
       stopPolling();
     };
-  }, [workspaceId, recordingId, pollKick, pathname, router, rowStatusForPoll]);
+  }, [workspaceId, recordingId, pollKick, pathname, router]);
+
+  const retryLoad = useCallback(() => {
+    setLoadError(null);
+    setPollKick((k) => k + 1);
+  }, []);
 
   useEffect(() => {
     setPlaybackDurationSec(null);
@@ -707,6 +817,18 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         role="status"
         aria-label="Loading recording"
       >
+        {loadError ? (
+          <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-neutral-600" role="alert">
+            <span>Couldn’t load this recording, retrying…</span>
+            <button
+              type="button"
+              onClick={retryLoad}
+              className="cursor-pointer rounded-md border border-neutral-200 px-2 py-0.5 font-medium text-neutral-800 hover:bg-neutral-100"
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
         <div className="shrink-0 space-y-3 border-b border-neutral-200 pb-4">
           <div className="h-5 w-2/3 max-w-md rounded-md paper-skeleton-shimmer" />
           <div className="h-3 w-1/2 max-w-sm rounded paper-skeleton-shimmer" />
@@ -729,6 +851,10 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     : (row.recordedByName?.trim() || row.recordedByEmail || 'Teammate');
   const shortWhen = formatShortSessionTime(row.startedAt ?? row.createdAt);
   const metaLine = [formatDetailTime(row.startedAt ?? row.createdAt), durationLabel].filter(Boolean).join(' · ');
+  const recordingInFlight = isInFlightRecordingStatus(row.status);
+  const recordingLooksStuck =
+    recordingInFlight &&
+    nowSec - Math.max(recordingLastActivitySec(row), regenerateRequestedAtSec ?? 0) > STUCK_RECORDING_AFTER_SEC;
 
   return (
     <div className="mx-auto flex h-full min-h-0 w-full max-w-7xl flex-col px-4 py-6 sm:px-6 lg:px-8">
@@ -916,8 +1042,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                     regenerateSttBusy ||
                     translateBusy ||
                     summaryEditing ||
-                    row.status === 'processing' ||
-                    row.status === 'uploading'
+                    (recordingInFlight && !recordingLooksStuck)
                   }
                   onClick={() => {
                     void runRegenerateStt();
@@ -1004,6 +1129,26 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         {recordingActionError ? (
           <p className="mt-3 text-xs leading-relaxed text-red-600" role="alert">
             {recordingActionError}
+          </p>
+        ) : null}
+        {loadError ? (
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-neutral-600" role="status">
+            <span>Couldn’t refresh, retrying…</span>
+            <button
+              type="button"
+              onClick={retryLoad}
+              className="cursor-pointer rounded-md border border-neutral-200 px-2 py-0.5 font-medium text-neutral-800 hover:bg-neutral-100"
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
+        {recordingLooksStuck ? (
+          <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900" role="status">
+            {row.status === 'uploading'
+              ? 'Taking longer than expected — this recording hasn’t finished uploading.'
+              : 'Taking longer than expected — transcription may be stuck.'}
+            {canMutateRecording ? ' You can use Regenerate to try again.' : ''}
           </p>
         ) : null}
       </header>
@@ -1115,14 +1260,24 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                             credentials: 'same-origin',
                           }
                         );
-                        const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+                        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
                         if (!res.ok || !data.ok) {
                           console.warn('[summary-save]', res.status);
+                          setRecordingActionError(
+                            (typeof data.error === 'string' && data.error.trim()) ||
+                              `Could not save summary (${res.status}).`
+                          );
                           return;
                         }
-                      } catch {
+                      } catch (e) {
+                        setRecordingActionError(
+                          e instanceof Error && e.message
+                            ? `Could not save summary: ${e.message}`
+                            : 'Could not save summary.'
+                        );
                         return;
                       }
+                      setRecordingActionError(null);
                       summaryDirty.current = true;
                       setRow((r) =>
                         r != null && r !== false && r !== 'accessDenied' ? { ...r, summaryMarkdown: md } : r

@@ -161,3 +161,27 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
   background-clip: text;
   color: transparent;
 }
+
+/* Mascot blink (marketing). Disabled for users who prefer reduced motion. */
+@keyframes paper-blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  95% { transform: scaleY(0.1); }
+}
+.paper-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: paper-blink 4.8s infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .paper-blink { animation: none; }
+}
+
+@keyframes paper-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
+}
+.paper-float { animation: paper-float 5s ease-in-out infinite; }
+.paper-float-slow { animation: paper-float 7s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .paper-float, .paper-float-slow { animation: none; }
+}

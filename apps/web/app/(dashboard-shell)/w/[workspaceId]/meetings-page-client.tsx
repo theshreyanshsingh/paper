@@ -47,6 +47,58 @@ function mergeRecordingsById(prev: RecordingListItem[], more: RecordingListItem[
   return out;
 }
 
+/** Refresh pass: replace items we already have with fresh copies; prepend new ones (first page). */
+function refreshRecordingsWithFirstPage(
+  prev: RecordingListItem[],
+  firstPage: RecordingListItem[]
+): RecordingListItem[] {
+  if (firstPage.length === 0) return prev;
+  const fresh = new Map(firstPage.map((r) => [r.id, r]));
+  const prevIds = new Set(prev.map((r) => r.id));
+  const added = firstPage.filter((r) => !prevIds.has(r.id));
+  const updated = prev.map((r) => fresh.get(r.id) ?? r);
+  return added.length > 0 ? [...added, ...updated] : updated;
+}
+
+function isInFlightRecording(r: RecordingListItem): boolean {
+  return r.status === 'processing' || r.status === 'uploading';
+}
+
+/** While anything listed is processing/uploading, refetch the first page at this interval. */
+const IN_FLIGHT_LIST_REFRESH_MS = 15_000;
+
+type RecordingsPageResponse = {
+  recordings: RecordingListItem[];
+  nextCursor: RecordingListCursor | null;
+  totalCount?: number;
+};
+
+function isRecordingsPageResponse(v: unknown): v is RecordingsPageResponse {
+  return v != null && typeof v === 'object' && Array.isArray((v as { recordings?: unknown }).recordings);
+}
+
+/** Fetch the first page of both scopes; returns null on any failure. */
+async function fetchFirstRecordingPages(
+  workspaceId: string,
+  q: string
+): Promise<{ mine: RecordingsPageResponse; shared: RecordingsPageResponse } | null> {
+  const base = `/api/recordings/${encodeURIComponent(workspaceId)}`;
+  const mineParams = new URLSearchParams({ scope: 'mine', limit: String(MEETINGS_PAGE_SIZE) });
+  const sharedParams = new URLSearchParams({ scope: 'shared', limit: String(MEETINGS_PAGE_SIZE) });
+  if (q) {
+    mineParams.set('q', q);
+    sharedParams.set('q', q);
+  }
+  const [rm, rs] = await Promise.all([
+    fetch(`${base}?${mineParams}`, { credentials: 'same-origin' }),
+    fetch(`${base}?${sharedParams}`, { credentials: 'same-origin' }),
+  ]);
+  if (!rm.ok || !rs.ok) return null;
+  const [jm, js] = await Promise.all([rm.json() as Promise<unknown>, rs.json() as Promise<unknown>]);
+  if (!isRecordingsPageResponse(jm) || !isRecordingsPageResponse(js)) return null;
+  return { mine: jm, shared: js };
+}
+
 type Props = {
   workspaceId: string;
   initialMineRecordings: RecordingListItem[];
@@ -496,6 +548,12 @@ export function MeetingsPageClient(props: Props) {
     initialSharedTotalCount,
   ]);
 
+  /** Key of the list query currently on screen; async results for another key are dropped. */
+  const listQueryKeyRef = useRef('');
+  useEffect(() => {
+    listQueryKeyRef.current = `${workspaceId}\n${debouncedRecordingSearch.trim()}`;
+  }, [workspaceId, debouncedRecordingSearch]);
+
   useEffect(() => {
     if (skipSearchSyncRef.current) {
       skipSearchSyncRef.current = false;
@@ -505,38 +563,17 @@ export function MeetingsPageClient(props: Props) {
     void (async () => {
       const q = debouncedRecordingSearch;
       try {
-        const base = `/api/recordings/${encodeURIComponent(workspaceId)}`;
-        const mineParams = new URLSearchParams({
-          scope: 'mine',
-          limit: String(MEETINGS_PAGE_SIZE),
-        });
-        const sharedParams = new URLSearchParams({
-          scope: 'shared',
-          limit: String(MEETINGS_PAGE_SIZE),
-        });
-        if (q) {
-          mineParams.set('q', q);
-          sharedParams.set('q', q);
-        }
-        const [rm, rs] = await Promise.all([
-          fetch(`${base}?${mineParams}`, { credentials: 'same-origin' }),
-          fetch(`${base}?${sharedParams}`, { credentials: 'same-origin' }),
-        ]);
-        if (!rm.ok || !rs.ok || cancelled) return;
-        const jm = (await rm.json()) as {
-          recordings: RecordingListItem[];
-          nextCursor: RecordingListCursor | null;
-          totalCount?: number;
-        };
-        const js = (await rs.json()) as typeof jm;
+        const pages = await fetchFirstRecordingPages(workspaceId, q);
+        if (cancelled || !pages) return;
+        const { mine: jm, shared: js } = pages;
         setMineRecordings(jm.recordings);
         setMineNextCursor(jm.nextCursor);
         if (typeof jm.totalCount === 'number') setMineTotalCount(jm.totalCount);
         setSharedRecordings(js.recordings);
         setSharedNextCursor(js.nextCursor);
         if (typeof js.totalCount === 'number') setSharedTotalCount(js.totalCount);
-      } catch {
-        /* ignore */
+      } catch (e) {
+        if (!cancelled) console.warn('[meetings] search refresh failed', e);
       }
     })();
     return () => {
@@ -544,10 +581,48 @@ export function MeetingsPageClient(props: Props) {
     };
   }, [debouncedRecordingSearch, workspaceId]);
 
+  const hasInFlightRecording = useMemo(
+    () => mineRecordings.some(isInFlightRecording) || sharedRecordings.some(isInFlightRecording),
+    [mineRecordings, sharedRecordings]
+  );
+
+  /** Keep processing/uploading rows fresh without a manual reload. */
+  useEffect(() => {
+    if (!hasInFlightRecording) return;
+    let cancelled = false;
+    let inFlight = false;
+    const q = debouncedRecordingSearch;
+    const key = `${workspaceId}\n${q.trim()}`;
+    const id = setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void (async () => {
+        try {
+          const pages = await fetchFirstRecordingPages(workspaceId, q);
+          if (cancelled || !pages || listQueryKeyRef.current !== key) return;
+          setMineRecordings((prev) => refreshRecordingsWithFirstPage(prev, pages.mine.recordings));
+          if (typeof pages.mine.totalCount === 'number') setMineTotalCount(pages.mine.totalCount);
+          setSharedRecordings((prev) => refreshRecordingsWithFirstPage(prev, pages.shared.recordings));
+          if (typeof pages.shared.totalCount === 'number') setSharedTotalCount(pages.shared.totalCount);
+        } catch {
+          /* transient; next tick retries */
+        } finally {
+          inFlight = false;
+        }
+      })();
+    }, IN_FLIGHT_LIST_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [hasInFlightRecording, workspaceId, debouncedRecordingSearch]);
+
   const loadMoreActiveScope = useCallback(async () => {
     const scope = meetingsTab === 'mine' ? 'mine' : 'shared';
     const cursor = scope === 'mine' ? mineNextCursor : sharedNextCursor;
     if (!cursor || loadingMore) return;
+    const q = debouncedRecordingSearch.trim();
+    const key = `${workspaceId}\n${q}`;
     setLoadingMore(true);
     try {
       const params = new URLSearchParams({
@@ -556,17 +631,14 @@ export function MeetingsPageClient(props: Props) {
         cursorTs: String(cursor.sortTs),
         cursorId: cursor.id,
       });
-      const q = debouncedRecordingSearch.trim();
       if (q) params.set('q', q);
       const res = await fetch(`/api/recordings/${encodeURIComponent(workspaceId)}?${params}`, {
         credentials: 'same-origin',
       });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        recordings: RecordingListItem[];
-        nextCursor: RecordingListCursor | null;
-        totalCount?: number;
-      };
+      if (!res.ok || listQueryKeyRef.current !== key) return;
+      const data: unknown = await res.json();
+      // Query changed while this page was loading: these rows belong to a different list.
+      if (listQueryKeyRef.current !== key || !isRecordingsPageResponse(data)) return;
       if (scope === 'mine') {
         setMineRecordings((prev) => mergeRecordingsById(prev, data.recordings));
         setMineNextCursor(data.nextCursor);
@@ -576,6 +648,8 @@ export function MeetingsPageClient(props: Props) {
         setSharedNextCursor(data.nextCursor);
         if (typeof data.totalCount === 'number') setSharedTotalCount(data.totalCount);
       }
+    } catch (e) {
+      console.warn('[meetings] load more failed', e);
     } finally {
       setLoadingMore(false);
     }

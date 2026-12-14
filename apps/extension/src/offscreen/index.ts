@@ -1,4 +1,6 @@
 import type { RecordingMode } from '@paper/shared';
+import { mutateRecording, putPart as queuePart, putRecording } from '../lib/upload-queue';
+import { configureUploader, isDraining, kickDrain, pendingPartsFor, resumeAll, uploadBlobDirect, waitForFinalized } from './uploader';
 
 const CHUNK_MS = 20_000;
 
@@ -7,7 +9,9 @@ const MIC_GUM: MediaStreamConstraints = {
   audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   video: false,
 };
-const MAX_UPLOAD_ATTEMPTS = 3;
+/** How long Stop waits for the queue to flush + finalize before handing off to background upload. */
+const STOP_WAIT_MS = 45_000;
+const KEEPALIVE_MS = 20_000;
 
 type StartRecordingMessage = {
   target: 'paper-offscreen';
@@ -23,50 +27,74 @@ type StartRecordingMessage = {
   recordingId: string;
 };
 
+type StopResult = { finalized: boolean; pendingParts: number };
+
 type RecordingHandle = {
   media: MediaStream;
   releaseCapture: () => void;
   recorder: MediaRecorder | null;
   segmentTimer: number | null;
   stopping: boolean;
-  uploadPromises: Promise<void>[];
-  inFlightUploads: number;
+  /** Set once capture ended; resolves after finalize (or after STOP_WAIT_MS with uploads continuing). */
+  finished: Promise<StopResult> | null;
+  /** Serializes IndexedDB writes so part order and `partsProduced` stay consistent. */
+  writeChain: Promise<void>;
   apiBase: string;
   accessToken: string;
   workspaceId: string;
   recordingId: string;
-  /** `Date.now()` right after `MediaRecorder.start` (ms since epoch) — for accurate server `started_at` on finalize. */
+  /** `Date.now()` right after capture starts (ms since epoch) — for accurate server `started_at` on finalize. */
   mediaStartedAtMs: number;
-  /** Fulfilled in `onstop` after in-flight R2 part PUTs and `/finalize` succeed. */
-  awaitStop: { resolve: () => void; reject: (e: Error) => void } | null;
-  pipelineSettled: boolean;
+  finishRecording?: (mediaEndedAtMs: number) => Promise<StopResult>;
+  /**
+   * True between a segment-rollover `rec.stop()` and its `onstop`. During that gap the recorder
+   * is already `inactive` but the last segment has not been queued yet — Stop must wait for
+   * `onstop` (which sees `stopping` and finishes) instead of finishing immediately.
+   */
+  rollingOver: boolean;
+  /** Settles like `finished` once `finishRecording` was called (by onstop or directly). */
+  finishedSignal: Promise<StopResult>;
+  signalFinished: (p: Promise<StopResult>) => void;
 };
 
 let current: RecordingHandle | null = null;
+const documentLoadedAt = Date.now();
 
-function stopActiveMedia(): void {
-  if (current) {
-    current.releaseCapture();
+function stopActiveMedia(h: RecordingHandle): void {
+  h.releaseCapture();
+  if (current === h) {
+    current = null;
   }
-  current = null;
 }
 
-function settleStopPromise(h: RecordingHandle, err?: Error): void {
-  if (h.pipelineSettled) {
-    return;
-  }
-  h.pipelineSettled = true;
-  const d = h.awaitStop;
-  h.awaitStop = null;
-  if (!d) {
-    return;
-  }
-  if (err) {
-    d.reject(err);
-  } else {
-    d.resolve();
+/**
+ * Keep the MV3 service worker alive while we record or upload: an idle service worker is killed
+ * after ~30 s, which used to wipe the in-memory "capturing" state (UI showed idle, Stop did nothing).
+ */
+let keepaliveTimer: number | null = null;
+function updateKeepalive(): void {
+  const needed = current != null || isDraining();
+  if (needed && keepaliveTimer == null) {
+    keepaliveTimer = window.setInterval(() => {
+      void chrome.runtime.sendMessage({ type: 'PAPER_OFFSCREEN_KEEPALIVE', recordingId: current?.recordingId ?? null }).catch(() => undefined);
+      updateKeepalive();
+    }, KEEPALIVE_MS);
+  } else if (!needed && keepaliveTimer != null) {
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
   }
 }
+
+configureUploader({
+  refreshToken: async () => {
+    try {
+      const r = (await chrome.runtime.sendMessage({ type: 'PAPER_GET_ACCESS_TOKEN' })) as { token?: string } | undefined;
+      return typeof r?.token === 'string' && r.token ? r.token : null;
+    } catch {
+      return null;
+    }
+  },
+});
 
 /**
  * Desktop/window capture is split because a single getUserMedia with video+audio can yield
@@ -154,6 +182,7 @@ async function playCapturedTabAudio(tabAudio: MediaStream): Promise<AudioContext
 type Acquired = {
   stream: MediaStream;
   release: () => void;
+  sourceTracks?: MediaStreamTrack[];
 };
 
 /**
@@ -167,6 +196,8 @@ async function acquireCaptureStream(
   includeMicrophone: boolean
 ): Promise<Acquired> {
   const toStop: MediaStream[] = [];
+  /** Tab / system / window streams (not the mic): when these end, the capture source is gone. */
+  const sources: MediaStream[] = [];
   let mixCtx: AudioContext | null = null;
   let tabPlaybackCtx: AudioContext | null = null;
   const release = (): void => {
@@ -190,6 +221,7 @@ async function acquireCaptureStream(
         captureSplitConstraints(streamId, 'audio', sourceKind)
       );
       toStop.push(aStream);
+    sources.push(aStream);
       const tabAT = aStream.getAudioTracks();
       if (tabAT.length < 1) {
         if (!includeMicrophone) {
@@ -205,6 +237,7 @@ async function acquireCaptureStream(
         return {
           stream: new MediaStream(mic.getAudioTracks()),
           release,
+          sourceTracks: sources.flatMap((x) => x.getTracks()),
         };
       }
       const tabOnly = new MediaStream(tabAT);
@@ -215,6 +248,7 @@ async function acquireCaptureStream(
         return {
           stream: new MediaStream([...tabAT]),
           release,
+          sourceTracks: sources.flatMap((x) => x.getTracks()),
         };
       }
       const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
@@ -224,12 +258,14 @@ async function acquireCaptureStream(
       return {
         stream: out,
         release,
+        sourceTracks: sources.flatMap((x) => x.getTracks()),
       };
     }
 
     if (sourceKind === 'tab') {
       const tabStream = await navigator.mediaDevices.getUserMedia(captureTabVideoConstraints(streamId));
       toStop.push(tabStream);
+    sources.push(tabStream);
       const vTracks = tabStream.getVideoTracks();
       if (vTracks.length < 1) {
         throw new Error('No video in the shared source. Try another tab or pick a window that includes the meeting.');
@@ -247,6 +283,7 @@ async function acquireCaptureStream(
         return {
           stream: new MediaStream([...vTracks, ...mic.getAudioTracks()]),
           release,
+          sourceTracks: sources.flatMap((x) => x.getTracks()),
         };
       }
       const tabOnly = new MediaStream(tabAT);
@@ -255,6 +292,7 @@ async function acquireCaptureStream(
         return {
           stream: new MediaStream([...vTracks, ...tabAT]),
           release,
+          sourceTracks: sources.flatMap((x) => x.getTracks()),
         };
       }
 
@@ -269,11 +307,13 @@ async function acquireCaptureStream(
       return {
         stream: new MediaStream([...vTracks, mixedOut[0]!]),
         release,
+        sourceTracks: sources.flatMap((x) => x.getTracks()),
       };
     }
 
     const vStream = await navigator.mediaDevices.getUserMedia(captureSplitConstraints(streamId, 'video', sourceKind));
     toStop.push(vStream);
+    sources.push(vStream);
     const vTracks = vStream.getVideoTracks();
     if (vTracks.length < 1) {
       throw new Error('No video in the shared source. Try another tab or pick a window that includes the meeting.');
@@ -283,6 +323,7 @@ async function acquireCaptureStream(
     try {
       aStream = await navigator.mediaDevices.getUserMedia(captureSplitConstraints(streamId, 'audio', sourceKind));
       toStop.push(aStream);
+    sources.push(aStream);
     } catch {
       aStream = null;
     }
@@ -302,6 +343,7 @@ async function acquireCaptureStream(
       return {
         stream: new MediaStream([...vTracks, ...mic.getAudioTracks()]),
         release,
+        sourceTracks: sources.flatMap((x) => x.getTracks()),
       };
     }
 
@@ -309,6 +351,7 @@ async function acquireCaptureStream(
       return {
         stream: new MediaStream([...vTracks, ...tabAT]),
         release,
+        sourceTracks: sources.flatMap((x) => x.getTracks()),
       };
     }
 
@@ -324,6 +367,7 @@ async function acquireCaptureStream(
     return {
       stream: new MediaStream([...vTracks, mixedOut[0]!]),
       release,
+      sourceTracks: sources.flatMap((x) => x.getTracks()),
     };
   } catch (e) {
     release();
@@ -360,83 +404,18 @@ function pickMime(mode: RecordingMode): string | undefined {
   return undefined;
 }
 
-async function sha256Hex(blob: Blob): Promise<string> {
-  const buf = await blob.arrayBuffer();
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function putPart(
-  apiBase: string,
-  accessToken: string,
-  workspaceId: string,
-  recordingId: string,
-  part: number,
-  blob: Blob
-): Promise<void> {
-  const checksum = await sha256Hex(blob);
-  const url = `${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/${encodeURIComponent(
-    recordingId
-  )}/parts/${part}`;
-  let lastError = '';
-  for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
-    const r = await fetch(url, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': blob.type || 'application/octet-stream',
-        'X-Paper-Part-Sha256': checksum,
-      },
-      body: blob,
-    });
-    if (r.ok) {
-      return;
-    }
-    lastError = await r.text();
-    await sleep(250 * attempt);
-  }
-  throw new Error(`Part ${part} upload failed after retries: ${lastError}`);
-}
-
-async function postFinalize(
-  apiBase: string,
-  accessToken: string,
-  workspaceId: string,
-  recordingId: string,
-  expectedParts: number,
-  capture: { startSec: number; endSec: number }
-): Promise<void> {
-  const url = `${apiBase}/v1/workspaces/${encodeURIComponent(workspaceId)}/recordings/${encodeURIComponent(
-    recordingId
-  )}/finalize`;
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-    body: JSON.stringify({
-      expectedParts,
-      captureStartedAtSec: capture.startSec,
-      captureEndedAtSec: capture.endSec,
-    }),
-  });
-  if (!r.ok) {
-    const t = await r.text();
-    throw new Error(`Finalize ${r.status}: ${t}`);
-  }
-}
-
 async function startRecording(m: StartRecordingMessage): Promise<void> {
-  stopActiveMedia();
+  if (current) {
+    // A previous capture is still attached (e.g. service worker restarted and lost track of it).
+    // Finish it properly so its parts are uploaded and finalized instead of being discarded.
+    await stopRecorderAndWaitForR2().catch(() => undefined);
+  }
   const includeMicrophone = m.includeMicrophone !== false;
-  const { stream: raw, release: releaseCapture } = await acquireCaptureStream(
-    m.streamId,
-    m.mode,
-    m.sourceKind,
-    includeMicrophone
-  );
+  const {
+    stream: raw,
+    release: releaseCapture,
+    sourceTracks,
+  } = await acquireCaptureStream(m.streamId, m.mode, m.sourceKind, includeMicrophone);
   let media: MediaStream;
   try {
     media = streamForRecorder(raw, m.mode);
@@ -446,7 +425,6 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   }
   const mimeType = pickMime(m.mode);
   const partIndex = { n: 0 };
-  const uploadPromises: Promise<void>[] = [];
 
   const handle: RecordingHandle = {
     media,
@@ -454,17 +432,39 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     recorder: null,
     segmentTimer: null,
     stopping: false,
-    uploadPromises,
-    inFlightUploads: 0,
+    finished: null,
+    writeChain: Promise.resolve(),
     apiBase: m.apiBase.replace(/\/$/, ''),
     accessToken: m.accessToken,
     workspaceId: m.workspaceId,
     recordingId: m.recordingId,
-    mediaStartedAtMs: 0,
-    awaitStop: null,
-    pipelineSettled: false,
+    mediaStartedAtMs: Date.now(),
+    rollingOver: false,
+    finishedSignal: Promise.resolve({ finalized: true, pendingParts: 0 }),
+    signalFinished: () => undefined,
   };
+  handle.finishedSignal = new Promise<StopResult>((resolve) => {
+    // Resolving with a promise adopts its outcome.
+    handle.signalFinished = (p) => resolve(p);
+  });
+
+  // Persist the recording before any media flows, so a crash at any point is recoverable.
+  await putRecording({
+    recordingId: handle.recordingId,
+    apiBase: handle.apiBase,
+    accessToken: handle.accessToken,
+    workspaceId: handle.workspaceId,
+    partsProduced: 0,
+    phase: 'recording',
+    captureStartSec: Math.floor(handle.mediaStartedAtMs / 1000),
+    captureEndSec: null,
+    droppedParts: 0,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
   current = handle;
+  updateKeepalive();
+  kickDrain(handle.recordingId);
 
   const clearSegmentTimer = (): void => {
     if (handle.segmentTimer != null) {
@@ -473,59 +473,77 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     }
   };
 
-  const uploadPart = (blob: Blob): void => {
+  /** Write the part to IndexedDB (durable), then let the drain loop upload it. */
+  const enqueuePart = (blob: Blob): void => {
     if (blob.size < 1) {
       return;
     }
     const part = partIndex.n++;
-    const p = putPart(
-      handle.apiBase,
-      handle.accessToken,
-      handle.workspaceId,
-      handle.recordingId,
-      part,
-      blob
-    );
-    handle.inFlightUploads++;
-    uploadPromises.push(
-      p
-        .then(() => {
-          console.log('paper: uploaded part', part);
-        })
-        .finally(() => {
-          handle.inFlightUploads = Math.max(0, handle.inFlightUploads - 1);
-        })
-    );
+    handle.writeChain = handle.writeChain.then(async () => {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await queuePart({ recordingId: handle.recordingId, part, blob, attempts: 0, createdAt: Date.now() });
+          await mutateRecording(handle.recordingId, (r) => ({ partsProduced: Math.max(r.partsProduced, part + 1) }));
+          kickDrain(handle.recordingId);
+          return;
+        } catch (e) {
+          console.error('paper: could not persist part locally', { part, attempt }, e);
+          await new Promise((r) => setTimeout(r, 200 * attempt));
+        }
+      }
+      // IndexedDB unusable (quota / corruption): upload straight from memory so the audio still
+      // reaches Paper. Not awaited — must not block later parts.
+      void uploadBlobDirect(
+        { apiBase: handle.apiBase, accessToken: handle.accessToken, workspaceId: handle.workspaceId, recordingId: handle.recordingId },
+        part,
+        blob
+      );
+    });
   };
 
-  const finishRecording = (mediaEndedAtMs: number): void => {
+  const finishRecording = (mediaEndedAtMs: number): Promise<StopResult> => {
+    if (handle.finished) {
+      return handle.finished;
+    }
     clearSegmentTimer();
-    void (async () => {
-      let err: Error | undefined;
-      try {
-        await Promise.all(handle.uploadPromises);
-        const n = partIndex.n;
-        const startSec = Math.max(0, Math.floor(handle.mediaStartedAtMs / 1000));
-        const endSec = Math.max(startSec, Math.floor(mediaEndedAtMs / 1000));
-        await postFinalize(handle.apiBase, handle.accessToken, handle.workspaceId, handle.recordingId, n, {
-          startSec,
-          endSec,
+    stopActiveMedia(handle);
+    handle.finished = (async (): Promise<StopResult> => {
+      await handle.writeChain;
+      const startSec = Math.floor(handle.mediaStartedAtMs / 1000);
+      await mutateRecording(handle.recordingId, (r) => ({
+        phase: 'stopped',
+        partsProduced: Math.max(r.partsProduced, partIndex.n),
+        captureEndSec: Math.max(startSec, Math.floor(mediaEndedAtMs / 1000)),
+      }));
+      kickDrain(handle.recordingId);
+      const finalized = await waitForFinalized(handle.recordingId, STOP_WAIT_MS);
+      const pendingParts = finalized ? 0 : await pendingPartsFor(handle.recordingId);
+      if (!finalized) {
+        console.warn('paper: upload still in progress after stop; continuing in background', {
+          recordingId: handle.recordingId,
+          pendingParts,
         });
-      } catch (e) {
-        err = e instanceof Error ? e : new Error(String(e));
-        console.error('paper: finish recording failed', err);
-      } finally {
-        settleStopPromise(handle, err);
-        stopActiveMedia();
       }
+      updateKeepalive();
+      return { finalized, pendingParts };
     })();
+    handle.signalFinished(handle.finished);
+    return handle.finished;
   };
 
   const startSegmentRecorder = (): void => {
     if (handle.stopping || current !== handle) {
       return;
     }
-    const rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
+    } catch (e) {
+      console.error('paper: could not create MediaRecorder; finishing recording', e);
+      handle.stopping = true;
+      void finishRecording(Date.now());
+      return;
+    }
     handle.recorder = rec;
     const chunks: Blob[] = [];
     rec.ondataavailable = (e) => {
@@ -537,79 +555,111 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
       console.error('paper: MediaRecorder error', (ev as ErrorEvent).message);
     };
     rec.onstop = () => {
+      handle.rollingOver = false;
       clearSegmentTimer();
       if (chunks.length > 0) {
-        uploadPart(new Blob(chunks, { type: chunks[0]?.type || mimeType || 'video/webm' }));
+        enqueuePart(new Blob(chunks, { type: chunks[0]?.type || mimeType || 'video/webm' }));
       }
       if (handle.stopping || current !== handle) {
-        finishRecording(Date.now());
+        void finishRecording(Date.now());
         return;
       }
       startSegmentRecorder();
     };
-    rec.start();
+    try {
+      rec.start();
+    } catch (e) {
+      console.error('paper: MediaRecorder.start failed; finishing recording', e);
+      handle.stopping = true;
+      void finishRecording(Date.now());
+      return;
+    }
     handle.segmentTimer = window.setTimeout(() => {
       if (rec.state !== 'inactive') {
+        handle.rollingOver = true;
         rec.stop();
       }
     }, CHUNK_MS);
   };
 
-  media.getTracks().forEach((track) => {
-    track.onended = () => {
-      console.warn(
-        '[paper] capture track ended (MediaRecorder will stop)',
-        JSON.stringify({
-          kind: track.kind,
-          label: track.label,
-          muted: track.muted,
-          recordingId: m.recordingId,
-        })
-      );
-      handle.stopping = true;
-      clearSegmentTimer();
-      if (handle.recorder && handle.recorder.state !== 'inactive') {
-        handle.recorder.stop();
-      } else {
-        finishRecording(Date.now());
-      }
-    };
+  const onSourceEnded = (track: MediaStreamTrack): void => {
+    if (handle.stopping) {
+      return;
+    }
+    console.warn(
+      '[paper] capture track ended (finishing recording)',
+      JSON.stringify({ kind: track.kind, label: track.label, recordingId: m.recordingId })
+    );
+    handle.stopping = true;
+    clearSegmentTimer();
+    if (handle.recorder && handle.recorder.state !== 'inactive') {
+      handle.recorder.stop();
+    } else if (!handle.rollingOver) {
+      void finishRecording(Date.now());
+    }
+    // else: the pending onstop sees `stopping` and finishes after queuing the last segment.
+  };
+  // Watch both the recorded tracks and the raw source tracks: when tab/system audio is mixed with
+  // the mic through an AudioContext, the recorded track never ends even if the tab is closed.
+  const watched = new Set<MediaStreamTrack>([...media.getTracks(), ...(sourceTracks ?? [])]);
+  watched.forEach((track) => {
+    track.addEventListener('ended', () => onSourceEnded(track));
   });
 
-  const startedAt = Date.now();
-  handle.mediaStartedAtMs = startedAt;
+  handle.finishRecording = finishRecording;
   startSegmentRecorder();
 }
 
+function waitForFinishOrForce(h: RecordingHandle): Promise<StopResult> {
+  return Promise.race([
+    h.finishedSignal,
+    new Promise<StopResult>((resolve) => {
+      setTimeout(() => {
+        if (!h.finished) {
+          console.warn('paper: MediaRecorder onstop did not fire; finishing recording');
+        }
+        resolve(h.finished ?? h.finishRecording!(Date.now()));
+      }, 10_000);
+    }),
+  ]);
+}
+
 /**
- * Stops the MediaRecorder, waits for in-flight R2 part uploads, then for `/finalize`
- * to succeed. Callers (service worker) should await this so the tab is not torn down
- * before the upload pipeline runs.
+ * Stops the MediaRecorder, waits (bounded) for queued parts to upload and `/finalize` to succeed.
+ * If the network is slow/down, returns `{ finalized: false }` and uploads continue in the
+ * background (and after browser restarts) from the IndexedDB queue — nothing is lost.
  */
-async function stopRecorderAndWaitForR2(): Promise<void> {
+async function stopRecorderAndWaitForR2(): Promise<StopResult> {
   const h = current;
   if (!h) {
-    return;
+    return { finalized: true, pendingParts: 0 };
   }
-  if (!h.recorder || h.recorder.state === 'inactive') {
-    return;
+  if (h.finished) {
+    return h.finished;
   }
-  h.pipelineSettled = false;
-  const done = new Promise<void>((resolve, reject) => {
-    h.awaitStop = { resolve, reject };
-  });
-  try {
-    h.stopping = true;
-    if (h.segmentTimer != null) {
-      clearTimeout(h.segmentTimer);
-      h.segmentTimer = null;
+  h.stopping = true;
+  if (h.segmentTimer != null) {
+    clearTimeout(h.segmentTimer);
+    h.segmentTimer = null;
+  }
+  const rec = h.recorder;
+  if (!rec || rec.state === 'inactive') {
+    if (h.rollingOver) {
+      // Segment rollover in progress: its onstop queues the last segment, sees `stopping`, and
+      // calls finishRecording. Wait for that rather than finishing without the last part.
+      return waitForFinishOrForce(h);
     }
-    h.recorder.requestData();
+    return h.finishRecording!(Date.now());
+  }
+  try {
+    rec.requestData();
   } catch (e) {
     console.warn('paper: MediaRecorder.requestData', e);
   }
-  h.recorder.stop();
-  await done;
+  rec.stop();
+  // onstop queues the final segment, sees `stopping`, and calls finishRecording. Guard against a
+  // recorder that never fires onstop (track died mid-stop): finish anyway after 10 s.
+  return waitForFinishOrForce(h);
 }
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
@@ -630,12 +680,7 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
           sendResponse({ ok: false, error: 'Invalid recording request' });
           return;
         }
-        if (
-          !msg.apiBase ||
-          !msg.accessToken ||
-          !msg.workspaceId ||
-          !msg.recordingId
-        ) {
+        if (!msg.apiBase || !msg.accessToken || !msg.workspaceId || !msg.recordingId) {
           sendResponse({ ok: false, error: 'Missing recording context' });
           return;
         }
@@ -654,8 +699,8 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
   if (m.type === 'PAPER_OFFSCREEN_STOP_RECORDING') {
     void (async () => {
       try {
-        await stopRecorderAndWaitForR2();
-        sendResponse({ ok: true as const });
+        const r = await stopRecorderAndWaitForR2();
+        sendResponse({ ok: true as const, finalized: r.finalized, pendingParts: r.pendingParts });
       } catch (error) {
         sendResponse({ ok: false as const, error: error instanceof Error ? error.message : String(error) });
       }
@@ -663,7 +708,37 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
     return true;
   }
 
+  if (m.type === 'PAPER_OFFSCREEN_STATUS') {
+    const h = current;
+    sendResponse({
+      ok: true,
+      recording: h != null && !h.stopping,
+      recordingId: h?.recordingId ?? null,
+      startedAt: h?.mediaStartedAtMs ?? null,
+      uploading: isDraining(),
+    });
+    return false;
+  }
+
+  if (m.type === 'PAPER_OFFSCREEN_RESUME_UPLOADS') {
+    void resumeAll(current?.recordingId ?? null, documentLoadedAt)
+      .then((n) => {
+        updateKeepalive();
+        sendResponse({ ok: true, recordings: n });
+      })
+      .catch((e) => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
   return false;
 });
+
+// Offscreen document (re)created: pick up any recordings left from a crash / browser restart.
+void resumeAll(null, documentLoadedAt)
+  .then((n) => {
+    if (n > 0) console.log('paper: resuming queued uploads for', n, 'recording(s)');
+    updateKeepalive();
+  })
+  .catch((e) => console.error('paper: resume uploads failed', e));
 
 export {};

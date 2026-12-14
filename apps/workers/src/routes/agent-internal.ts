@@ -354,6 +354,29 @@ app.post('/threads/seed-branch', requireInternal, async (c) => {
   return c.json({ threadId, inheritedTurnCount: b.turns.length });
 });
 
+/** A `running` thread whose `updated_at` is older than this is considered stale and re-claimable. */
+const AGENT_RUN_STALE_AFTER_SEC = 600;
+/**
+ * Hard wall-clock cap for one background run. Kept below the stale window so a live run is never
+ * re-claimed by a concurrent request; on expiry the run is aborted and marked interrupted.
+ */
+const AGENT_RUN_MAX_MS = 540_000;
+
+/**
+ * Atomically flip the thread to `running` unless another (non-stale) run already holds it.
+ * Returns false when the thread is already running.
+ */
+async function claimThreadForRun(db: D1Database, threadId: string, now: number): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE agent_threads SET status = 'running', last_error = NULL, updated_at = ?1
+       WHERE id = ?2 AND (status != 'running' OR updated_at < ?3)`
+    )
+    .bind(now, threadId, now - AGENT_RUN_STALE_AFTER_SEC)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
 async function pipeAgentTurnToSse(
   c: {
     env: PaperBindings;
@@ -372,51 +395,70 @@ async function pipeAgentTurnToSse(
     };
     skipUserInsert?: boolean;
     clientContext?: AgentClientContext;
+    /** Runs after the thread is successfully claimed, before the background run starts. */
+    afterClaim?: () => Promise<void>;
   }
 ): Promise<Response> {
   if (!c.env.OPENROUTER_API_KEY?.trim()) {
     return c.json({ error: 'OPENROUTER_API_KEY is not configured' }, 503);
   }
-  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-  const writer = writable.getWriter();
+  const db = c.env.DB!;
 
   /**
    * Preamble queries are independent: fetch the thread row and the user's chat-model preference
    * in parallel so the OpenRouter call can start ~1× round-trip earlier than the serial version.
    */
   const [row, prefRow] = await Promise.all([
-    getThreadRow(c.env.DB!, params.threadId, params.workspaceId, params.d1UserId),
-    c.env.DB!
+    getThreadRow(db, params.threadId, params.workspaceId, params.d1UserId),
+    db
       .prepare('SELECT dashboard_chat_model_id FROM user_preferences WHERE user_id = ?1')
       .bind(params.d1UserId)
       .first<{ dashboard_chat_model_id: string | null }>(),
   ]);
   if (!row) {
-    try {
-      await writer.close();
-    } catch {
-      /* noop */
-    }
     return c.json({ error: 'Thread not found' }, 404);
   }
+
+  const claimed = await claimThreadForRun(db, params.threadId, Math.floor(Date.now() / 1000));
+  if (!claimed) {
+    return c.json({ error: 'Thread is already running' }, 409);
+  }
+
+  let continuationRevision = row.continuation_revision;
+  if (params.afterClaim) {
+    try {
+      await params.afterClaim();
+      const fresh = await getThreadRow(db, params.threadId, params.workspaceId, params.d1UserId);
+      if (fresh) continuationRevision = fresh.continuation_revision;
+    } catch (err) {
+      await releaseClaim(db, params.threadId, err);
+      throw err;
+    }
+  }
+
   const openRouterChatModel = resolveOpenRouterChatModel(c.env, prefRow?.dashboard_chat_model_id);
 
-  const continuationRevision = row.continuation_revision;
   /**
-   * `executionCtx.waitUntil` is bound here so background work inside the turn loop (chat-title
-   * generation, post-close persistence) survives after the response body is closed. Hono exposes
-   * it on `c.executionCtx`; we re-bind to keep `this` correct.
+   * `executionCtx.waitUntil` is bound here so the run (and background work inside the turn loop:
+   * chat-title generation, post-close persistence) survives after the response body is closed.
+   * Hono's `c.executionCtx` getter throws when unavailable (e.g. tests), so read it defensively.
    */
-  const waitUntil =
-    typeof c.executionCtx?.waitUntil === 'function'
-      ? c.executionCtx.waitUntil.bind(c.executionCtx)
-      : undefined;
+  let waitUntil: ((p: Promise<unknown>) => void) | undefined;
+  try {
+    const ec = c.executionCtx;
+    waitUntil = typeof ec?.waitUntil === 'function' ? ec.waitUntil.bind(ec) : undefined;
+  } catch {
+    waitUntil = undefined;
+  }
+
+  const abort = new AbortController();
   const ctx: AgentExecutionContext = {
     env: c.env,
-    db: c.env.DB!,
+    db,
     workspaceId: params.workspaceId,
     d1UserId: params.d1UserId,
     threadId: params.threadId,
+    signal: abort.signal,
     depth: 0,
     parentThreadId: row.parent_thread_id,
     continuationRevision,
@@ -425,14 +467,23 @@ async function pipeAgentTurnToSse(
     waitUntil,
   };
 
-  void (async () => {
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+
+  const runPromise = (async () => {
+    const deadline = setTimeout(() => abort.abort(new Error('run_timeout')), AGENT_RUN_MAX_MS);
     try {
       await runAgentTurnLoop({
         ctx,
         sseWriter: writer,
         userMessageToAppend: params.skipUserInsert ? undefined : params.userMessage,
       });
+    } catch (err) {
+      console.error('[agent-run] turn loop threw', err);
     } finally {
+      clearTimeout(deadline);
+      /** Guarantee a terminal status on every exit path (incl. early returns / throws). */
+      await releaseClaim(db, params.threadId, abort.signal.aborted ? 'aborted' : 'run_ended_unexpectedly');
       try {
         await writer.close();
       } catch {
@@ -440,8 +491,27 @@ async function pipeAgentTurnToSse(
       }
     }
   })();
+  if (waitUntil) {
+    waitUntil(runPromise);
+  }
 
   return new Response(readable, { headers: sseHeaders() });
+}
+
+/** If the thread is still `running`, mark it `interrupted` (best effort; never throws). */
+async function releaseClaim(db: D1Database, threadId: string, reason: unknown): Promise<void> {
+  const msg = (reason instanceof Error ? reason.message : String(reason)).slice(0, 900);
+  try {
+    await db
+      .prepare(
+        `UPDATE agent_threads SET status = 'interrupted', last_error = ?1, updated_at = ?2
+         WHERE id = ?3 AND status = 'running'`
+      )
+      .bind(msg, Math.floor(Date.now() / 1000), threadId)
+      .run();
+  } catch (err) {
+    console.error('[agent-run] release claim failed', err);
+  }
 }
 
 /** Append user message and stream OpenRouter SSE (persist-before-send). */
@@ -628,13 +698,15 @@ app.post('/threads/:tid/continue', requireInternal, async (c) => {
       409
     );
   }
-  const now = Math.floor(Date.now() / 1000);
-  await bumpContinuationRevision(c.env.DB, threadId, now);
+  const db = c.env.DB;
   return pipeAgentTurnToSse(c, {
     workspaceId: body.workspaceId,
     threadId,
     d1UserId: resolved.d1UserId,
     skipUserInsert: true,
+    afterClaim: async () => {
+      await bumpContinuationRevision(db, threadId, Math.floor(Date.now() / 1000));
+    },
   });
 });
 

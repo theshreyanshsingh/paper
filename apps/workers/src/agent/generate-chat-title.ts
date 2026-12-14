@@ -1,8 +1,10 @@
 import type { AgentExecutionContext } from './context';
 import type { PaperBindings } from '../types';
 import { getOpenRouterJsonHeaders } from '../lib/openrouter-client';
+import { fetchWithRetry } from './fetch-retry';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const TITLE_TIMEOUT_MS = 45_000;
 
 const TITLE_SYSTEM = `You name a chat from the user's first message. Reply with one line only: a short title (at most 8 words) describing what they want to discuss. No quotation marks, no markdown, no prefix like "Title:". If unclear, output exactly: none.
 
@@ -57,7 +59,11 @@ async function generateAgentChatTitleLlm(env: PaperBindings, firstMessage: strin
   const excerpt = t.length > 2000 ? `${t.slice(0, 2000)}…` : t;
   const model = env.OPENROUTER_TITLE_MODEL?.trim() || 'openai/gpt-4o-mini';
 
-  const res = await fetch(OPENROUTER_URL, {
+  let res: Response;
+  try {
+    res = await fetchWithRetry(
+      OPENROUTER_URL,
+      {
     method: 'POST',
     headers: getOpenRouterJsonHeaders(env, apiKey),
     body: JSON.stringify({
@@ -69,14 +75,26 @@ async function generateAgentChatTitleLlm(env: PaperBindings, firstMessage: strin
         { role: 'user', content: `First message:\n\n${excerpt}` },
       ],
     }),
-  });
+      },
+      { headersTimeoutMs: TITLE_TIMEOUT_MS, timeoutCoversBody: true, maxRetries: 1 }
+    );
+  } catch (err) {
+    console.warn('[agent-chat-title] OpenRouter request failed', err);
+    return undefined;
+  }
 
   if (!res.ok) {
     console.warn('[agent-chat-title] OpenRouter error', res.status);
     return undefined;
   }
 
-  const data = (await res.json()) as { choices?: Array<{ message?: { content?: string | null } }> };
+  let data: { choices?: Array<{ message?: { content?: string | null } }> };
+  try {
+    data = (await res.json()) as typeof data;
+  } catch (err) {
+    console.warn('[agent-chat-title] bad OpenRouter response body', err);
+    return undefined;
+  }
   const raw = data.choices?.[0]?.message?.content;
   if (raw == null || typeof raw !== 'string') return undefined;
 

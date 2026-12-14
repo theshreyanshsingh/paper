@@ -1,5 +1,6 @@
 import { auth } from '@/auth';
 import { deleteWorkspaceRecordings, lookupWorkspaceRecording } from '@/lib/recordings';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 import { NextResponse } from 'next/server';
 
 type Ctx = { params: Promise<{ workspaceId: string; recordingId: string }> };
@@ -18,19 +19,7 @@ export async function GET(_req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json(recording);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : '';
-    const m = /Worker request failed \((\d+)\)/.exec(msg);
-    const code = m ? Number(m[1]) : NaN;
-    if (code === 403) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
-    if (code === 404) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-    return NextResponse.json(
-      { error: msg || 'Recording lookup failed' },
-      { status: 502 }
-    );
+    return workerErrorResponse(error, 'Recording lookup failed');
   }
 }
 
@@ -48,9 +37,6 @@ export async function DELETE(_req: Request, { params }: Ctx): Promise<NextRespon
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Delete failed' },
-      { status: 502 }
-    );
+    return workerErrorResponse(error, 'Delete failed');
   }
 }

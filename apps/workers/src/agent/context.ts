@@ -7,6 +7,8 @@ export const DEFAULT_MAX_AGENT_TURNS = 12;
 export const DEEP_RESEARCH_MAX_MODEL_TURNS = 48;
 export const DEFAULT_MAX_AGENT_DEPTH = 3;
 export const MAX_TOOL_OUTPUT_CHARS = 24_000;
+/** Max `paper_delegate` sub-agent runs per root run (shared across all nesting levels). */
+export const MAX_DELEGATIONS_PER_RUN = 6;
 
 export type EmitFn = (
   seq: number,
@@ -36,4 +38,9 @@ export type AgentExecutionContext = {
    * blocking the user-visible stream. Safe to leave undefined for sub-agent runs.
    */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /**
+   * Shared, mutable delegation budget for the whole root run. Child contexts spread the parent
+   * context so they reference the same object. Created lazily at the root if absent.
+   */
+  delegationBudget?: { remaining: number };
 };

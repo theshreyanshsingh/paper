@@ -1,3 +1,5 @@
+import { WORKER_FETCH_TIMEOUT_MS } from '@/lib/worker-error-response';
+
 type EnsureWebWorkspaceInput = {
   webUserId: string;
   email: string;
@@ -27,6 +29,7 @@ export async function ensureWebWorkspace(
       name: input.name ?? null,
     }),
     cache: 'no-store',
+    signal: AbortSignal.timeout(WORKER_FETCH_TIMEOUT_MS),
   });
 
   if (!res.ok) {

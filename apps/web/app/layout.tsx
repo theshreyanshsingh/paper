@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { Instrument_Sans, Instrument_Serif, JetBrains_Mono } from 'next/font/google';
+import { Instrument_Sans, Instrument_Serif, JetBrains_Mono, Space_Grotesk } from 'next/font/google';
 import { Providers } from '@/components/providers';
 import { siteDescription, siteName, siteUrl } from '@/lib/seo';
 import './globals.css';
@@ -15,6 +15,13 @@ const instrumentSans = Instrument_Sans({
   weight: 'variable',
   subsets: ['latin'],
   variable: '--font-sans',
+  display: 'swap',
+});
+
+/** Marketing pages use Space Grotesk (applied in the (marketing) layout via `--font-grotesk`). */
+const spaceGrotesk = Space_Grotesk({
+  subsets: ['latin'],
+  variable: '--font-grotesk',
   display: 'swap',
 });
 
@@ -49,7 +56,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en" className="bg-white" suppressHydrationWarning>
       <body
-        className={`${instrumentSans.className} ${instrumentSerif.variable} ${instrumentSans.variable} ${jetbrainsMono.variable} min-h-dvh bg-white text-sm font-sans antialiased text-neutral-800`}
+        className={`${instrumentSans.className} ${instrumentSerif.variable} ${instrumentSans.variable} ${jetbrainsMono.variable} ${spaceGrotesk.variable} min-h-dvh bg-white text-sm font-sans antialiased text-neutral-800`}
       >
         <Providers>{children}</Providers>
       </body>

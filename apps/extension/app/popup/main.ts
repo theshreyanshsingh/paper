@@ -861,7 +861,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     recProgress.textContent = 'Finishing upload';
     try {
       const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE })) as
-        | { ok: true }
+        | { ok: true; finalized?: boolean; pendingParts?: number }
         | { ok: false; error?: string }
         | undefined;
       if (r && r.ok === false) {
@@ -872,7 +872,14 @@ async function renderReady(mode: RecordingMode): Promise<void> {
         setStatus(out.kind, out.message);
         return;
       }
-      setStatus('info', 'Your recording is saved. Opening the recording page.');
+      if (r && r.ok && r.finalized === false) {
+        setStatus(
+          'info',
+          `Recording saved on this computer. ${r.pendingParts ?? 0} part(s) are still uploading in the background and will finish automatically, even after a restart.`
+        );
+      } else {
+        setStatus('info', 'Your recording is saved. Opening the recording page.');
+      }
       recStateSpin.hidden = true;
       captureFlowTimer = setTimeout(() => {
         leaveCaptureState();

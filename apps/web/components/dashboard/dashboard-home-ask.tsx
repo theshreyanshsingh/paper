@@ -775,6 +775,20 @@ function groupTranscriptRows(transcript: ChatTurn[]): TranscriptRow[] {
   return out;
 }
 
+/**
+ * Transcript turn index at which each grouped row starts (plus the total). Precomputed so render
+ * code never mutates a counter that is also captured by JSX keys / callbacks.
+ */
+function transcriptRowStartOffsets(rows: TranscriptRow[]): { starts: number[]; total: number } {
+  const starts: number[] = [];
+  let acc = 0;
+  for (const row of rows) {
+    starts.push(acc);
+    acc += row.kind === 'user' ? 1 : row.messages.length;
+  }
+  return { starts, total: acc };
+}
+
 function combinedAssistantMarkdown(
   messages: Array<Extract<ChatTurn, { role: 'assistant' }>>
 ): string {
@@ -2432,6 +2446,8 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
 
       const recordingIdsForBody =
         pendingRecording != null ? [pendingRecording.recordingId] : undefined;
+      /** Attached recordings can live in a team workspace; the route must use that workspace. */
+      const workspaceIdForBody = pendingRecording != null ? pendingRecording.workspaceId : undefined;
 
       setConversationActive(true);
       setAgentError(null);
@@ -2518,6 +2534,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
           clientMessageId,
           ...(refs.length ? { attachments: refs } : {}),
           ...(recordingIdsForBody?.length ? { recordingIds: recordingIdsForBody } : {}),
+          ...(workspaceIdForBody ? { workspaceId: workspaceIdForBody } : {}),
           clientContext: {
             utcIso: new Date().toISOString(),
             timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -2758,18 +2775,19 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                 ) : null}
                 {(() => {
                   const grouped = groupTranscriptRows(transcript);
-                  let cum = 0;
+                  const { starts: rowStarts, total: totalTurns } = transcriptRowStartOffsets(grouped);
                   const out: ReactNode[] = [];
                   const canBranchFromUrl = UUID_RE.test(
                     (threadFromUrl?.trim() || threadId?.trim()) ?? ''
                   );
                   for (let gi = 0; gi < grouped.length; gi++) {
                     const row = grouped[gi]!;
+                    const rowStart = rowStarts[gi]!;
                     if (
                       branchInheritedTurnCount !== null &&
-                      cum === branchInheritedTurnCount
+                      rowStart === branchInheritedTurnCount
                     ) {
-                      out.push(<BranchedOffDivider key={`branch-off-${cum}`} />);
+                      out.push(<BranchedOffDivider key={`branch-off-${rowStart}`} />);
                     }
                     if (row.kind === 'user') {
                       const m = row.message;
@@ -2789,7 +2807,6 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                           {m.text}
                         </ChatMessageBlock>
                       );
-                      cum += 1;
                       continue;
                     }
                     const rawAssistants = row.messages;
@@ -2799,7 +2816,6 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                         am.text.trim().length > 0 || (am.attachments?.length ?? 0) > 0
                     );
                     if (msgs.length === 0) {
-                      cum += assistantGroupLen;
                       continue;
                     }
                     const md = combinedAssistantMarkdown(msgs);
@@ -2830,7 +2846,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                           canBranchFromUrl
                             ? () =>
                                 void branchIntoNewChat({
-                                  endExclusive: cum + assistantGroupLen,
+                                  endExclusive: rowStart + assistantGroupLen,
                                   ...(anchorForBranch
                                     ? { branchAnchorMessageId: anchorForBranch }
                                     : {}),
@@ -2844,13 +2860,12 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                         {md}
                       </ChatMessageBlock>
                     );
-                    cum += assistantGroupLen;
                   }
                   if (
                     branchInheritedTurnCount !== null &&
-                    cum === branchInheritedTurnCount
+                    totalTurns === branchInheritedTurnCount
                   ) {
-                    out.push(<BranchedOffDivider key={`branch-off-tail-${cum}`} />);
+                    out.push(<BranchedOffDivider key={`branch-off-tail-${totalTurns}`} />);
                   }
                   return out;
                 })()}

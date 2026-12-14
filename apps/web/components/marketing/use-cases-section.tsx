@@ -1,5 +1,5 @@
 import { MotionSection } from '@/components/marketing/motion-section';
-import { mktContainer, mktKickerPill, mktSerifTitle } from '@/lib/marketing';
+import { mktKickerPill, mktSectionTitle, mktWide } from '@/lib/marketing';
 
 const cases = [
   {
@@ -31,20 +31,22 @@ const cases = [
 export function UseCasesSection() {
   return (
     <MotionSection className="bg-white">
-      <div className={`${mktContainer} py-16 sm:py-20`}>
+      <div className={`${mktWide} py-14 sm:py-20`}>
         <p className={mktKickerPill}>Use cases</p>
-        <h2 className={`${mktSerifTitle} text-3xl sm:text-4xl`}>Built for teams</h2>
-        <p className="mt-2 max-w-2xl font-sans text-sm text-neutral-600">
+        <h2 className={mktSectionTitle}>
+          Designed around <span className="text-neutral-500">how your team actually meets</span>
+        </h2>
+        <p className="mt-4 max-w-2xl font-sans text-base leading-relaxed text-neutral-600">
           Paper fits roles where meetings produce real commitments and detail you need after the call ends.
         </p>
         <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {cases.map((c) => (
             <article
               key={c.title}
-              className="rounded-xl border border-neutral-200 bg-neutral-50/80 p-5 font-sans text-sm leading-relaxed text-neutral-800"
+              className="rounded-2xl border border-neutral-200 bg-neutral-50/60 p-6 font-sans text-sm leading-relaxed text-neutral-800"
             >
-              <h3 className="font-semibold text-neutral-900">{c.title}</h3>
-              <p className="mt-2">{c.body}</p>
+              <h3 className="text-base font-semibold text-neutral-900">{c.title}</h3>
+              <p className="mt-2 text-neutral-600">{c.body}</p>
             </article>
           ))}
         </div>

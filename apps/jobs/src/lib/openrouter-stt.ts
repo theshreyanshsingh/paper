@@ -1,4 +1,9 @@
 import { getOpenRouterBaseUrl, getOpenRouterJsonHeaders } from './openrouter-client';
+import { errorForResponse, fetchRetry, permanentError, retryableError } from './http';
+
+/** Per-attempt timeout for a multimodal STT request (20 s clip ≈ a few seconds normally). */
+const STT_TIMEOUT_MS = 180_000;
+const STT_ATTEMPTS = 3;
 
 /** Must match extension `CHUNK_MS` in `offscreen/index.ts` (MediaRecorder time slice). */
 export const RECORDING_TIMESLICE_MS = 20_000;
@@ -58,13 +63,13 @@ export async function transcribeWebmWithOpenRouter(
   opts?: { model?: string }
 ): Promise<string> {
   if (buf.byteLength > MAX_WEBM_STT_BYTES) {
-    throw new Error(
+    throw permanentError(
       `Recording too large for a single STT request (${buf.byteLength} bytes > ${MAX_WEBM_STT_BYTES}). Shorten the capture or add chunked STT.`
     );
   }
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('OPENROUTER_API_KEY is not set');
+    throw permanentError('OPENROUTER_API_KEY is not set');
   }
   const model =
     opts?.model?.trim() ||
@@ -75,7 +80,6 @@ export async function transcribeWebmWithOpenRouter(
   }
   const b64 = buf.toString('base64');
   const hasVideo = webmBufferHasVideoTrack(buf);
-  // eslint-disable-next-line no-console
   console.log('[stt] OpenRouter request', { model, bytes: buf.byteLength, hasVideo, b64Mib: (b64.length / (1024 * 1024)).toFixed(2) });
   const t0 = Date.now();
   const content: ChatContent = hasVideo
@@ -88,22 +92,25 @@ export async function transcribeWebmWithOpenRouter(
         { type: 'input_audio', input_audio: { data: b64, format: 'webm' } },
       ];
 
-  const res = await fetch(`${getOpenRouterBaseUrl()}/chat/completions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: 'user' as const, content }],
-    }),
-  });
-  // eslint-disable-next-line no-console
+  const res = await fetchRetry(
+    `${getOpenRouterBaseUrl()}/chat/completions`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user' as const, content }],
+      }),
+    },
+    { timeoutMs: STT_TIMEOUT_MS, attempts: STT_ATTEMPTS, baseDelayMs: 2_000, label: 'OpenRouter STT' }
+  );
   console.log('[stt] OpenRouter response', { ms: Date.now() - t0, status: res.status, ok: res.ok });
   if (!res.ok) {
     const t = await res.text();
     // Rare: heuristics miss video codec string; last resort for 400 is video_url + audio/* mime.
     if (res.status === 400 && !hasVideo) {
       const tRetry = Date.now();
-      const retry = await fetch(`${getOpenRouterBaseUrl()}/chat/completions`, {
+      const retry = await fetchRetry(`${getOpenRouterBaseUrl()}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
         body: JSON.stringify({
@@ -118,8 +125,7 @@ export async function transcribeWebmWithOpenRouter(
             },
           ],
         }),
-      });
-      // eslint-disable-next-line no-console
+      }, { timeoutMs: STT_TIMEOUT_MS, attempts: STT_ATTEMPTS, label: 'OpenRouter STT (audio as video_url)' });
       console.log('[stt] OpenRouter retry (audio webm as video_url)', { ms: Date.now() - tRetry, status: retry.status });
       if (retry.ok) {
         const j2 = (await retry.json()) as {
@@ -159,12 +165,24 @@ export async function transcribeWebmWithOpenRouterTimedSegments(
   opts?: { model?: string }
 ): Promise<TimedTranscriptSegment[]> {
   const raw = await transcribeWebmWithOpenRouterPrompt(buf, transcribeTimedText, opts);
+  if (!raw.trim()) {
+    // Gemini occasionally returns 200 with null content; never treat that as "no speech".
+    throw retryableError('OpenRouter STT returned an empty response');
+  }
   const parsed = parseTimedTranscriptJson(raw);
-  if (!parsed) {
-    console.warn('[stt] timed transcript JSON parse failed, raw=%j', raw.slice(0, 500));
+  if (parsed) {
+    return parsed;
+  }
+  console.warn('[stt] timed transcript JSON parse failed; falling back to plain transcript. raw=%j', raw.slice(0, 300));
+  // The model ignored the JSON instruction. Keep the words instead of dropping the whole clip:
+  // if the reply looks like a plain transcript use it, otherwise re-ask for plain text.
+  const looksLikeJson = /^\s*(```|\{|\[)/.test(raw);
+  const plain = (looksLikeJson ? await transcribeWebmWithOpenRouter(buf, opts) : raw).trim();
+  if (!plain || /^\(?no speech detected\)?\.?$/i.test(plain)) {
     return [];
   }
-  return parsed;
+  const approxSec = Math.max(1, Math.round(RECORDING_TIMESLICE_MS / 1000));
+  return [{ startSec: 0, endSec: approxSec, text: plain }];
 }
 
 async function transcribeWebmWithOpenRouterPrompt(
@@ -173,13 +191,13 @@ async function transcribeWebmWithOpenRouterPrompt(
   opts?: { model?: string }
 ): Promise<string> {
   if (buf.byteLength > MAX_WEBM_STT_BYTES) {
-    throw new Error(
+    throw permanentError(
       `Recording too large for a single STT request (${buf.byteLength} bytes > ${MAX_WEBM_STT_BYTES}). Shorten the capture or add chunked STT.`
     );
   }
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('OPENROUTER_API_KEY is not set');
+    throw permanentError('OPENROUTER_API_KEY is not set');
   }
   const model =
     opts?.model?.trim() ||
@@ -202,17 +220,21 @@ async function transcribeWebmWithOpenRouterPrompt(
         { type: 'input_audio', input_audio: { data: b64, format: 'webm' } },
       ];
 
-  const res = await fetch(`${getOpenRouterBaseUrl()}/chat/completions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: 'user' as const, content }],
-    }),
-  });
+  const res = await fetchRetry(
+    `${getOpenRouterBaseUrl()}/chat/completions`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user' as const, content }],
+      }),
+    },
+    { timeoutMs: STT_TIMEOUT_MS, attempts: STT_ATTEMPTS, baseDelayMs: 2_000, label: 'OpenRouter STT' }
+  );
   console.log('[stt] OpenRouter response', { ms: Date.now() - t0, status: res.status, ok: res.ok });
   if (!res.ok) {
-    throw new Error(`OpenRouter STT failed (${res.status}): ${(await res.text()).slice(0, 1_200)}`);
+    throw await errorForResponse('OpenRouter STT', res);
   }
   const j = (await res.json()) as {
     choices?: Array<{ message?: { content?: string | null | Array<{ type?: string; text?: string }> } }>;

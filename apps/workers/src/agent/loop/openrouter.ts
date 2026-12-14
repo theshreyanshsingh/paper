@@ -12,18 +12,63 @@ export type AccumulatedAssistant = {
   tool_calls?: AccumulatedAssistantToolCall[];
 };
 
+/** Abort the upstream stream if no bytes arrive for this long (stalled provider connection). */
+export const OPENROUTER_STREAM_IDLE_TIMEOUT_MS = 90_000;
+
+const STREAM_IDLE_ERROR_NAME = 'StreamIdleTimeoutError';
+
+function streamIdleTimeoutError(ms: number): Error {
+  const e = new Error(`OpenRouter stream idle for ${Math.round(ms / 1000)}s`);
+  e.name = STREAM_IDLE_ERROR_NAME;
+  return e;
+}
+
+async function readWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleMs: number
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(streamIdleTimeoutError(idleMs)), idleMs);
+  });
+  try {
+    return await Promise.race([reader.read(), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Parse ReadableStream produced by fetch(... stream:true). Emits parsed JSON chunks and [DONE]. */
 export async function* parseOpenAiSseBody(
-  body: ReadableStream<Uint8Array>
+  body: ReadableStream<Uint8Array>,
+  opts?: { idleTimeoutMs?: number }
 ): AsyncGenerator<{ json: Record<string, unknown> } | { doneMarker: true }> {
+  const idleMs = opts?.idleTimeoutMs ?? OPENROUTER_STREAM_IDLE_TIMEOUT_MS;
   const reader = body.getReader();
   const dec = new TextDecoder();
   let buf = '';
+  let finished = false;
 
   try {
     for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await readWithIdleTimeout(reader, idleMs);
+      } catch (err) {
+        if (err instanceof Error && err.name === STREAM_IDLE_ERROR_NAME) {
+          try {
+            await reader.cancel(err);
+          } catch {
+            /* noop */
+          }
+        }
+        throw err;
+      }
+      const { value, done } = chunk;
+      if (done) {
+        finished = true;
+        break;
+      }
       buf += dec.decode(value, { stream: true });
       const parts = buf.split('\n');
       buf = parts.pop() ?? '';
@@ -44,8 +89,31 @@ export async function* parseOpenAiSseBody(
       }
     }
   } finally {
-    reader.releaseLock();
+    if (!finished) {
+      // Consumer stopped early (break / throw): release the upstream connection.
+      reader.cancel().catch(() => undefined);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
   }
+}
+
+/** Replace unparseable / non-object tool-call `arguments` with `'{}'` so persisted history stays valid. */
+export function sanitizeToolCallArguments(calls: AccumulatedAssistantToolCall[]): AccumulatedAssistantToolCall[] {
+  return calls.map((tc) => {
+    const args = tc.function?.arguments ?? '';
+    let ok = false;
+    try {
+      const v = JSON.parse(args) as unknown;
+      ok = v != null && typeof v === 'object' && !Array.isArray(v);
+    } catch {
+      ok = false;
+    }
+    return ok ? tc : { ...tc, function: { ...tc.function, arguments: '{}' } };
+  });
 }
 
 export type ToolPiece = { index: number; id: string; name: string; arguments: string };

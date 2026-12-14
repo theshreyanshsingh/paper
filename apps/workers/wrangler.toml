@@ -12,6 +12,10 @@ pattern = "papi.nearzero.dev"
 zone_name = "nearzero.dev"
 custom_domain = true
 
+# Recording pipeline reconciler (src/lib/recording-reconcile.ts).
+[triggers]
+crons = ["*/10 * * * *"]
+
 [observability]
 enabled = true
 

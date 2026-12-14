@@ -3,6 +3,15 @@ import { createWorkerRegistry } from './create-worker-registry';
 import { startEnqueueHttpServer } from './lib/enqueue-http';
 import { explainRedisUrlIfLikelyMalformed } from './lib/redis-url';
 
+/**
+ * Safety net: no outbound request may hang a worker loop forever. Calls that pass their own
+ * `signal` (STT, internal API) keep it; everything else gets a 5-minute ceiling.
+ */
+const DEFAULT_FETCH_TIMEOUT_MS = 5 * 60_000;
+const nativeFetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+  nativeFetch(input, init?.signal ? init : { ...init, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) })) as typeof fetch;
+
 const redisUrl = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 
 export function createRedis(): Redis {
@@ -56,7 +65,11 @@ async function main(): Promise<void> {
   }
   const registry = createWorkerRegistry({ redis, blockingClients });
   await registry.start();
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log('paper-jobs: shutting down (waiting for in-flight jobs)');
     await registry.stop();
     for (const client of blockingClients) {
       client.disconnect();
@@ -66,7 +79,9 @@ async function main(): Promise<void> {
   };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
-  // eslint-disable-next-line no-console
+  process.on('unhandledRejection', (reason) => {
+    console.error('[paper-jobs] unhandledRejection', reason);
+  });
   console.log(
     'paper-jobs: workers online',
     `concurrency=${concurrency}`,

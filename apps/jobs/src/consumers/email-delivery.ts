@@ -13,7 +13,6 @@ export async function processEmailDelivery(ev: EmailDeliveryEvent): Promise<void
     if (dup.ok) {
       const d = (await dup.json()) as { delivered?: boolean };
       if (d.delivered) {
-        // eslint-disable-next-line no-console
         console.log('[email] skip (already in D1 log)', ev.idempotencyKey);
         return;
       }

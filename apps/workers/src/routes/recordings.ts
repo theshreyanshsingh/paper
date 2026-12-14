@@ -35,9 +35,49 @@ const finalizeBodySchema = z.object({
    */
   captureStartedAtSec: z.number().int().min(0).optional(),
   captureEndedAtSec: z.number().int().min(0).optional(),
+  /**
+   * Set by the extension when some parts could not be uploaded after all retries. The Worker then
+   * finalizes with whatever reached R2 (a transcript with a gap beats no transcript at all).
+   */
+  allowPartial: z.boolean().optional(),
 });
 
 const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
+
+async function requeueMergeAfterLatePart(
+  env: PaperBindings,
+  workspaceId: string,
+  recordingId: string,
+  r2Prefix: string
+): Promise<void> {
+  const rec = await env.DB.prepare('SELECT uploaded_parts, started_at, ended_at FROM recordings WHERE id = ?1')
+    .bind(recordingId)
+    .first<{ uploaded_parts: number; started_at: number | null; ended_at: number | null }>();
+  if (!rec) return;
+  const wall =
+    rec.started_at != null && rec.ended_at != null && rec.ended_at > rec.started_at ? rec.ended_at - rec.started_at : undefined;
+  const ev = recordingTranscriptionRequestedSchema.safeParse({
+    type: 'recording.transcription.requested',
+    workspaceId,
+    recordingId,
+    r2Prefix,
+    idempotencyKey: `rec-tx-${recordingId}-late-${rec.uploaded_parts}`,
+    occurredAt: new Date().toISOString(),
+    expectedParts: rec.uploaded_parts,
+    ...(wall != null ? { recordingWallClockSec: wall } : {}),
+  });
+  if (!ev.success) return;
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    "UPDATE recordings SET status = 'processing', expected_parts = MAX(COALESCE(expected_parts, 0), ?1), updated_at = ?2 WHERE id = ?3"
+  )
+    .bind(rec.uploaded_parts, now, recordingId)
+    .run();
+  const q = await lpushDomainEvent(env, ev.data);
+  if (!q.ok) {
+    console.warn('[recordings] late-part merge enqueue failed (reconciler will retry)', recordingId, q.error);
+  }
+}
 
 async function participantEmailsAllowedForUser(
   db: NonNullable<PaperBindings['DB']>,
@@ -146,13 +186,20 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
   if (!Number.isInteger(part) || part < 0) {
     return c.json({ error: 'Invalid part' }, 400);
   }
+  if (part > 100_000) {
+    return c.json({ error: 'Invalid part' }, 400);
+  }
   const row = await c.env.DB.prepare(
-    'SELECT id, user_id, r2_prefix, workspace_id FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, r2_prefix, workspace_id, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(rid, workspaceId)
-    .first<{ id: string; user_id: string; r2_prefix: string | null; workspace_id: string }>();
+    .first<{ id: string; user_id: string; r2_prefix: string | null; workspace_id: string; status: string }>();
   if (!row || row.user_id !== ext.sub) {
     return c.json({ error: 'Not found' }, 404);
+  }
+  if (row.status === 'aborted') {
+    // 410 tells the extension's upload queue to drop this recording instead of retrying forever.
+    return c.json({ error: 'Recording was aborted' }, 410);
   }
   if (!row.r2_prefix) {
     return c.json({ error: 'Missing r2 prefix' }, 500);
@@ -164,8 +211,19 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
   }
   const buf = await new Response(body).arrayBuffer();
   const size = buf.byteLength;
+  if (size < 1) {
+    return c.json({ error: 'Empty body' }, 400);
+  }
+  if (size > 50 * 1024 * 1024) {
+    return c.json({ error: 'Part too large' }, 413);
+  }
   const checksum = c.req.header('x-paper-part-sha256') ?? c.req.header('X-Paper-Part-Sha256') ?? null;
   const contentType = c.req.header('content-type') ?? 'application/octet-stream';
+  const existed = await c.env.DB.prepare(
+    'SELECT 1 AS x FROM recording_parts WHERE recording_id = ?1 AND part_index = ?2'
+  )
+    .bind(rid, part)
+    .first<{ x: number }>();
   await putR2Object(c.env, key, buf, { contentType });
   const now = Math.floor(Date.now() / 1000);
   const partId = crypto.randomUUID();
@@ -202,8 +260,14 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
   if (partEv.success) {
     const q = await lpushDomainEvent(c.env, partEv.data);
     if (!q.ok && q.configured) {
+      // Not fatal: the merge step transcribes any part that has no STT row yet.
       console.warn('[recordings] part STT enqueue failed', rid, part, q.error);
     }
+  }
+  if (!existed && (row.status === 'processing' || row.status === 'ready' || row.status === 'failed')) {
+    // Late part (extension flushed its offline queue after finalize): re-run the merge so the
+    // transcript includes it. The merge is idempotent (segments are replaced).
+    await requeueMergeAfterLatePart(c.env, workspaceId, rid, row.r2_prefix);
   }
   return c.json({ ok: true, r2Key: key, partIndex: part, sizeBytes: size, checksum });
 });
@@ -376,7 +440,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     return c.json({ error: p.error.flatten() }, 400);
   }
   const rec = await c.env.DB.prepare(
-    'SELECT id, user_id, r2_prefix, uploaded_parts, started_at, ended_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, r2_prefix, uploaded_parts, expected_parts, status, started_at, ended_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(rid, workspaceId)
     .first<{
@@ -384,13 +448,26 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
       user_id: string;
       r2_prefix: string | null;
       uploaded_parts: number;
+      expected_parts: number | null;
+      status: string;
       started_at: number | null;
       ended_at: number | null;
     }>();
   if (!rec || rec.user_id !== ext.sub) {
     return c.json({ error: 'Not found' }, 404);
   }
-  if (rec.uploaded_parts < p.data.expectedParts) {
+  if (rec.status === 'aborted') {
+    return c.json({ error: 'Recording was aborted' }, 410);
+  }
+  /**
+   * Idempotent: the extension retries finalize after network errors, and the reconciler may have
+   * auto-finalized a recording whose extension went away. Parts that arrive after finalize
+   * re-trigger the merge from the part upload route. A `failed` recording is re-driven.
+   */
+  if (rec.status === 'processing' || rec.status === 'ready') {
+    return c.json({ ok: true, alreadyFinalized: true });
+  }
+  if (rec.uploaded_parts < p.data.expectedParts && !p.data.allowPartial) {
     return c.json(
       {
         error: 'Upload incomplete',
@@ -403,6 +480,10 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   if (!rec.r2_prefix) {
     return c.json({ error: 'Missing r2 prefix' }, 500);
   }
+  if (rec.uploaded_parts < p.data.expectedParts) {
+    console.warn('[recordings/finalize] partial upload', { recordingId: rid, uploaded: rec.uploaded_parts, expected: p.data.expectedParts });
+  }
+  const expectedParts = Math.max(p.data.expectedParts, rec.uploaded_parts);
   const now = Math.floor(Date.now() / 1000);
   const a = p.data.captureStartedAtSec;
   const b = p.data.captureEndedAtSec;
@@ -431,7 +512,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     r2Prefix: rec.r2_prefix,
     idempotencyKey: `rec-tx-${rid}`,
     occurredAt: new Date().toISOString(),
-    expectedParts: p.data.expectedParts,
+    expectedParts,
     ...(wallClockSec != null ? { recordingWallClockSec: wallClockSec } : {}),
   });
   if (!ev.success) {
@@ -440,11 +521,11 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   const q = await lpushDomainEvent(c.env, ev.data);
 
   const afterFinalizeDb = () => {
-    if (hasWritableR2Storage(c.env) && p.data.expectedParts > 0) {
+    if (hasWritableR2Storage(c.env) && expectedParts > 0) {
       scheduleMergeInWaitUntil(getExecutionContext(c), c.env, c.env.DB, {
         recordingId: rid,
         r2Prefix: rec.r2_prefix!,
-        expectedParts: p.data.expectedParts,
+        expectedParts,
       });
     }
   };
@@ -454,7 +535,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     await c.env.DB.prepare(
       'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5 WHERE id = ?6'
     )
-      .bind('ready', p.data.expectedParts, startAtSec, endAtSec, now, rid)
+      .bind('ready', expectedParts, startAtSec, endAtSec, now, rid)
       .run();
     afterFinalizeDb();
     return c.json({
@@ -470,12 +551,13 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
 
   if (!q.ok) {
     // R2 is complete; only the jobs HTTP bridge (→ Redis) failed. Do not 500: the client would
-    // think finalize failed. Mark upload complete; operator can fix REDIS / jobs and re-drive STT.
+    // think finalize failed. Keep the row in `processing` (NOT `ready` — that would show an empty
+    // transcript forever); the scheduled reconciler re-drives STT once jobs is reachable again.
     console.error('[recordings/finalize] enqueue failed', { recordingId: rid, error: q.error });
     await c.env.DB.prepare(
-      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5 WHERE id = ?6'
+      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, merge_error = ?7 WHERE id = ?6'
     )
-      .bind('ready', p.data.expectedParts, startAtSec, endAtSec, now, rid)
+      .bind('processing', expectedParts, startAtSec, endAtSec, now, rid, `enqueue failed: ${(q.error ?? '').slice(0, 300)}`)
       .run();
     afterFinalizeDb();
     return c.json({
@@ -488,9 +570,9 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   }
 
   await c.env.DB.prepare(
-    'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5 WHERE id = ?6'
+    'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, stt_attempts = 0, merge_error = NULL WHERE id = ?6'
   )
-    .bind('processing', p.data.expectedParts, startAtSec, endAtSec, now, rid)
+    .bind('processing', expectedParts, startAtSec, endAtSec, now, rid)
     .run();
   afterFinalizeDb();
   return c.json({ ok: true, enqueue: q });

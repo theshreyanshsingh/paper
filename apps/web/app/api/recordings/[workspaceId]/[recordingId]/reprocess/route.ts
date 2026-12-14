@@ -1,4 +1,5 @@
 import { auth } from '@/auth';
+import { WORKER_SLOW_FETCH_TIMEOUT_MS, workerErrorResponse } from '@/lib/worker-error-response';
 import { NextResponse } from 'next/server';
 
 type Ctx = { params: Promise<{ workspaceId: string; recordingId: string }> };
@@ -45,13 +46,11 @@ export async function POST(req: Request, { params }: Ctx): Promise<NextResponse>
         ...(openRouterSttModel != null ? { openRouterSttModel } : {}),
       }),
       cache: 'no-store',
+      signal: AbortSignal.timeout(WORKER_SLOW_FETCH_TIMEOUT_MS),
     });
     const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
     return NextResponse.json(data, { status: res.ok ? 200 : res.status });
   } catch (error) {
-    return NextResponse.json(
-      { ok: false, error: error instanceof Error ? error.message : 'Reprocess failed' },
-      { status: 502 }
-    );
+    return workerErrorResponse(error, 'Reprocess failed', { ok: false });
   }
 }

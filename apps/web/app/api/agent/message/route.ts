@@ -1,7 +1,11 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { agentAttachmentRefSchema, agentClientContextSchema } from '@paper/shared';
+import { isWorkerTimeoutError, WORKER_FETCH_TIMEOUT_MS } from '@/lib/worker-error-response';
 import { z } from 'zod';
+
+/** Max wait for the Worker to start the SSE response (headers), not for the whole stream. */
+const AGENT_STREAM_CONNECT_TIMEOUT_MS = 30_000;
 
 export const runtime = 'nodejs';
 /** Stream from Worker straight through — do not cache or statically optimize away. */
@@ -15,6 +19,8 @@ const bodySchema = z
     attachments: z.array(agentAttachmentRefSchema).max(5).optional(),
     recordingIds: z.array(z.string().min(1).max(128)).max(3).optional(),
     clientContext: agentClientContextSchema.optional(),
+    /** Workspace the message belongs to (e.g. attached team recording). Worker validates membership. */
+    workspaceId: z.string().min(1).max(128).optional(),
   })
   .superRefine((v, ctx) => {
     const hasText = v.text.trim().length > 0;
@@ -82,16 +88,75 @@ export async function POST(req: Request) {
       email: session.user.email,
       name: session.user.name,
     });
-    workspaceId = ew.workspaceId;
+    /**
+     * Prefer the client's workspace (e.g. a recording attached from a team workspace). The Worker
+     * validates that the user is a member of it, so this cannot be used to reach other workspaces.
+     */
+    workspaceId = body.workspaceId ?? ew.workspaceId;
   } catch (e) {
+    if (isWorkerTimeoutError(e)) {
+      return Response.json({ error: 'Workspace setup timed out' }, { status: 504 });
+    }
     const msg = e instanceof Error ? e.message : 'Workspace setup failed';
     return Response.json({ error: msg }, { status: 503 });
   }
 
-  const hdrs = internalSecret();
+  let hdrs: string;
+  try {
+    hdrs = internalSecret();
+  } catch (e) {
+    return Response.json(
+      { error: e instanceof Error ? e.message : 'Server misconfigured' },
+      { status: 502 }
+    );
+  }
+
   let threadId = body.threadId ?? null;
   if (!threadId) {
-    const ct = await fetch(`${workerBase()}/v1/internal/agent/threads`, {
+    try {
+      const ct = await fetch(`${workerBase()}/v1/internal/agent/threads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Paper-Internal': hdrs,
+        },
+        body: JSON.stringify({
+          webUserId: session.user.id,
+          workspaceId,
+        }),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(WORKER_FETCH_TIMEOUT_MS),
+      });
+      if (!ct.ok) {
+        return Response.json({ error: await workerErrorMessage(ct) }, { status: ct.status });
+      }
+      const created = (await ct.json()) as { threadId?: string };
+      if (!created || typeof created.threadId !== 'string' || !created.threadId) {
+        return Response.json({ error: 'Invalid worker response' }, { status: 502 });
+      }
+      threadId = created.threadId;
+    } catch (e) {
+      if (isWorkerTimeoutError(e)) {
+        return Response.json({ error: 'Creating the conversation timed out' }, { status: 504 });
+      }
+      return Response.json(
+        { error: e instanceof Error ? e.message : 'Could not create conversation' },
+        { status: 502 }
+      );
+    }
+  }
+
+  /**
+   * Connect timeout only: abort if the Worker doesn't send response headers in time. The timer is
+   * cleared once headers arrive so the SSE body can stream for as long as it needs.
+   */
+  const connectAbort = new AbortController();
+  const connectTimer = setTimeout(() => {
+    connectAbort.abort(new DOMException('Agent stream connect timed out', 'TimeoutError'));
+  }, AGENT_STREAM_CONNECT_TIMEOUT_MS);
+  let streamRes: Response;
+  try {
+    streamRes = await fetch(`${workerBase()}/v1/internal/agent/threads/${threadId}/messages`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -100,36 +165,26 @@ export async function POST(req: Request) {
       body: JSON.stringify({
         webUserId: session.user.id,
         workspaceId,
+        text: body.text,
+        ...(body.attachments?.length ? { attachments: body.attachments } : {}),
+        ...(body.recordingIds?.length ? { recordingIds: body.recordingIds } : {}),
+        clientMessageId: body.clientMessageId,
+        ...(body.clientContext ? { clientContext: body.clientContext } : {}),
       }),
       cache: 'no-store',
+      signal: connectAbort.signal,
     });
-    if (!ct.ok) {
-      return Response.json({ error: await workerErrorMessage(ct) }, { status: ct.status });
+  } catch (e) {
+    if (isWorkerTimeoutError(e)) {
+      return Response.json({ error: 'Agent request timed out', threadId }, { status: 504 });
     }
-    const created = (await ct.json()) as { threadId?: string };
-    if (!created.threadId) {
-      return Response.json({ error: 'Invalid worker response' }, { status: 502 });
-    }
-    threadId = created.threadId;
+    return Response.json(
+      { error: e instanceof Error ? e.message : 'Agent request failed', threadId },
+      { status: 502 }
+    );
+  } finally {
+    clearTimeout(connectTimer);
   }
-
-  const streamRes = await fetch(`${workerBase()}/v1/internal/agent/threads/${threadId}/messages`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Paper-Internal': hdrs,
-    },
-    body: JSON.stringify({
-      webUserId: session.user.id,
-      workspaceId,
-      text: body.text,
-      ...(body.attachments?.length ? { attachments: body.attachments } : {}),
-      ...(body.recordingIds?.length ? { recordingIds: body.recordingIds } : {}),
-      clientMessageId: body.clientMessageId,
-      ...(body.clientContext ? { clientContext: body.clientContext } : {}),
-    }),
-    cache: 'no-store',
-  });
 
   if (!streamRes.ok) {
     return Response.json({ error: await workerErrorMessage(streamRes), threadId }, { status: streamRes.status });

@@ -45,6 +45,8 @@ export type RecordingLookup = Omit<
   recordedByEmail: string | null;
   /** Set when merge failed in the worker (ops/debug). */
   mergeError?: string | null;
+  /** Unix seconds of the last server-side change (stuck-processing detection). */
+  updatedAt?: number | null;
   /** User-edited summary (markdown); when null, UI uses AI or transcript-derived text. */
   summaryMarkdown?: string | null;
   /** Jobs: full STT as raw markdown. */
@@ -69,6 +71,8 @@ export type RecordingLookup = Omit<
   }>;
 };
 
+import { WORKER_FETCH_TIMEOUT_MS } from '@/lib/worker-error-response';
+
 function workerBase(): string {
   return (process.env.PAPER_API_BASE ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
 }
@@ -87,6 +91,7 @@ async function postInternal<T>(path: string, body: unknown): Promise<T> {
     headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': internalSecret() },
     body: JSON.stringify(body),
     cache: 'no-store',
+    signal: AbortSignal.timeout(WORKER_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');

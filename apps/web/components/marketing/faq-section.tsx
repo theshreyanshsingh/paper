@@ -1,4 +1,4 @@
-import { mktContainer, mktKickerPill, mktSerifTitle } from '@/lib/marketing';
+import { mktKickerPill, mktSectionTitle } from '@/lib/marketing';
 import { MotionSection } from '@/components/marketing/motion-section';
 import { homeFaqEntries } from '@/lib/home-faq';
 
@@ -21,17 +21,17 @@ function IconChevron({ className }: { className?: string }) {
 
 export function FaqSection() {
   return (
-    <MotionSection className="bg-white">
-      <div className={`${mktContainer} py-20`}>
-        <p className={mktKickerPill}>FAQ</p>
-        <h2 className={`${mktSerifTitle} text-3xl sm:text-4xl md:text-5xl`}>
-          Frequently asked questions
-        </h2>
+    <MotionSection className="bg-white" id="faq">
+      <div className="mx-auto w-full min-w-0 max-w-3xl px-4 py-16 sm:px-6 sm:py-20">
+        <div className="text-center">
+          <p className={mktKickerPill}>FAQ</p>
+          <h2 className={mktSectionTitle}>Frequently asked questions</h2>
+        </div>
         <div className="mt-8 space-y-3 md:mt-10 md:space-y-4">
           {homeFaqEntries.map((f) => (
             <details
               key={f.q}
-              className="paper-faq group rounded-md border border-neutral-200 bg-white px-2 py-1 open:border-neutral-300"
+              className="paper-faq group rounded-xl border border-neutral-200 bg-white px-4 py-3 open:border-neutral-300"
             >
               <summary className="flex cursor-pointer list-none items-start justify-between gap-4 pr-0 text-left [&::-webkit-details-marker]:hidden">
                 <span className="min-w-0 font-sans text-sm font-medium leading-snug text-neutral-900">
