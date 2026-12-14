@@ -58,17 +58,20 @@ export async function jwtForNode({ token, user, account }: { token: JWT; user?: 
       name: user.name,
       image: user.image,
     });
-    try {
-      const { sendPostSignInEmail } = await import('@/lib/send-auth-email');
-      await sendPostSignInEmail({
-        to: u.email,
-        name: u.name ?? null,
-        provider: account.provider,
-        created: u.created,
+    // Fire and forget: a slow or failing mail Worker must not block sign-in.
+    const provider = account.provider;
+    void import('@/lib/send-auth-email')
+      .then(({ sendPostSignInEmail }) =>
+        sendPostSignInEmail({
+          to: u.email,
+          name: u.name ?? null,
+          provider,
+          created: u.created,
+        }),
+      )
+      .catch((error) => {
+        console.error('[auth] post-sign-in email failed', error);
       });
-    } catch (error) {
-      console.error('[auth] post-sign-in email failed', error);
-    }
     token.sub = u.id;
     token.email = u.email;
     token.name = u.name ?? undefined;

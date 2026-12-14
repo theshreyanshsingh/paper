@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { NextResponse } from 'next/server';
+import { workerHttpErrorResponse, workspaceSetupErrorResponse } from '@/lib/worker-error-response';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -37,8 +38,7 @@ export async function GET(req: Request): Promise<NextResponse> {
     });
     workspaceId = ew.workspaceId;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return NextResponse.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
   if (workspaceId !== workspaceIdParam) {
@@ -58,8 +58,7 @@ export async function GET(req: Request): Promise<NextResponse> {
   });
 
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return NextResponse.json({ error: text.slice(0, 2048) || `Upstream ${res.status}` }, { status: res.status });
+    return workerHttpErrorResponse(res, 'Could not load conversations');
   }
 
   const data = (await res.json()) as { threads?: unknown };

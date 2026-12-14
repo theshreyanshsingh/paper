@@ -6,6 +6,7 @@ import {
   embedEventSchema,
   mergeTimedSegmentsForCap,
   parseBrowserSpeechRawColumn,
+  recordingPartTranscriptionQueuedSchema,
 } from '@paper/shared';
 import type Redis from 'ioredis';
 import { generateRecordingAiSummaryLlm } from '../lib/openrouter-recording-summary';
@@ -16,19 +17,52 @@ import { getObjectBytes, listObjectKeysForPrefix } from '../lib/r2-s3-read';
 import { deferError, errMessage, internalApiConfig, internalFetch, internalFetchOk, retryableError } from '../lib/http';
 import { transcribePartObject, upsertPartStt } from './recording-part-stt';
 import { deleteEmbeddingsForMeeting } from '../repositories/vectors';
+import { bumpMergeGeneration, recordingVectorMeetingId } from '../lib/merge-generation';
 
-const synthMeetingId = (recordingId: string) => `rec:${recordingId}`;
+const synthMeetingId = recordingVectorMeetingId;
 
+/** Worker `segments-bulk` rejects longer segment text (400 → the whole merge would dead-letter). */
 const RECORDING_SEGMENT_TEXT_MAX = 64_000;
 const PART_STT_WAIT_MIN_MS = 60_000;
 const PART_STT_WAIT_CAP_MS = 4 * 60_000;
 const PART_STT_WAIT_INTERVAL_MS = 2_000;
+/** No new part row for this long ⇒ stop waiting and transcribe the rest inline. */
+const PART_STT_STALL_MS = 45_000;
+/**
+ * Regenerate fans every part out over the queue, so the wait is bounded by progress (stall) rather
+ * than a short cap; queued behind other work, the first rows can take a while to appear.
+ */
+const RETRANSCRIBE_WAIT_CAP_MS = 45 * 60_000;
+const RETRANSCRIBE_STALL_MS = 3 * 60_000;
 /** Parts still missing after the wait are transcribed inline by the merge job, this many at a time. */
 const INLINE_PART_STT_CONCURRENCY = 3;
-/** Longer than a worst-case merge (4 min wait + inline STT); released explicitly when done. */
+/**
+ * Renewed every `MERGE_LOCK_RENEW_MS` while the merge runs, so the TTL only matters when this
+ * process dies mid-merge. Released explicitly when done.
+ */
 const MERGE_LOCK_TTL_MS = 20 * 60_000;
+const MERGE_LOCK_RENEW_MS = 60_000;
+const RENEW_LOCK_LUA =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end";
 /** Retry the merge this many times when some parts failed STT before publishing with gaps. */
 const PARTIAL_FAILURE_RETRIES = 2;
+
+type MergeLock = { recordingId: string; lost: boolean };
+
+/** Another merge may own the recording now: never write segments / status after losing the lock. */
+function assertLockHeld(lock: MergeLock): void {
+  if (lock.lost) {
+    throw deferError(`merge lock for ${lock.recordingId} was lost; stopping before the next write`, 60_000);
+  }
+}
+
+/** Truncate to `max` UTF-16 units without splitting a surrogate pair. */
+function capSegmentText(text: string, max = RECORDING_SEGMENT_TEXT_MAX): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
 
 
 function formatMsClock(ms: number): string {
@@ -146,31 +180,86 @@ async function uploadedPartKeys(ev: RecordingTranscriptionRequestedEvent): Promi
   return out;
 }
 
+/** Queue a part STT job for every uploaded part (producer end, like the Worker's upload enqueue). */
+async function enqueuePartJobs(
+  ev: RecordingTranscriptionRequestedEvent,
+  uploaded: Map<number, string>,
+  redis: Redis
+): Promise<void> {
+  const runId = Date.now();
+  const occurredAt = new Date().toISOString();
+  const pipe = redis.pipeline();
+  let n = 0;
+  for (const [partIndex, r2ObjectKey] of uploaded) {
+    const p = recordingPartTranscriptionQueuedSchema.safeParse({
+      type: 'recording.part.transcription.queued',
+      workspaceId: ev.workspaceId,
+      recordingId: ev.recordingId,
+      partIndex,
+      r2ObjectKey,
+      idempotencyKey: `rec-${ev.recordingId}-part-${partIndex}-re-${runId}`,
+      occurredAt,
+      ...(ev.openRouterSttModel ? { openRouterSttModel: ev.openRouterSttModel } : {}),
+    });
+    if (!p.success) {
+      console.warn('[recording-stt] invalid part STT event (skipping)', ev.recordingId, partIndex, p.error.flatten());
+      continue;
+    }
+    pipe.lpush('paper:queue:transcription', JSON.stringify(p.data));
+    n++;
+  }
+  if (n > 0) {
+    await pipe.exec();
+  }
+  console.log('[recording-stt] retranscribe: queued part STT jobs', ev.recordingId, n, 'model', ev.openRouterSttModel ?? '(default)');
+}
+
 /**
  * Wait for the per-part STT jobs (queued at upload time) to land, then transcribe whatever is
  * still missing inline. A part whose STT failed (OpenRouter outage, crash, dropped queue event)
  * therefore no longer empties the whole transcript.
+ *
+ * `retranscribe` (user Regenerate): every part is queued again (with the requested model) so STT
+ * spreads across the worker loops, and rows that existed before this run never count as done.
+ * Only on the first attempt: a retry of the same request reuses the rows that run produced (the
+ * Worker deleted the older cache before enqueueing).
  */
-async function collectPartStt(ev: RecordingTranscriptionRequestedEvent): Promise<{ rows: PartSttRow[]; uploaded: number; failed: number }> {
+async function collectPartStt(
+  ev: RecordingTranscriptionRequestedEvent,
+  ctx: { redis: Redis; attempt?: number }
+): Promise<{ rows: PartSttRow[]; uploaded: number; failed: number }> {
   const uploaded = await uploadedPartKeys(ev);
   const want = uploaded.size;
-  let rows = await fetchRecordingPartStt(ev.recordingId);
+  const retranscribe = ev.retranscribe === true && (ctx.attempt ?? 0) === 0;
+  const cached = retranscribe
+    ? new Map((await fetchRecordingPartStt(ev.recordingId)).map((r) => [r.partIndex, r.text] as const))
+    : null;
+  const fetchRows = async (): Promise<PartSttRow[]> => {
+    const all = await fetchRecordingPartStt(ev.recordingId);
+    return cached ? all.filter((r) => cached.get(r.partIndex) !== r.text) : all;
+  };
+  if (retranscribe && want > 0) {
+    await enqueuePartJobs(ev, uploaded, ctx.redis);
+  }
+  let rows = await fetchRows();
   const have = () => new Set(rows.map((r) => r.partIndex));
   const missingCount = () => [...uploaded.keys()].filter((i) => !have().has(i)).length;
 
   if (missingCount() > 0) {
-    const budget = Math.min(PART_STT_WAIT_CAP_MS, PART_STT_WAIT_MIN_MS + missingCount() * 2_000);
+    const cap = retranscribe ? RETRANSCRIBE_WAIT_CAP_MS : PART_STT_WAIT_CAP_MS;
+    const stallMs = retranscribe ? RETRANSCRIBE_STALL_MS : PART_STT_STALL_MS;
+    const budget = Math.min(cap, PART_STT_WAIT_MIN_MS + missingCount() * 2_000);
     const deadline = Date.now() + budget;
     let lastProgressAt = Date.now();
     let lastCount = rows.length;
     while (Date.now() < deadline && missingCount() > 0) {
       console.log('[recording-stt] waiting for part STT rows', ev.recordingId, rows.length, '/', want);
       await new Promise((r) => setTimeout(r, PART_STT_WAIT_INTERVAL_MS));
-      rows = await fetchRecordingPartStt(ev.recordingId);
+      rows = await fetchRows();
       if (rows.length > lastCount) {
         lastCount = rows.length;
         lastProgressAt = Date.now();
-      } else if (Date.now() - lastProgressAt > 45_000) {
+      } else if (Date.now() - lastProgressAt > stallMs) {
         break; // no progress: the remaining part jobs are probably failing / lost.
       }
     }
@@ -229,7 +318,7 @@ export function segmentsFromPartStt(
         if (segEndMs <= segStartMs) {
           segEndMs = segStartMs + 1;
         }
-        out.push({ text: seg.text, startMs: segStartMs, endMs: segEndMs, speakerLabel: undefined });
+        out.push({ text: capSegmentText(seg.text), startMs: segStartMs, endMs: segEndMs, speakerLabel: undefined });
       }
       continue;
     }
@@ -238,7 +327,7 @@ export function segmentsFromPartStt(
     if (wallClockMs != null && endMs > wallClockMs) {
       endMs = Math.max(startMs + 1, wallClockMs);
     }
-    out.push({ text: p.text.trim(), startMs, endMs, speakerLabel: undefined });
+    out.push({ text: capSegmentText(p.text.trim()), startMs, endMs, speakerLabel: undefined });
   }
   return out;
 }
@@ -302,21 +391,42 @@ export async function processRecordingTranscription(
   }
   const startedAt = Date.now();
   const lastStartKey = `paper:merge:last-start:${ev.recordingId}`;
+  /**
+   * Keep the lock while the merge runs (inline STT of a long recording can exceed the TTL). A
+   * definite "not ours any more" marks it lost; the merge then stops before its next write. A Redis
+   * error is not a loss (the TTL still covers us) — the next successful renewal decides.
+   */
+  const lock: MergeLock = { recordingId: ev.recordingId, lost: false };
+  const renewTimer = setInterval(() => {
+    void ctx.redis
+      .eval(RENEW_LOCK_LUA, 1, lockKey, lockToken, String(MERGE_LOCK_TTL_MS))
+      .then((r) => {
+        if (r !== 1 && !lock.lost) {
+          lock.lost = true;
+          console.warn('[recording-stt] merge lock lost', ev.recordingId);
+        }
+      })
+      .catch((e: unknown) => console.warn('[recording-stt] merge lock renewal failed', ev.recordingId, errMessage(e)));
+  }, MERGE_LOCK_RENEW_MS);
   try {
     /**
      * Coalesce: a merge reads every part in R2, so a request queued before the last *successful*
      * merge started is already covered (bursts of late parts / re-drives collapse to ~2 merges).
      * 5 s margin for clock skew between the Worker (which stamps `occurredAt`) and this host.
+     * A user Regenerate is never covered: an ordinary merge reuses cached part STT.
      */
     const requestedAt = ev.occurredAt ? Date.parse(ev.occurredAt) : Number.NaN;
     const lastStart = Number((await ctx.redis.get(lastStartKey).catch(() => null)) ?? 0);
-    if (Number.isFinite(requestedAt) && lastStart > 0 && requestedAt + 5_000 < lastStart) {
+    if (!ev.retranscribe && Number.isFinite(requestedAt) && lastStart > 0 && requestedAt + 5_000 < lastStart) {
       console.log('[recording-stt] skip: already merged after this request', ev.recordingId);
       return;
     }
-    await runMerge(ev, ctx, base);
-    await ctx.redis.set(lastStartKey, String(startedAt), 'EX', 30 * 24 * 3600).catch(() => undefined);
+    await runMerge(ev, ctx, base, lock);
+    if (!lock.lost) {
+      await ctx.redis.set(lastStartKey, String(startedAt), 'EX', 30 * 24 * 3600).catch(() => undefined);
+    }
   } finally {
+    clearInterval(renewTimer);
     // Release only our own lock.
     await ctx.redis
       .eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end", 1, lockKey, lockToken)
@@ -327,7 +437,8 @@ export async function processRecordingTranscription(
 async function runMerge(
   ev: RecordingTranscriptionRequestedEvent,
   ctx: { redis: Redis; attempt?: number },
-  base: string
+  base: string,
+  lock: MergeLock
 ): Promise<void> {
   const { secret } = internalApiConfig();
 
@@ -363,7 +474,7 @@ async function runMerge(
     ];
   };
 
-  const part = await collectPartStt(ev);
+  const part = await collectPartStt(ev, ctx);
   if (part.rows.length > 0) {
     segments = segmentsFromPartStt(part.rows, wallClockMs);
     transcriptMarkdown = segmentsToTranscriptMarkdown(segments);
@@ -422,14 +533,19 @@ async function runMerge(
         : browserSpeechSummaryText.length >= 20
           ? browserSpeechSummaryText
           : markdownForLlm;
+  /**
+   * Summary input keeps time (one `[m:ss] text` line per segment) so the notes cite real
+   * timestamps; long transcripts are summarized in chunks, not cut (see the summary module).
+   */
+  const timedTranscriptForLlm = segments
+    .map((s) => `[${formatMsClock(s.startMs)}] ${s.text.replace(/\s+/g, ' ').trim()}`)
+    .join('\n');
   const summarySource =
-    combinedForLlm.length >= 100
-      ? combinedForLlm
-      : fullText.length >= 100
-        ? fullText
-        : browserSpeechSummaryText.length >= 100
-          ? browserSpeechSummaryText
-          : markdownForLlm;
+    timedTranscriptForLlm.length >= 100
+      ? timedTranscriptForLlm
+      : browserSpeechSummaryText.length >= 100
+        ? browserSpeechSummaryText
+        : timedTranscriptForLlm || markdownForLlm;
   /**
    * Kick off LLM title + summary in parallel **without awaiting**. They run alongside the segment
    * writes and embed enqueues below, so the user sees the transcript long before the (slow) LLM
@@ -442,7 +558,7 @@ async function runMerge(
       return undefined;
     }),
     generateRecordingAiSummaryLlm(summarySource).catch((e) => {
-      console.warn('[recording-stt] summary LLM error', e);
+      console.warn('[recording-stt] summary LLM failed after retries; publishing without summary', ev.recordingId, errMessage(e));
       return undefined;
     }),
   ]);
@@ -453,7 +569,11 @@ async function runMerge(
    * into one Worker call + one Redis pipeline (~hundreds of ms total).
    */
   if (segments.length > 0) {
+    assertLockHeld(lock);
     const meetingId = synthMeetingId(ev.recordingId);
+    // New generation first: embed events still queued from an earlier merge are dropped (and an
+    // in-flight one deletes what it just wrote), so the clear below can't be undone by them.
+    const mergeGeneration = await bumpMergeGeneration(ctx.redis, ev.recordingId);
     // A re-merge replaces every segment (new ids), so vectors from the previous merge would stay
     // searchable forever. Clear them first; the embed jobs queued below rebuild the index.
     if (process.env.DATABASE_URL) {
@@ -467,10 +587,12 @@ async function runMerge(
     const BATCH = 200;
     for (let off = 0; off < segments.length; off += BATCH) {
       const slice = segments.slice(off, off + BATCH);
-      // `replace` on the first batch makes a retried merge idempotent (no duplicated transcript).
+      assertLockHeld(lock);
+      // `replace` on the first batch makes a retried merge idempotent (no duplicated transcript);
+      // `startSequence` makes a retried later batch (timeout after commit) overwrite, not append.
       const r = await internalFetchOk(
         `/v1/workspaces/${encodeURIComponent(ev.workspaceId)}/recordings/${encodeURIComponent(ev.recordingId)}/segments-bulk`,
-        { method: 'POST', body: { segments: slice, replace: off === 0 } },
+        { method: 'POST', body: { segments: slice, replace: off === 0, startSequence: off } },
         { timeoutMs: 60_000 }
       );
       const j = (await r.json()) as {
@@ -489,6 +611,7 @@ async function runMerge(
           startMs: row.startMs,
           endMs: row.endMs,
           occurredAt: new Date().toISOString(),
+          mergeGeneration,
         });
         if (!evp.success) {
           console.warn('[recording-stt] invalid embed event (skipping)', evp.error.flatten());
@@ -517,6 +640,7 @@ async function runMerge(
    * Per `complete-stt` route, title is only set if currently empty, so the Phase 2 update is
    * additive and safe.
    */
+  assertLockHeld(lock);
   await postCompleteStt({
     recordingId: ev.recordingId,
     transcriptMarkdown,
@@ -525,6 +649,7 @@ async function runMerge(
 
   /** Phase 2 — wait for LLM, push title + summary as a follow-up update. */
   const [suggestedTitle, aiSummaryMarkdown] = await llmsPromise;
+  assertLockHeld(lock);
   // Transcript is already published; a failed summary update must not re-run the whole merge.
   const completeOk = await postCompleteStt({
     recordingId: ev.recordingId,

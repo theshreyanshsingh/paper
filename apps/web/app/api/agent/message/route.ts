@@ -1,7 +1,12 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { agentAttachmentRefSchema, agentClientContextSchema } from '@paper/shared';
-import { isWorkerTimeoutError, WORKER_FETCH_TIMEOUT_MS } from '@/lib/worker-error-response';
+import {
+  isWorkerTimeoutError,
+  WORKER_FETCH_TIMEOUT_MS,
+  workerHttpErrorResponse,
+  workspaceSetupErrorResponse,
+} from '@/lib/worker-error-response';
 import { z } from 'zod';
 
 /** Max wait for the Worker to start the SSE response (headers), not for the whole stream. */
@@ -19,7 +24,10 @@ const bodySchema = z
     attachments: z.array(agentAttachmentRefSchema).max(5).optional(),
     recordingIds: z.array(z.string().min(1).max(128)).max(3).optional(),
     clientContext: agentClientContextSchema.optional(),
-    /** Workspace the message belongs to (e.g. attached team recording). Worker validates membership. */
+    /**
+     * Workspace the thread lives in (its own workspace on follow-ups, or an attached team
+     * recording's on the first message). Worker validates membership.
+     */
     workspaceId: z.string().min(1).max(128).optional(),
   })
   .superRefine((v, ctx) => {
@@ -43,24 +51,6 @@ function internalSecret(): string {
   const internal = process.env.PAPER_INTERNAL_SECRET;
   if (!internal) throw new Error('PAPER_INTERNAL_SECRET is not set');
   return internal;
-}
-
-/** Normalize Worker JSON error bodies so the browser never sees nested JSON blobs. */
-async function workerErrorMessage(res: Response): Promise<string> {
-  const text = await res.text().catch(() => '');
-  const trimmed = text.trim();
-  if (!trimmed) return `Worker request failed (${res.status})`;
-  try {
-    const j = JSON.parse(trimmed) as { error?: unknown };
-    if (j && typeof j === 'object') {
-      const err = j.error;
-      if (typeof err === 'string') return err;
-      if (err != null) return String(err);
-    }
-  } catch {
-    /* not JSON */
-  }
-  return trimmed.slice(0, 4096);
 }
 
 export async function POST(req: Request) {
@@ -94,21 +84,15 @@ export async function POST(req: Request) {
      */
     workspaceId = body.workspaceId ?? ew.workspaceId;
   } catch (e) {
-    if (isWorkerTimeoutError(e)) {
-      return Response.json({ error: 'Workspace setup timed out' }, { status: 504 });
-    }
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return Response.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
   let hdrs: string;
   try {
     hdrs = internalSecret();
   } catch (e) {
-    return Response.json(
-      { error: e instanceof Error ? e.message : 'Server misconfigured' },
-      { status: 502 }
-    );
+    console.error('[agent/message]', e);
+    return Response.json({ error: 'Server misconfigured' }, { status: 502 });
   }
 
   let threadId = body.threadId ?? null;
@@ -128,7 +112,7 @@ export async function POST(req: Request) {
         signal: AbortSignal.timeout(WORKER_FETCH_TIMEOUT_MS),
       });
       if (!ct.ok) {
-        return Response.json({ error: await workerErrorMessage(ct) }, { status: ct.status });
+        return await workerHttpErrorResponse(ct, 'Could not create conversation');
       }
       const created = (await ct.json()) as { threadId?: string };
       if (!created || typeof created.threadId !== 'string' || !created.threadId) {
@@ -139,10 +123,8 @@ export async function POST(req: Request) {
       if (isWorkerTimeoutError(e)) {
         return Response.json({ error: 'Creating the conversation timed out' }, { status: 504 });
       }
-      return Response.json(
-        { error: e instanceof Error ? e.message : 'Could not create conversation' },
-        { status: 502 }
-      );
+      console.error('[agent/message] create thread failed', e);
+      return Response.json({ error: 'Could not create conversation' }, { status: 502 });
     }
   }
 
@@ -178,16 +160,14 @@ export async function POST(req: Request) {
     if (isWorkerTimeoutError(e)) {
       return Response.json({ error: 'Agent request timed out', threadId }, { status: 504 });
     }
-    return Response.json(
-      { error: e instanceof Error ? e.message : 'Agent request failed', threadId },
-      { status: 502 }
-    );
+    console.error('[agent/message] stream connect failed', e);
+    return Response.json({ error: 'Agent request failed', threadId }, { status: 502 });
   } finally {
     clearTimeout(connectTimer);
   }
 
   if (!streamRes.ok) {
-    return Response.json({ error: await workerErrorMessage(streamRes), threadId }, { status: streamRes.status });
+    return await workerHttpErrorResponse(streamRes, 'Agent request failed', { threadId });
   }
 
   const headersOut = new Headers({
@@ -197,6 +177,7 @@ export async function POST(req: Request) {
   });
   if (threadId) {
     headersOut.set('X-Paper-Agent-Thread-Id', threadId);
+    headersOut.set('X-Paper-Agent-Workspace-Id', workspaceId);
   }
 
   return new Response(streamRes.body, { headers: headersOut });

@@ -21,7 +21,7 @@ function IconChevron({ className }: { className?: string }) {
 
 export function FaqSection() {
   return (
-    <MotionSection className="bg-white" id="faq">
+    <MotionSection id="faq">
       <div className="mx-auto w-full min-w-0 max-w-3xl px-4 py-16 sm:px-6 sm:py-20">
         <div className="text-center">
           <p className={mktKickerPill}>FAQ</p>
@@ -31,7 +31,7 @@ export function FaqSection() {
           {homeFaqEntries.map((f) => (
             <details
               key={f.q}
-              className="paper-faq group rounded-xl border border-neutral-200 bg-white px-4 py-1 open:border-neutral-300 open:pb-3"
+              className="paper-faq group rounded-xl border border-neutral-200 bg-white px-4 py-1 open:border-neutral-400 open:pb-3"
             >
               <summary className="flex min-h-11 cursor-pointer list-none items-center py-2 justify-between gap-4 pr-0 text-left [&::-webkit-details-marker]:hidden">
                 <span className="min-w-0 font-sans text-sm font-medium leading-snug text-neutral-900">
@@ -39,7 +39,9 @@ export function FaqSection() {
                 </span>
                 <IconChevron className="paper-faq-chevron mt-0.5 h-5 w-5 shrink-0 text-neutral-500 transition-transform duration-200" />
               </summary>
-              <p className="mt-2 px-0 pb-1 font-sans text-sm leading-relaxed text-neutral-800">{f.a}</p>
+              <p className="mt-2 px-0 pb-1 font-sans text-sm leading-relaxed text-neutral-800">
+                {f.a}
+              </p>
             </details>
           ))}
         </div>

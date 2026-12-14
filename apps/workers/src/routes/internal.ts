@@ -1,6 +1,13 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { parseDomainEvent, recordingTranscriptionRequestedSchema, isAllowedDashboardChatModelId } from '@paper/shared';
+import type { D1PreparedStatement } from '@cloudflare/workers-types';
+import type { Context } from 'hono';
+import {
+  parseDomainEvent,
+  recordingEmbeddingsPurgeSchema,
+  recordingTranscriptionRequestedSchema,
+  isAllowedDashboardChatModelId,
+} from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
 import { ensureDefaultGeneralChannel } from '../lib/workspace-default-channel';
@@ -18,7 +25,12 @@ import {
   syncParticipantSharesForWorkspaceMember,
 } from '../lib/sync-participant-shares';
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
-import { deleteR2Object, getR2Object, hasWritableR2Storage, putR2Object } from '../lib/r2-put';
+import { getR2Object, hasWritableR2Storage, listR2Objects, putR2Object } from '../lib/r2-put';
+import {
+  enqueueR2PrefixDeleteStmt,
+  processPendingR2Deletes,
+  r2CleanupPrefixesForRecording,
+} from '../lib/r2-delete-outbox';
 import { chainLazyReadableByteStreams } from '../lib/r2-stream-chain';
 import { isStreamSentinelKey } from '../lib/recording-merge';
 import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
@@ -30,6 +42,21 @@ import { agentInternalRoutes } from './agent-internal';
 const app = new Hono<{ Bindings: PaperBindings }>();
 
 app.route('/agent', agentInternalRoutes);
+
+/** `waitUntil` when the runtime provides it (Hono's getter throws in tests); otherwise fire-and-forget. */
+function runInBackground(c: Context<{ Bindings: PaperBindings }>, p: Promise<unknown>): void {
+  let ec: { waitUntil?: (p: Promise<unknown>) => void } | undefined;
+  try {
+    ec = c.executionCtx;
+  } catch {
+    ec = undefined;
+  }
+  if (typeof ec?.waitUntil === 'function') {
+    ec.waitUntil(p);
+  } else {
+    void p;
+  }
+}
 
 function recordingWallDurationSec(
   startedAt: number | null,
@@ -51,6 +78,36 @@ type DbSegmentRow = {
   stt_model: string | null;
   created_at: number;
 };
+
+const SEGMENT_PAGE_SIZE = 1_000;
+/** Safety cap (~2 days of speech at a few seconds per segment); far above any real meeting. */
+const MAX_SEGMENTS_LOADED = 50_000;
+
+/** All transcript segments of a recording in sequence order, read in keyset pages. */
+async function loadAllRecordingSegments(
+  db: NonNullable<PaperBindings['DB']>,
+  recordingId: string
+): Promise<DbSegmentRow[]> {
+  const out: DbSegmentRow[] = [];
+  let after = -1;
+  while (out.length < MAX_SEGMENTS_LOADED) {
+    const page = await db
+      .prepare(
+        `SELECT id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at
+         FROM recording_transcript_segments
+         WHERE recording_id = ?1 AND sequence > ?2
+         ORDER BY sequence ASC
+         LIMIT ?3`
+      )
+      .bind(recordingId, after, SEGMENT_PAGE_SIZE)
+      .all<DbSegmentRow>();
+    const rows = page.results ?? [];
+    out.push(...rows);
+    if (rows.length < SEGMENT_PAGE_SIZE) break;
+    after = rows[rows.length - 1]!.sequence;
+  }
+  return out;
+}
 
 function segmentRowToCanonical(s: DbSegmentRow): CanonicalSegment {
   return {
@@ -214,7 +271,12 @@ app.post('/email-delivery/record', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }
-  const raw: unknown = await c.req.json();
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON' }, 400);
+  }
   const p = emailRecordSchema.safeParse(raw);
   if (!p.success) {
     return c.json({ error: p.error.flatten() }, 400);
@@ -374,13 +436,17 @@ app.post('/recording/:recordingId/part-stt', requireInternal, async (c) => {
     return c.json({ error: 'Not found' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
-  await c.env.DB.prepare(
-    `INSERT INTO recording_part_stt (recording_id, part_index, text, updated_at)
-     VALUES (?1, ?2, ?3, ?4)
-     ON CONFLICT(recording_id, part_index) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at`
-  )
-    .bind(recordingId, p.data.partIndex, p.data.text, now)
-    .run();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO recording_part_stt (recording_id, part_index, text, updated_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(recording_id, part_index) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at`
+    ).bind(recordingId, p.data.partIndex, p.data.text, now),
+    // Merge progress heartbeat: the reconciler re-drives `processing` rows by `updated_at`.
+    c.env.DB.prepare(
+      "UPDATE recordings SET updated_at = MAX(updated_at, ?1) WHERE id = ?2 AND status = 'processing'"
+    ).bind(now, recordingId),
+  ]);
   return c.json({ ok: true });
 });
 
@@ -566,28 +632,35 @@ app.post('/recording/list', requireInternal, async (c) => {
 
     const [sharedRows, sharedCountRow] = await Promise.all([
       c.env.DB.prepare(
+        /**
+         * Pick the page of ids first, then compute per-recording segment aggregates for just those
+         * rows (index lookups) instead of joining + grouping every segment of every match.
+         */
         `SELECT
-       r.id, r.workspace_id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
-       r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.created_at,
-       r.merged_r2_key, r.merged_at,
+       rec.id, rec.workspace_id, rec.title, rec.source_tab_title, rec.source_url, rec.status, rec.capture_mode,
+       rec.expected_parts, rec.uploaded_parts, rec.started_at, rec.ended_at, rec.created_at,
+       rec.merged_r2_key, rec.merged_at,
        u.name AS owner_name,
        u.email AS owner_email,
-       COUNT(s.id) as transcript_segment_count,
-       MAX(s.end_ms) as transcript_end_ms,
+       (SELECT COUNT(*) FROM recording_transcript_segments s WHERE s.recording_id = rec.id) as transcript_segment_count,
+       (SELECT MAX(s.end_ms) FROM recording_transcript_segments s WHERE s.recording_id = rec.id) as transcript_end_ms,
        (SELECT group_concat(lbl, char(31)) FROM (
          SELECT DISTINCT trim(speaker_label) AS lbl
          FROM recording_transcript_segments s3
-         WHERE s3.recording_id = r.id AND length(trim(coalesce(s3.speaker_label, ''))) > 0
+         WHERE s3.recording_id = rec.id AND length(trim(coalesce(s3.speaker_label, ''))) > 0
        )) as speaker_labels_csv
-     FROM recordings r
-     INNER JOIN recording_shares sh ON sh.recording_id = r.id AND sh.workspace_id = r.workspace_id
-     LEFT JOIN users u ON u.id = r.user_id
-     LEFT JOIN recording_transcript_segments s ON s.recording_id = r.id
-     WHERE sh.shared_with_user_id = ?
-       ${sharedWhereFragments.join('\n       ')}
-     GROUP BY r.id, r.workspace_id, r.user_id, u.name, u.email
-     ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
-     LIMIT ?`
+     FROM (
+       SELECT r.id
+       FROM recordings r
+       INNER JOIN recording_shares sh ON sh.recording_id = r.id AND sh.workspace_id = r.workspace_id
+       WHERE sh.shared_with_user_id = ?
+         ${sharedWhereFragments.join('\n         ')}
+       ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
+       LIMIT ?
+     ) page
+     INNER JOIN recordings rec ON rec.id = page.id
+     LEFT JOIN users u ON u.id = rec.user_id
+     ORDER BY COALESCE(rec.started_at, rec.created_at) DESC, rec.id DESC`
       )
         .bind(...sharedBinds)
         .all<{
@@ -705,24 +778,28 @@ app.post('/recording/list', requireInternal, async (c) => {
 
   const [mineRows, mineCountRow] = await Promise.all([
     c.env.DB.prepare(
+      /** Page of ids first, then per-row segment aggregates (see the shared-scope query above). */
       `SELECT
-       r.id, r.workspace_id, r.title, r.source_tab_title, r.source_url, r.status, r.capture_mode,
-       r.expected_parts, r.uploaded_parts, r.started_at, r.ended_at, r.created_at,
-       r.merged_r2_key, r.merged_at,
-       COUNT(s.id) as transcript_segment_count,
-       MAX(s.end_ms) as transcript_end_ms,
+       rec.id, rec.workspace_id, rec.title, rec.source_tab_title, rec.source_url, rec.status, rec.capture_mode,
+       rec.expected_parts, rec.uploaded_parts, rec.started_at, rec.ended_at, rec.created_at,
+       rec.merged_r2_key, rec.merged_at,
+       (SELECT COUNT(*) FROM recording_transcript_segments s WHERE s.recording_id = rec.id) as transcript_segment_count,
+       (SELECT MAX(s.end_ms) FROM recording_transcript_segments s WHERE s.recording_id = rec.id) as transcript_end_ms,
        (SELECT group_concat(lbl, char(31)) FROM (
          SELECT DISTINCT trim(speaker_label) AS lbl
          FROM recording_transcript_segments s3
-         WHERE s3.recording_id = r.id AND length(trim(coalesce(s3.speaker_label, ''))) > 0
+         WHERE s3.recording_id = rec.id AND length(trim(coalesce(s3.speaker_label, ''))) > 0
        )) as speaker_labels_csv
-     FROM recordings r
-     LEFT JOIN recording_transcript_segments s ON s.recording_id = r.id
-     WHERE r.workspace_id = ? AND r.user_id = ?
-       ${mineWhereFragments.join('\n       ')}
-     GROUP BY r.id, r.workspace_id
-     ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
-     LIMIT ?`
+     FROM (
+       SELECT r.id
+       FROM recordings r
+       WHERE r.workspace_id = ? AND r.user_id = ?
+         ${mineWhereFragments.join('\n         ')}
+       ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.id DESC
+       LIMIT ?
+     ) page
+     INNER JOIN recordings rec ON rec.id = page.id
+     ORDER BY COALESCE(rec.started_at, rec.created_at) DESC, rec.id DESC`
     )
       .bind(...mineBinds)
       .all<{
@@ -869,17 +946,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
   const participantEmails = (participantRows.results ?? [])
     .map((x) => x.email.trim())
     .filter((e) => e.length > 0);
-  const segments = await c.env.DB.prepare(
-    `SELECT id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at
-     FROM recording_transcript_segments
-     WHERE recording_id = ?1
-     ORDER BY sequence ASC
-     LIMIT 500`
-  )
-    .bind(r.id)
-    .all<DbSegmentRow>();
-
-  const baseSegmentRows: DbSegmentRow[] = segments.results ?? [];
+  const baseSegmentRows: DbSegmentRow[] = await loadAllRecordingSegments(c.env.DB, r.id);
 
   const variantLocaleRows = await c.env.DB.prepare(
     'SELECT language_id FROM recording_language_variants WHERE recording_id = ?1 ORDER BY language_id ASC'
@@ -1128,38 +1195,77 @@ app.post('/recording/delete', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const d1UserId = map.d1_user_id;
-  for (const recordingId of b.recordingIds) {
+  const now = Math.floor(Date.now() / 1000);
+  const stmts: D1PreparedStatement[] = [];
+  const prefixes: string[] = [];
+  const deleted: string[] = [];
+  for (const recordingId of new Set(b.recordingIds)) {
     const rec = await c.env.DB.prepare(
-      'SELECT id, merged_r2_key, browser_speech_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2 AND user_id = ?3'
+      'SELECT id, r2_prefix, merged_r2_key, browser_speech_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2 AND user_id = ?3'
     )
       .bind(recordingId, b.workspaceId, d1UserId)
-      .first<{ id: string; merged_r2_key: string | null; browser_speech_r2_key: string | null }>();
+      .first<{
+        id: string;
+        r2_prefix: string | null;
+        merged_r2_key: string | null;
+        browser_speech_r2_key: string | null;
+      }>();
     if (!rec) continue;
-    const parts = await c.env.DB.prepare('SELECT r2_key FROM recording_parts WHERE recording_id = ?1')
+    /**
+     * Audio is purged by the R2 delete outbox (cron), written in the same batch as the row delete,
+     * so a failed or cut-off R2 call can never orphan objects whose keys lived only in D1.
+     */
+    const parts = await c.env.DB.prepare('SELECT DISTINCT r2_key FROM recording_parts WHERE recording_id = ?1')
       .bind(recordingId)
       .all<{ r2_key: string }>();
-    for (const row of parts.results ?? []) {
-      try {
-        await deleteR2Object(c.env, row.r2_key);
-      } catch {
-        /* best-effort */
-      }
+    const recPrefixes = r2CleanupPrefixesForRecording(
+      rec,
+      (parts.results ?? []).map((row) => row.r2_key)
+    );
+    for (const prefix of recPrefixes) {
+      stmts.push(enqueueR2PrefixDeleteStmt(c.env.DB, prefix, now));
+      prefixes.push(prefix);
     }
-    if (rec.merged_r2_key) {
+    stmts.push(
+      c.env.DB.prepare('DELETE FROM recordings WHERE id = ?1 AND workspace_id = ?2 AND user_id = ?3').bind(
+        recordingId,
+        b.workspaceId,
+        d1UserId
+      )
+    );
+    deleted.push(recordingId);
+  }
+  if (stmts.length > 0) {
+    await c.env.DB.batch(stmts);
+  }
+  if (deleted.length > 0) {
+    /** Best effort, after the response: R2 purge now (cron retries) + search-vector purge in jobs. */
+    const background = (async () => {
       try {
-        await deleteR2Object(c.env, rec.merged_r2_key);
-      } catch {
-        /* best-effort */
+        await processPendingR2Deletes(c.env, prefixes);
+      } catch (e) {
+        console.warn('[recording/delete] immediate R2 cleanup failed; cron will retry', e);
       }
-    }
-    if (rec.browser_speech_r2_key) {
-      try {
-        await deleteR2Object(c.env, rec.browser_speech_r2_key);
-      } catch {
-        /* best-effort */
+      for (const recordingId of deleted) {
+        try {
+          const ev = recordingEmbeddingsPurgeSchema.safeParse({
+            type: 'recording.embeddings.purge',
+            workspaceId: b.workspaceId,
+            recordingId,
+            idempotencyKey: `rec-embed-purge-${recordingId}`,
+            occurredAt: new Date().toISOString(),
+          });
+          if (!ev.success) continue;
+          const q = await lpushDomainEvent(c.env, ev.data);
+          if (!q.ok) {
+            console.warn('[recording/delete] embeddings purge not enqueued', recordingId, q.error);
+          }
+        } catch (e) {
+          console.warn('[recording/delete] embeddings purge enqueue threw', recordingId, e);
+        }
       }
-    }
-    await c.env.DB.prepare('DELETE FROM recordings WHERE id = ?1').bind(recordingId).run();
+    })();
+    runInBackground(c, background);
   }
   return c.json({ ok: true });
 });
@@ -1339,6 +1445,7 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
     return c.json({ error: 'Recording has no media prefix' }, 400);
   }
   const now = Math.floor(Date.now() / 1000);
+  const resetStmts: D1PreparedStatement[] = [];
   if (rec.status === 'uploading') {
     // Allow recovering a recording whose extension died mid-capture (no part for 10+ minutes).
     const last = await c.env.DB.prepare('SELECT updated_at, uploaded_parts FROM recordings WHERE id = ?1')
@@ -1348,22 +1455,29 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
       return c.json({ error: 'Recording is still uploading' }, 409);
     }
     rec.expected_parts = last.uploaded_parts;
-    await c.env.DB.prepare('UPDATE recordings SET expected_parts = ?1, ended_at = COALESCE(ended_at, ?2) WHERE id = ?3')
-      .bind(last.uploaded_parts, last.updated_at, rec.id)
-      .run();
+    resetStmts.push(
+      c.env.DB.prepare('UPDATE recordings SET expected_parts = ?1, ended_at = COALESCE(ended_at, ?2) WHERE id = ?3').bind(
+        last.uploaded_parts,
+        last.updated_at,
+        rec.id
+      )
+    );
   }
 
-  await c.env.DB.prepare('DELETE FROM recording_language_variants WHERE recording_id = ?1')
-    .bind(rec.id)
-    .run();
-  await c.env.DB.prepare('DELETE FROM recording_transcript_segments WHERE recording_id = ?1')
-    .bind(rec.id)
-    .run();
-  await c.env.DB.prepare(
-    'UPDATE recordings SET status = ?1, updated_at = ?2, summary_markdown = NULL, transcript_markdown = NULL, ai_summary_markdown = NULL, summary_email_sent_at = NULL, ui_language_id = ?3, stt_attempts = 0, merge_error = NULL WHERE id = ?4'
-  )
-    .bind('processing', now, 'en-global', rec.id)
-    .run();
+  /**
+   * One transaction: a failure part-way can no longer leave the transcript wiped while the row
+   * still says `ready`. Regenerate also drops the per-part STT cache (and the event says
+   * `retranscribe`) so every part is transcribed again, with the chosen model when one is set.
+   */
+  resetStmts.push(
+    c.env.DB.prepare('DELETE FROM recording_language_variants WHERE recording_id = ?1').bind(rec.id),
+    c.env.DB.prepare('DELETE FROM recording_transcript_segments WHERE recording_id = ?1').bind(rec.id),
+    c.env.DB.prepare('DELETE FROM recording_part_stt WHERE recording_id = ?1').bind(rec.id),
+    c.env.DB.prepare(
+      'UPDATE recordings SET status = ?1, updated_at = ?2, processing_since = ?2, summary_markdown = NULL, transcript_markdown = NULL, ai_summary_markdown = NULL, summary_email_sent_at = NULL, ui_language_id = ?3, stt_attempts = 0, merge_error = NULL WHERE id = ?4'
+    ).bind('processing', now, 'en-global', rec.id)
+  );
+  await c.env.DB.batch(resetStmts);
 
   const wallClockSec =
     rec.started_at != null && rec.ended_at != null && rec.ended_at > rec.started_at
@@ -1377,6 +1491,7 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
     r2Prefix: rec.r2_prefix,
     idempotencyKey: `rec-tx-${b.recordingId}-re-${now}`,
     occurredAt: new Date().toISOString(),
+    retranscribe: true,
     ...(rec.expected_parts != null ? { expectedParts: rec.expected_parts } : {}),
     ...(wallClockSec != null ? { recordingWallClockSec: wallClockSec } : {}),
     ...(b.openRouterSttModel != null ? { openRouterSttModel: b.openRouterSttModel } : {}),
@@ -1398,10 +1513,13 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
     );
   }
   if (!q.ok) {
-    await c.env.DB.prepare('UPDATE recordings SET status = ?1, updated_at = ?2 WHERE id = ?3')
-      .bind('failed', now, rec.id)
+    // Jobs bridge outage: like finalize, stay `processing`; the scheduled reconciler re-drives STT
+    // (the part-STT cache is already cleared, so that run transcribes every part again).
+    console.error('[recording/requeue-stt] enqueue failed', { recordingId: rec.id, error: q.error });
+    await c.env.DB.prepare("UPDATE recordings SET merge_error = ?1 WHERE id = ?2 AND status = 'processing'")
+      .bind('Transcription queue unreachable; will retry.', rec.id)
       .run();
-    return c.json({ ok: false, error: q.error ?? 'Enqueue failed' }, 502);
+    return c.json({ ok: true, enqueue: { failed: true, error: q.error ?? 'POST /enqueue did not return 200/202' } });
   }
   return c.json({ ok: true });
 });
@@ -1511,16 +1629,7 @@ app.post('/recording/translate-locale', requireInternal, async (c) => {
   if (rec.status !== 'ready') {
     return c.json({ error: 'Recording is not ready to translate' }, 409);
   }
-  const segmentRows = await c.env.DB.prepare(
-    `SELECT id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at
-     FROM recording_transcript_segments
-     WHERE recording_id = ?1
-     ORDER BY sequence ASC
-     LIMIT 500`
-  )
-    .bind(rec.id)
-    .all<DbSegmentRow>();
-  const baseRows: DbSegmentRow[] = segmentRows.results ?? [];
+  const baseRows: DbSegmentRow[] = await loadAllRecordingSegments(c.env.DB, rec.id);
   const canonical: CanonicalSegment[] = baseRows.map(segmentRowToCanonical);
   const hasSummary =
     Boolean(rec.summary_markdown?.trim()) || Boolean(rec.ai_summary_markdown?.trim());
@@ -1677,9 +1786,11 @@ app.post('/recording/full', requireInternal, async (c) => {
   if (!map) {
     return c.json({ error: 'User not linked' }, 404);
   }
-  const rec = await c.env.DB.prepare('SELECT id, user_id, merged_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2')
+  const rec = await c.env.DB.prepare(
+    'SELECT id, user_id, r2_prefix, merged_r2_key FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+  )
     .bind(b.recordingId, b.workspaceId)
-    .first<{ id: string; user_id: string; merged_r2_key: string | null }>();
+    .first<{ id: string; user_id: string; r2_prefix: string | null; merged_r2_key: string | null }>();
   if (!rec) {
     return c.json({ error: 'Not found' }, 404);
   }
@@ -1699,8 +1810,8 @@ app.post('/recording/full', requireInternal, async (c) => {
 
   /**
    * Stream sentinel: no merged WebM exists in R2. Stream-concat ordered `recording_parts` on the
-   * fly using a lazy chain (one R2 fetch open at a time). Total `Content-Length` comes from
-   * `recording_parts.size_bytes` so the browser progress bar is accurate. Range/seek is not
+   * fly using a lazy chain (one R2 fetch open at a time). Total `Content-Length` comes from the
+   * stored object sizes so the browser progress bar is accurate. Range/seek is not
    * supported in v1 — the browser plays linearly. Legacy recordings with a real
    * `merged_r2_key` still play via the R2 GET branch below.
    */
@@ -1712,18 +1823,39 @@ app.post('/recording/full', requireInternal, async (c) => {
     )
       .bind(rec.id)
       .all<{ r2_key: string; size_bytes: number | null; part_index: number }>();
-    const list = rows.results ?? [];
+    let list = rows.results ?? [];
     if (list.length === 0) {
       return c.json({ error: 'No uploaded parts' }, 404);
     }
+    /**
+     * `Content-Length` must match the bytes we actually send: the chain skips parts whose object
+     * is missing, so size the response from one R2 listing of the prefix (sizes as stored) and
+     * drop parts that are not there. If the listing fails, send no length rather than a wrong one.
+     */
     let totalBytes = 0;
-    let allSizesKnown = true;
-    for (const row of list) {
-      if (row.size_bytes != null && Number.isFinite(row.size_bytes) && row.size_bytes >= 0) {
-        totalBytes += row.size_bytes;
-      } else {
-        allSizesKnown = false;
-        break;
+    let allSizesKnown = false;
+    const prefixDir = rec.r2_prefix ? `${rec.r2_prefix.replace(/\/+$/, '')}/` : null;
+    if (prefixDir && list.every((row) => row.r2_key.startsWith(prefixDir))) {
+      try {
+        const sizes = new Map<string, number>();
+        let cursor: string | undefined;
+        let pages = 0;
+        do {
+          const page = await listR2Objects(c.env, prefixDir, cursor);
+          for (const o of page.objects) sizes.set(o.key, o.size);
+          cursor = page.cursor;
+          pages += 1;
+        } while (cursor && pages < 50);
+        if (!cursor) {
+          list = list.filter((row) => sizes.has(row.r2_key));
+          if (list.length === 0) {
+            return c.json({ error: 'No uploaded parts' }, 404);
+          }
+          totalBytes = list.reduce((sum, row) => sum + (sizes.get(row.r2_key) ?? 0), 0);
+          allSizesKnown = true;
+        }
+      } catch (e) {
+        console.warn('[recording/full] part listing failed; streaming without Content-Length', e);
       }
     }
     const env = c.env;
@@ -1834,10 +1966,10 @@ app.post('/workspace/team-snapshot', requireInternal, async (c) => {
   const invites = await c.env.DB.prepare(
     `SELECT id, email, role, created_at as createdAt
      FROM workspace_invites
-     WHERE workspace_id = ?1 AND accepted_at IS NULL
+     WHERE workspace_id = ?1 AND accepted_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)
      ORDER BY created_at DESC`
   )
-    .bind(b.workspaceId)
+    .bind(b.workspaceId, now)
     .all<{ id: string; email: string; role: string; createdAt: number }>();
   return c.json({
     currentUserId: map.d1_user_id,
@@ -1915,29 +2047,46 @@ app.post('/workspace/invite-member', requireInternal, async (c) => {
       return c.json({ ok: true, kind: 'already_member' as const });
     }
     const mid = crypto.randomUUID();
-    await c.env.DB.prepare(
-      `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`
+    const added = await c.env.DB.prepare(
+      `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(workspace_id, user_id) DO NOTHING`
     )
       .bind(mid, b.workspaceId, target.id, b.role, now)
       .run();
+    if ((added.meta?.changes ?? 0) < 1) {
+      return c.json({ ok: true, kind: 'already_member' as const });
+    }
     return c.json({ ok: true, kind: 'added_existing_user' as const });
   }
   const dup = await c.env.DB.prepare(
-    `SELECT id FROM workspace_invites WHERE workspace_id = ?1 AND lower(email) = ?2 AND accepted_at IS NULL`
+    `SELECT id, expires_at FROM workspace_invites
+     WHERE workspace_id = ?1 AND lower(email) = ?2 AND accepted_at IS NULL
+     ORDER BY created_at DESC LIMIT 1`
   )
     .bind(b.workspaceId, email)
-    .first<{ id: string }>();
-  if (dup) {
+    .first<{ id: string; expires_at: number | null }>();
+  if (dup && (dup.expires_at == null || dup.expires_at > now)) {
     return c.json({ ok: true, kind: 'invite_pending' as const });
   }
-  const iid = crypto.randomUUID();
   const token = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '').slice(0, 16);
-  await c.env.DB.prepare(
-    `INSERT INTO workspace_invites (id, workspace_id, email, role, invited_by_user_id, token, created_at, expires_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
-  )
-    .bind(iid, b.workspaceId, email, b.role, map.d1_user_id, token, now, now + 30 * 86400)
-    .run();
+  if (dup) {
+    // Expired invite: re-issue it (new token + expiry, current role/inviter) and email it again.
+    await c.env.DB.prepare(
+      `UPDATE workspace_invites
+       SET token = ?1, role = ?2, invited_by_user_id = ?3, created_at = ?4, expires_at = ?5
+       WHERE id = ?6 AND accepted_at IS NULL`
+    )
+      .bind(token, b.role, map.d1_user_id, now, now + 30 * 86400, dup.id)
+      .run();
+  } else {
+    const iid = crypto.randomUUID();
+    await c.env.DB.prepare(
+      `INSERT INTO workspace_invites (id, workspace_id, email, role, invited_by_user_id, token, created_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
+    )
+      .bind(iid, b.workspaceId, email, b.role, map.d1_user_id, token, now, now + 30 * 86400)
+      .run();
+  }
 
   const ws = await c.env.DB.prepare('SELECT name FROM workspaces WHERE id = ?1')
     .bind(b.workspaceId)
@@ -2043,37 +2192,28 @@ app.post('/workspace/accept-invite', requireInternal, async (c) => {
   if (userRow.email.trim().toLowerCase() !== inv.email.trim().toLowerCase()) {
     return c.json({ error: 'Sign in with the invited email address to accept.' }, 403);
   }
-  const existing = await c.env.DB.prepare(
-    'SELECT 1 as ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2'
-  )
-    .bind(inv.workspace_id, map.d1_user_id)
-    .first<{ ok: number }>();
-  if (existing) {
-    await c.env.DB.prepare('UPDATE workspace_invites SET accepted_at = ?1 WHERE id = ?2')
-      .bind(now, inv.id)
-      .run();
-    await syncParticipantSharesForWorkspaceMember(c.env.DB, {
-      workspaceId: inv.workspace_id,
-      memberUserId: map.d1_user_id,
-      memberEmailLower: userRow.email.trim().toLowerCase(),
-    });
-    return c.json({ ok: true, workspaceId: inv.workspace_id, alreadyMember: true });
-  }
-  const mid = crypto.randomUUID();
-  await c.env.DB.prepare(
-    `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`
-  )
-    .bind(mid, inv.workspace_id, map.d1_user_id, inv.role, now)
-    .run();
-  await c.env.DB.prepare('UPDATE workspace_invites SET accepted_at = ?1 WHERE id = ?2')
-    .bind(now, inv.id)
-    .run();
+  /**
+   * Insert-if-absent + mark accepted in one transaction. A concurrent accept (double click, two
+   * tabs) or an existing membership hits the UNIQUE(workspace_id, user_id) no-op and still
+   * succeeds as `alreadyMember` instead of a 500.
+   */
+  const [inserted] = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(workspace_id, user_id) DO NOTHING`
+    ).bind(crypto.randomUUID(), inv.workspace_id, map.d1_user_id, inv.role, now),
+    c.env.DB.prepare('UPDATE workspace_invites SET accepted_at = COALESCE(accepted_at, ?1) WHERE id = ?2').bind(
+      now,
+      inv.id
+    ),
+  ]);
   await syncParticipantSharesForWorkspaceMember(c.env.DB, {
     workspaceId: inv.workspace_id,
     memberUserId: map.d1_user_id,
     memberEmailLower: userRow.email.trim().toLowerCase(),
   });
-  return c.json({ ok: true, workspaceId: inv.workspace_id, alreadyMember: false });
+  const alreadyMember = (inserted?.meta?.changes ?? 0) < 1;
+  return c.json({ ok: true, workspaceId: inv.workspace_id, alreadyMember });
 });
 
 const revokeInviteBody = z.object({
@@ -2154,9 +2294,27 @@ app.post('/workspace/remove-member', requireInternal, async (c) => {
   if (target.role === 'owner') {
     return c.json({ error: 'Cannot remove the workspace owner.' }, 403);
   }
-  await c.env.DB.prepare('DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2')
-    .bind(b.workspaceId, b.targetUserId)
-    .run();
+  const targetUser = await c.env.DB.prepare('SELECT lower(trim(email)) AS em FROM users WHERE id = ?1')
+    .bind(b.targetUserId)
+    .first<{ em: string | null }>();
+  /**
+   * Teammate shares go with the membership. Shares backed by a participant invite for the removed
+   * user's email stay: they were invited to that meeting directly (login re-grants them anyway).
+   */
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2').bind(
+      b.workspaceId,
+      b.targetUserId
+    ),
+    c.env.DB.prepare(
+      `DELETE FROM recording_shares
+       WHERE workspace_id = ?1 AND shared_with_user_id = ?2
+         AND NOT EXISTS (
+           SELECT 1 FROM recording_participant_invites pi
+           WHERE pi.recording_id = recording_shares.recording_id AND pi.email = ?3
+         )`
+    ).bind(b.workspaceId, b.targetUserId, targetUser?.em?.trim() ?? ''),
+  ]);
   return c.json({ ok: true });
 });
 
@@ -3154,7 +3312,8 @@ app.post('/workspace/google-calendar-set', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const mem = await workspaceRole(c.env.DB, b.workspaceId, map.d1_user_id);
-  if (!mem) {
+  /** Workspace-wide integration toggle: owners/admins only (like other workspace settings). */
+  if (!mem || !isWorkspaceAdminRole(mem.role)) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   const now = Math.floor(Date.now() / 1000);

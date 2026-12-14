@@ -67,10 +67,10 @@ export function InviteAcceptClient({ token }: { token: string }) {
         setAcceptErr(data.error ?? 'Could not accept invitation.');
         return;
       }
-      if (data.workspaceId) {
-        router.replace(`/w/${encodeURIComponent(data.workspaceId)}`);
-        router.refresh();
-      }
+      router.replace(data.workspaceId ? `/w/${encodeURIComponent(data.workspaceId)}` : '/dashboard');
+      router.refresh();
+    } catch {
+      setAcceptErr('Network error. Try again.');
     } finally {
       setBusy(false);
     }

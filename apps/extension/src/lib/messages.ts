@@ -16,3 +16,17 @@ export const PAPER_MESSAGE = {
 } as const;
 
 export type PaperMessageType = (typeof PAPER_MESSAGE)[keyof typeof PAPER_MESSAGE];
+
+/**
+ * `chrome.storage.local` key the service worker rewrites whenever capture starts or stops. Panels
+ * (content scripts cannot read `storage.session`) listen for changes and re-sync with `GET_STATE`,
+ * so an idle panel in another tab learns about a recording without polling.
+ */
+export const PAPER_CAPTURE_SIGNAL_KEY = 'paperCaptureSignal' as const;
+
+/** Error codes returned with `{ ok: false, error, code }` from capture start. */
+export const PAPER_CAPTURE_ERROR = {
+  MIC_DENIED: 'mic_denied',
+  ALREADY_RECORDING: 'already_recording',
+} as const;
+

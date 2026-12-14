@@ -17,6 +17,8 @@ export function isSupportedMeetingUrl(url: string | undefined): boolean {
       hostname.endsWith('.teams.microsoft.com') ||
       hostname === 'teams.live.com' ||
       hostname.endsWith('.teams.live.com') ||
+      hostname === 'teams.cloud.microsoft' ||
+      hostname.endsWith('.teams.cloud.microsoft') ||
       hostname === 'zoom.us' ||
       hostname.endsWith('.zoom.us')
     );

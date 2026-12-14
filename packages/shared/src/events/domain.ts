@@ -22,6 +22,11 @@ export const embedEventSchema = eventEnvelopeBaseSchema.extend({
   segmentText: z.string().min(1).optional(),
   startMs: z.number().int().optional(),
   endMs: z.number().int().optional(),
+  /**
+   * Merge generation that produced this segment (Redis `paper:merge:gen:<recordingId>`). Jobs drop
+   * embed events from an older generation, so a re-merge can't be undone by stale queued events.
+   */
+  mergeGeneration: z.number().int().nonnegative().optional(),
 });
 
 export const emailDeliveryEventSchema = eventEnvelopeBaseSchema.extend({
@@ -51,6 +56,18 @@ export const recordingTranscriptionRequestedSchema = eventEnvelopeBaseSchema.ext
   expectedParts: z.number().int().min(0).max(100_000).optional(),
   /** Per-run OpenRouter model id (e.g. google/gemini-3.1-flash-lite). */
   openRouterSttModel: z.string().min(1).max(160).optional(),
+  /**
+   * User-requested regenerate: ignore cached per-part STT and transcribe every part again
+   * (with `openRouterSttModel` when set). Automatic re-drives leave this unset and reuse the cache.
+   */
+  retranscribe: z.boolean().optional(),
+});
+
+/** Recording deleted: jobs remove its search vectors (Postgres `embed_chunks`, meeting `rec:<id>`). */
+export const recordingEmbeddingsPurgeSchema = eventEnvelopeBaseSchema.extend({
+  type: z.literal('recording.embeddings.purge'),
+  recordingId: z.string().min(1),
+  idempotencyKey: z.string().min(1),
 });
 
 /** After each extension WebM part upload; jobs STT this object only (incremental pipeline). */
@@ -71,6 +88,7 @@ export const domainEventSchema = z.discriminatedUnion('type', [
   agentUserMessageEventSchema,
   recordingTranscriptionRequestedSchema,
   recordingPartTranscriptionQueuedSchema,
+  recordingEmbeddingsPurgeSchema,
 ]);
 
 export const parseDomainEvent = (value: unknown) => {
@@ -89,5 +107,6 @@ export type EmailDeliveryEvent = z.infer<typeof emailDeliveryEventSchema>;
 export type AgentUserMessageEvent = z.infer<typeof agentUserMessageEventSchema>;
 export type RecordingTranscriptionRequestedEvent = z.infer<typeof recordingTranscriptionRequestedSchema>;
 export type RecordingPartTranscriptionQueuedEvent = z.infer<typeof recordingPartTranscriptionQueuedSchema>;
+export type RecordingEmbeddingsPurgeEvent = z.infer<typeof recordingEmbeddingsPurgeSchema>;
 export type DomainEvent = z.infer<typeof domainEventSchema>;
 export type ChatRequestBody = z.infer<typeof chatRequestBodySchema>;

@@ -5,47 +5,47 @@
 export const homeFaqEntries = [
   {
     q: 'Does Paper join my meeting as a bot or extra participant?',
-    a: 'No. Paper never dials into Meet, Teams, or Zoom as its own guest. It runs as a Chrome extension on your computer and captures audio from the browser tab where your video call runs. You decide when capture is on.',
+    a: 'No. Paper never joins Meet, Teams, or Zoom as a participant. It runs as a Chrome extension on your computer and records the browser tab your call is in. Nothing is recorded until you press Record.',
   },
   {
     q: 'How is Paper different from tools that auto-join calls?',
-    a: 'Those products invite an automated attendee into the bridge. Paper does not. Everything stays on your side of Chrome while you use the meeting tab you already trust.',
+    a: 'Those tools add an automated attendee to the call, which everyone can see. Paper records from your own Chrome tab instead, then uploads the recording to your Paper workspace for transcription.',
   },
   {
     q: 'Does Paper replace Zoom, Google Meet, or Microsoft Teams?',
-    a: 'No. You keep joining calls the same way in the browser. Paper adds recording, transcription after processing, search, and workspace tools once the capture finishes.',
+    a: 'No. You keep joining calls the same way in the browser. Paper adds the recording, a transcript, a summary, and a workspace to keep them in.',
   },
   {
     q: 'Does Paper show live captions or an in-call assistant during the meeting?',
-    a: 'No. Paper does not stream captions inside Meet or Zoom while the meeting runs, and it is not an in-call copilot. Transcripts, playback, and assistant replies appear in Paper after processing completes.',
+    a: 'No. Paper does not show captions during the call and is not an in-call assistant. The transcript, summary, playback, and answers to your questions appear in Paper after the call.',
   },
   {
     q: 'When will my transcript be ready?',
-    a: 'After your capture uploads and processing finishes. Exact timing depends on length and load. You get email alerts only if you turn those notifications on.',
+    a: 'After the call ends and the recording finishes uploading. Longer calls take longer to process. Paper emails you when the summary is ready.',
   },
   {
     q: 'How accurate are transcripts, especially with accents or poor audio?',
-    a: 'Like any automated system, quality follows the audio. Clear speech and stable connections help. If something looks wrong, replay the recording in Paper and adjust wording yourself.',
+    a: 'Like any automated transcription, quality follows the audio. Clear speech and a stable connection help. If something looks wrong, replay that moment in Paper, edit the summary, or regenerate the transcript.',
   },
   {
     q: 'Who can see my recordings and transcripts?',
-    a: 'They stay inside your Paper workspace and inherit whatever access rules you use there. Guests on your video call are not asked to sign up for Paper just to attend.',
+    a: 'They stay in your Paper workspace. You decide who else sees a recording by sharing it or by inviting people to the workspace. Guests on your call don’t need Paper to attend.',
   },
   {
     q: 'Do meeting guests need a Paper account?',
     a: 'No. Guests join your Meet, Teams, or Zoom session normally. Paper is for people on your team who install the extension and capture calls they are allowed to record.',
   },
   {
-    q: 'Where does captured audio go?',
-    a: 'Audio you capture is stored with your Paper workspace so you can replay it and search transcripts. Only use Paper where recording is permitted.',
+    q: 'Where do my recordings go?',
+    a: 'Recordings are saved on your computer while you record, then uploaded to your Paper workspace so you can replay them and read the transcript. Only record where you’re allowed to.',
   },
   {
     q: 'Does Paper work with desktop Zoom or Teams apps?',
-    a: 'Today Paper focuses on Meet, Teams, and Zoom running in Chrome. Native desktop clients need a different approach, so capture targets the browser tab you control.',
+    a: 'Not today. Paper records calls running in a Chrome tab: Google Meet, Microsoft Teams on the web, and Zoom’s web client. Join from the browser instead of the desktop app to use it.',
   },
   {
-    q: 'How do transcript emails work?',
-    a: 'They are optional. If you enable notifications, we send summaries or readiness alerts through a transactional email provider. Turn them off anytime.',
+    q: 'How do summary emails work?',
+    a: 'When a summary is ready, Paper emails you a link to it. If you add attendees’ email addresses in the Paper panel before you record, they get a link to the summary and transcript too.',
   },
   {
     q: 'How does billing work if I subscribe?',

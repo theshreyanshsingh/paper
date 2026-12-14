@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { listRecordingShareRecipients } from '@/lib/recordings';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string; recordingId: string }> };
 
@@ -18,8 +19,6 @@ export async function GET(_req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json({ sharedWith });
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    const status = msg.includes('404') || msg.includes('Not found') ? 404 : 502;
-    return NextResponse.json({ error: msg }, { status });
+    return workerErrorResponse(error, 'Could not load share recipients');
   }
 }

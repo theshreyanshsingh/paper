@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 
 export default function PricingPage() {
   return (
-    <div className="min-h-dvh bg-white text-sm text-neutral-800">
+    <div className="min-h-dvh text-sm text-neutral-800">
       <div className={`${mktContainer} py-20`}>
         <p className={mktKickerPill}>Billing</p>
         <h1 className={`${mktSerifTitle} text-2xl sm:text-3xl`}>Pricing</h1>

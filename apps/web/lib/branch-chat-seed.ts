@@ -45,6 +45,8 @@ export type BranchTranscriptSnapshot = {
   /** Persisted thread the user branched from (for server-side branch_roots). */
   parentThreadId?: string;
   branchAnchorMessageId?: string;
+  /** Workspace of the parent thread when it isn't the personal one; the branch is created there. */
+  workspaceId?: string;
 };
 
 export function stashBranchTranscript(snapshot: BranchTranscriptSnapshot): void {
@@ -108,6 +110,9 @@ export function consumeBranchTranscript(): BranchTranscriptSnapshot | null {
       typeof parentRaw === 'string' && UUID_RE.test(parentRaw.trim()) ? parentRaw.trim() : undefined;
     const branchAnchorMessageId =
       typeof anchorRaw === 'string' && UUID_RE.test(anchorRaw.trim()) ? anchorRaw.trim() : undefined;
+    const wsRaw = (j as { workspaceId?: unknown }).workspaceId;
+    const workspaceId =
+      typeof wsRaw === 'string' && wsRaw.trim() && wsRaw.trim().length <= 128 ? wsRaw.trim() : undefined;
 
     return turns.length > 0
       ? {
@@ -115,6 +120,7 @@ export function consumeBranchTranscript(): BranchTranscriptSnapshot | null {
           ...(parentThreadId && branchAnchorMessageId
             ? { parentThreadId, branchAnchorMessageId }
             : {}),
+          ...(workspaceId ? { workspaceId } : {}),
         }
       : null;
   } catch {

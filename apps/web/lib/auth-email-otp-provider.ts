@@ -19,17 +19,19 @@ export const emailOtpProvider = Credentials({
     const { verifyOtpAndResolveUser } = await import('@/lib/auth-otp');
     const user = await verifyOtpAndResolveUser(email, code);
     if (!user) return null;
-    try {
-      const { sendPostSignInEmail } = await import('@/lib/send-auth-email');
-      await sendPostSignInEmail({
-        to: user.email,
-        name: user.name ?? null,
-        provider: 'email',
-        created: user.created,
+    // Fire and forget: a slow or failing mail Worker must not block sign-in.
+    void import('@/lib/send-auth-email')
+      .then(({ sendPostSignInEmail }) =>
+        sendPostSignInEmail({
+          to: user.email,
+          name: user.name ?? null,
+          provider: 'email',
+          created: user.created,
+        }),
+      )
+      .catch((error) => {
+        console.error('[auth] post-sign-in email failed', error);
       });
-    } catch (error) {
-      console.error('[auth] post-sign-in email failed', error);
-    }
     return { id: user.id, email: user.email, name: user.name ?? undefined };
   },
 });

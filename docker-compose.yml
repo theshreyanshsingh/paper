@@ -67,6 +67,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # Jobs drain for up to 60 s on SIGTERM before re-queueing; Docker's 10 s default would SIGKILL first.
+    stop_grace_period: 90s
     profiles: ["jobs"]
 
   paper-web:

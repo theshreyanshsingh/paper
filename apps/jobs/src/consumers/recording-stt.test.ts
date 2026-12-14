@@ -17,6 +17,19 @@ describe('segmentsFromPartStt', () => {
     expect(segs.some((s) => s.text.includes('timed_segments_v1'))).toBe(false);
   });
 
+  it('caps segment text at the Worker limit (64 000 chars)', () => {
+    const huge = 'la '.repeat(30_000); // 90 000 chars, e.g. a model repetition loop
+    const segs = segmentsFromPartStt(
+      [
+        { partIndex: 0, text: serializeTimedPartStt([{ startSec: 0, endSec: 20, text: huge }]) },
+        { partIndex: 1, text: huge },
+      ],
+      undefined
+    );
+    expect(segs).toHaveLength(2);
+    expect(segs.every((s) => s.text.length <= 64_000)).toBe(true);
+  });
+
   it('keeps timeline gaps for missing parts and supports legacy plain rows', () => {
     const segs = segmentsFromPartStt(
       [

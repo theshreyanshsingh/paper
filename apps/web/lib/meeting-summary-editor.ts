@@ -2,7 +2,38 @@ import { marked } from 'marked';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
 
-marked.use({ gfm: true, breaks: true });
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Summaries are model output fed by meeting audio and shared docs: never let raw HTML or
+// script URLs from the markdown reach `innerHTML` in the editor.
+marked.use({
+  gfm: true,
+  breaks: true,
+  renderer: {
+    html({ text }) {
+      return escapeHtml(text);
+    },
+    link(token) {
+      if (/^\s*(javascript|vbscript|data):/i.test(token.href)) {
+        return this.parser.parseInline(token.tokens);
+      }
+      return false;
+    },
+    image(token) {
+      if (/^\s*(javascript|vbscript|data):/i.test(token.href)) {
+        return escapeHtml(token.text);
+      }
+      return false;
+    },
+  },
+});
 
 let turndown: TurndownService | null = null;
 

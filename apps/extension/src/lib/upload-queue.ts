@@ -149,6 +149,58 @@ export async function deleteRecording(recordingId: string): Promise<void> {
   });
 }
 
+/**
+ * Delete the recording row only if it has no queued parts left (one transaction). A part queued
+ * after the drain loop listed parts (e.g. the final segment racing a finalize) is kept, and the
+ * row with it, so it still gets uploaded. Returns true when the row was deleted.
+ */
+export async function deleteRecordingIfDrained(recordingId: string): Promise<boolean> {
+  const db = await openDb();
+  return new Promise<boolean>((resolve, reject) => {
+    const tx = db.transaction([RECORDINGS, PARTS], 'readwrite');
+    let deleted = false;
+    const count = tx
+      .objectStore(PARTS)
+      .count(IDBKeyRange.bound([recordingId, 0], [recordingId, Number.MAX_SAFE_INTEGER]));
+    count.onsuccess = () => {
+      if (count.result === 0) {
+        tx.objectStore(RECORDINGS).delete(recordingId);
+        deleted = true;
+      }
+    };
+    tx.oncomplete = () => resolve(deleted);
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+
+/** Delete parts whose recording row no longer exists (they can never be uploaded or finalized). */
+export async function deleteOrphanParts(): Promise<number> {
+  const db = await openDb();
+  return new Promise<number>((resolve, reject) => {
+    const tx = db.transaction([RECORDINGS, PARTS], 'readwrite');
+    let removed = 0;
+    const recKeys = tx.objectStore(RECORDINGS).getAllKeys();
+    recKeys.onsuccess = () => {
+      const live = new Set(recKeys.result.map((k) => String(k)));
+      const partsStore = tx.objectStore(PARTS);
+      const partKeys = partsStore.getAllKeys();
+      partKeys.onsuccess = () => {
+        for (const key of partKeys.result) {
+          const recordingId = Array.isArray(key) ? String(key[0]) : '';
+          if (!live.has(recordingId)) {
+            partsStore.delete(key);
+            removed++;
+          }
+        }
+      };
+    };
+    tx.oncomplete = () => resolve(removed);
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+
 export async function putPart(p: QueuedPart): Promise<void> {
   await withStore(PARTS, 'readwrite', (s) => s.put(p));
 }

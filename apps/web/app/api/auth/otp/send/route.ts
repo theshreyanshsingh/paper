@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createOtpChallenge, generateOtpCode } from '@/lib/auth-otp';
-import { allowOtpSend } from '@/lib/otp-send-rate-limit';
+import { allowOtpSend, clientIpForRateLimit } from '@/lib/otp-send-rate-limit';
 import { sendOtpEmail } from '@/lib/send-auth-email';
 
 const bodySchema = z.object({
@@ -20,8 +20,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid email' }, { status: 400 });
   }
   const email = parsed.data.email.trim().toLowerCase();
-  const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'local';
-  const rl = allowOtpSend(`${ip}:${email}`);
+  const ip = clientIpForRateLimit(req.headers);
+  // Per email regardless of IP (stops rotating X-Forwarded-For), plus a looser per-IP cap.
+  let rl = allowOtpSend(`email:${email}`);
+  if (rl.ok) rl = allowOtpSend(`ip:${ip}`, 30);
   if (!rl.ok) {
     return NextResponse.json(
       { error: 'Too many requests', retryAfterMs: rl.retryAfterMs },
@@ -30,7 +32,13 @@ export async function POST(req: Request) {
   }
   try {
     const code = generateOtpCode();
-    await createOtpChallenge(email, code);
+    const challenge = await createOtpChallenge(email, code);
+    if (!challenge.ok) {
+      return NextResponse.json(
+        { error: 'Too many attempts', retryAfterMs: challenge.retryAfterMs },
+        { status: 429 },
+      );
+    }
     await sendOtpEmail(email, code);
   } catch (e) {
     console.error('[auth/otp/send]', e);

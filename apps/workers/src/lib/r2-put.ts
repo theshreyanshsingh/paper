@@ -166,3 +166,91 @@ export async function deleteR2Object(env: PaperBindings, key: string): Promise<v
   }
   await env.AUDIO_BUCKET.delete(key);
 }
+
+/** R2 (binding and S3 API) accept at most this many keys per list page / bulk delete. */
+export const R2_MAX_KEYS_PER_CALL = 1000;
+
+function decodeXmlText(s: string): string {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** One page (≤1000) of objects (key + size) under `prefix`; `cursor` is set when more pages remain. */
+export async function listR2Objects(
+  env: PaperBindings,
+  prefix: string,
+  cursor?: string
+): Promise<{ objects: { key: string; size: number }[]; cursor?: string }> {
+  if (r2S3ApiConfigured(env)) {
+    const accountId = env.R2_ACCOUNT_ID!.trim();
+    const bucket = (env.R2_BUCKET ?? 'paper').trim();
+    const qs = new URLSearchParams({ 'list-type': '2', prefix, 'max-keys': String(R2_MAX_KEYS_PER_CALL) });
+    if (cursor) qs.set('continuation-token', cursor);
+    const client = new AwsClient({
+      accessKeyId: env.R2_ACCESS_KEY_ID!.trim(),
+      secretAccessKey: env.R2_SECRET_ACCESS_KEY!.trim(),
+      service: 's3',
+      region: 'auto',
+    });
+    const res = await client.fetch(`${r2S3Endpoint(accountId)}/${encodeURIComponent(bucket)}?${qs.toString()}`, {
+      method: 'GET',
+    });
+    const xml = await res.text();
+    if (!res.ok) {
+      throw new Error(`R2 S3 API LIST ${res.status}: ${xml || res.statusText}`);
+    }
+    const objects = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map((m) => {
+      const body = m[1] ?? '';
+      const key = decodeXmlText(/<Key>([\s\S]*?)<\/Key>/.exec(body)?.[1] ?? '');
+      const size = Number(/<Size>(\d+)<\/Size>/.exec(body)?.[1] ?? NaN);
+      return { key, size };
+    });
+    const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+    const next = /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml)?.[1];
+    return {
+      objects: objects.filter((o) => o.key.length > 0),
+      cursor: truncated && next ? decodeXmlText(next) : undefined,
+    };
+  }
+  if (!env.AUDIO_BUCKET) {
+    throw new Error('AUDIO_BUCKET binding is not available');
+  }
+  const page = await env.AUDIO_BUCKET.list({ prefix, cursor, limit: R2_MAX_KEYS_PER_CALL });
+  return {
+    objects: page.objects.map((o) => ({ key: o.key, size: o.size })),
+    cursor: page.truncated ? page.cursor : undefined,
+  };
+}
+
+/** One page (≤1000) of object keys under `prefix`; `cursor` is set when more pages remain. */
+export async function listR2Keys(
+  env: PaperBindings,
+  prefix: string,
+  cursor?: string
+): Promise<{ keys: string[]; cursor?: string }> {
+  const page = await listR2Objects(env, prefix, cursor);
+  return { keys: page.objects.map((o) => o.key), cursor: page.cursor };
+}
+
+/** Deletes up to {@link R2_MAX_KEYS_PER_CALL} keys; throws on failure so callers can retry. */
+export async function deleteR2Keys(env: PaperBindings, keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+  if (keys.length > R2_MAX_KEYS_PER_CALL) {
+    throw new Error(`deleteR2Keys: at most ${R2_MAX_KEYS_PER_CALL} keys per call`);
+  }
+  if (r2S3ApiConfigured(env)) {
+    // Local-dev path: per-key DELETE (the S3 multi-delete call needs a Content-MD5 body hash).
+    for (const key of keys) {
+      await deleteR2Object(env, key);
+    }
+    return;
+  }
+  if (!env.AUDIO_BUCKET) {
+    throw new Error('AUDIO_BUCKET binding is not available');
+  }
+  await env.AUDIO_BUCKET.delete(keys);
+}

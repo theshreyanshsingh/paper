@@ -20,9 +20,19 @@ export const mktSectionTitle =
 export const mktButton =
   'inline-flex items-center justify-center gap-1.5 rounded-md border border-neutral-300 bg-white px-2 py-1 font-sans text-sm font-medium text-neutral-900 transition hover:border-neutral-400 hover:bg-neutral-50';
 
-/** Small kicker / “Identity”-style label above a section title. */
+/** Small label above a section title: plain ink text, no fill (paper theme). */
 export const mktKickerPill =
-  'mb-3 inline-flex w-fit items-center rounded-full bg-neutral-100 px-2.5 py-0.5 font-sans text-xs font-medium text-neutral-600';
+  'mb-3 inline-flex w-fit items-center gap-2 font-sans text-xs font-semibold uppercase tracking-[0.14em] text-neutral-500';
+
+/** Marketing page background: warm off-white paper. The header uses the same color so it blends in. */
+export const mktPaperBg = 'bg-[#fafaf7]';
+
+/** A sheet of paper on the page: white card with a thin graphite edge. */
+export const mktCard = 'group rounded-2xl border border-neutral-200 bg-white';
+
+/** Doodle icon inside a `mktCard`: a springy little wiggle while the card is hovered. */
+export const mktIconWiggle =
+  'transition-transform duration-500 ease-[cubic-bezier(0.34,1.56,0.64,1)] group-hover:-rotate-6 group-hover:scale-110 motion-reduce:transition-none';
 
 /**
  * Public Chrome Web Store URL for the Paper extension. Override in production with

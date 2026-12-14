@@ -5,6 +5,7 @@ import { requireExtensionAuth, type ExtAuthVariables } from '../middleware/exten
 import { lpushDomainEvent } from '../lib/enqueue-via-http';
 import { scheduleMergeInWaitUntil } from '../lib/recording-merge';
 import { hasWritableR2Storage, putR2Object } from '../lib/r2-put';
+import { readBodyWithLimit } from '../lib/read-body-limited';
 import { transcribeWebmChunkWithOpenRouter } from '../lib/openrouter-tab-stt-chunk';
 import type { PaperBindings } from '../types';
 
@@ -46,6 +47,8 @@ const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>()
 
 /** Largest single part upload accepted (bytes). */
 const MAX_PART_BYTES = 50 * 1024 * 1024;
+/** One live tab-audio chunk (~4 s WebM) sent for STT while capturing. */
+const MAX_LIVE_TAB_STT_BYTES = 6 * 1024 * 1024;
 
 /**
  * Upper bound on part indexes for a recording created at `createdAtSec`. The extension cuts a part
@@ -82,7 +85,11 @@ async function requeueMergeAfterLatePart(
   if (!ev.success) return;
   const now = Math.floor(Date.now() / 1000);
   await env.DB.prepare(
-    "UPDATE recordings SET status = 'processing', expected_parts = MAX(COALESCE(expected_parts, 0), ?1), updated_at = ?2 WHERE id = ?3"
+    `UPDATE recordings SET
+       processing_since = CASE WHEN status = 'processing' THEN COALESCE(processing_since, ?2) ELSE ?2 END,
+       stt_attempts = CASE WHEN status = 'processing' THEN stt_attempts ELSE 0 END,
+       status = 'processing', expected_parts = MAX(COALESCE(expected_parts, 0), ?1), updated_at = ?2
+     WHERE id = ?3`
   )
     .bind(rec.uploaded_parts, now, recordingId)
     .run();
@@ -237,13 +244,15 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
   if (body == null) {
     return c.json({ error: 'Empty body' }, 400);
   }
-  const buf = await new Response(body).arrayBuffer();
+  // Counted while streaming: a chunked upload without Content-Length can't exhaust isolate memory.
+  const read = await readBodyWithLimit(body, MAX_PART_BYTES);
+  if (!read.ok) {
+    return c.json({ error: 'Part too large' }, 413);
+  }
+  const buf = read.buf;
   const size = buf.byteLength;
   if (size < 1) {
     return c.json({ error: 'Empty body' }, 400);
-  }
-  if (size > MAX_PART_BYTES) {
-    return c.json({ error: 'Part too large' }, 413);
   }
   const checksum = c.req.header('x-paper-part-sha256') ?? c.req.header('X-Paper-Part-Sha256') ?? null;
   const contentType = c.req.header('content-type') ?? 'application/octet-stream';
@@ -362,12 +371,17 @@ app.put('/workspaces/:ws/recordings/:rid/browser-speech-r2', requireExtensionAut
   if (!row.r2_prefix) {
     return c.json({ error: 'Missing r2 prefix' }, 500);
   }
-  const bodyBuf = await new Response(c.req.raw.body).arrayBuffer();
+  const declaredLen = Number(c.req.header('content-length') ?? '');
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BROWSER_SPEECH_R2_BODY_BYTES) {
+    return c.json({ error: 'browser-speech body too large' }, 413);
+  }
+  const read = await readBodyWithLimit(c.req.raw.body, MAX_BROWSER_SPEECH_R2_BODY_BYTES);
+  if (!read.ok) {
+    return c.json({ error: 'browser-speech body too large' }, 413);
+  }
+  const bodyBuf = read.buf;
   if (bodyBuf.byteLength < 1) {
     return c.json({ error: 'Empty body' }, 400);
-  }
-  if (bodyBuf.byteLength > MAX_BROWSER_SPEECH_R2_BODY_BYTES) {
-    return c.json({ error: 'browser-speech body too large' }, 413);
   }
   let raw: unknown;
   try {
@@ -429,12 +443,17 @@ app.post('/workspaces/:ws/recordings/:rid/live-tab-stt', requireExtensionAuth, a
   if (body == null) {
     return c.json({ error: 'Empty body' }, 400);
   }
-  const buf = await new Response(body).arrayBuffer();
+  const declaredLen = Number(c.req.header('content-length') ?? '');
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_LIVE_TAB_STT_BYTES) {
+    return c.json({ error: 'Chunk too large' }, 413);
+  }
+  const read = await readBodyWithLimit(body, MAX_LIVE_TAB_STT_BYTES);
+  if (!read.ok) {
+    return c.json({ error: 'Chunk too large' }, 413);
+  }
+  const buf = read.buf;
   if (buf.byteLength < 1) {
     return c.json({ error: 'Empty audio' }, 400);
-  }
-  if (buf.byteLength > 6 * 1024 * 1024) {
-    return c.json({ error: 'Chunk too large' }, 413);
   }
   try {
     const textRaw = await transcribeWebmChunkWithOpenRouter(c.env, buf);
@@ -592,7 +611,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     // transcript forever); the scheduled reconciler re-drives STT once jobs is reachable again.
     console.error('[recordings/finalize] enqueue failed', { recordingId: rid, error: q.error });
     await c.env.DB.prepare(
-      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, merge_error = ?7 WHERE id = ?6'
+      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, processing_since = ?5, stt_attempts = 0, merge_error = ?7 WHERE id = ?6'
     )
       .bind('processing', expectedParts, startAtSec, endAtSec, now, rid, 'Transcription queue unreachable; will retry.')
       .run();
@@ -607,7 +626,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   }
 
   await c.env.DB.prepare(
-    'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, stt_attempts = 0, merge_error = NULL WHERE id = ?6'
+    'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, processing_since = ?5, stt_attempts = 0, merge_error = NULL WHERE id = ?6'
   )
     .bind('processing', expectedParts, startAtSec, endAtSec, now, rid)
     .run();

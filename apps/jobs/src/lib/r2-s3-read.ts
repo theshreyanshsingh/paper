@@ -23,10 +23,22 @@ function buildAwsClientFromEnv():
       secretAccessKey,
       service: 's3',
       region: 'auto',
+      // Retries live in the callers below (bounded); aws4fetch's own 10 retries would multiply them.
+      retries: 0,
     }),
     accountId,
     bucket,
   };
+}
+
+/**
+ * Sign, then fetch with an explicit timeout. `client.fetch(url, { signal })` would wrap the signal
+ * into a `Request` and call `fetch(request)` without init, which the process-wide fetch wrapper in
+ * `main.ts` then overrides with its 5-minute default.
+ */
+async function signedGet(client: AwsClient, url: string, timeoutMs: number): Promise<Response> {
+  const req = await client.sign(url, { method: 'GET' });
+  return fetch(req, { signal: AbortSignal.timeout(timeoutMs) });
 }
 
 function encodeKeyForUrl(key: string): string {
@@ -44,14 +56,25 @@ export async function listObjectKeysForPrefix(prefix: string): Promise<string[] 
     const q = new URLSearchParams({ 'list-type': '2', prefix: p, 'max-keys': '1000' });
     if (token) q.set('continuation-token', token);
     const url = `${r2S3Base(c.accountId)}/${encodeURIComponent(c.bucket)}?${q.toString()}`;
-    const res = await c.client.fetch(url, { method: 'GET', signal: AbortSignal.timeout(30_000) }).catch((e: unknown) => e as Error);
-    if (res instanceof Error) {
-      return { error: `R2 list failed: ${res.message}` };
+    let xml: string | undefined;
+    let lastErr = '';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await signedGet(c.client, url, 30_000);
+        if (res.ok) {
+          xml = await res.text();
+          break;
+        }
+        lastErr = `R2 list failed ${res.status}: ${(await res.text()).slice(0, 200)}`;
+        if (res.status < 500 && res.status !== 429) break;
+      } catch (e) {
+        lastErr = `R2 list failed: ${e instanceof Error ? e.message : String(e)}`;
+      }
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
     }
-    if (!res.ok) {
-      return { error: `R2 list failed ${res.status}: ${(await res.text()).slice(0, 200)}` };
+    if (xml === undefined) {
+      return { error: lastErr };
     }
-    const xml = await res.text();
     for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) {
       if (m[1]) keys.push(decodeXmlEntities(m[1]));
     }
@@ -81,7 +104,7 @@ export async function getObjectBytes(key: string): Promise<Buffer | { error: str
   let lastErr = '';
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const res = await c.client.fetch(url, { method: 'GET', signal: AbortSignal.timeout(60_000) });
+      const res = await signedGet(c.client, url, 60_000);
       if (res.ok) {
         return Buffer.from(await res.arrayBuffer());
       }

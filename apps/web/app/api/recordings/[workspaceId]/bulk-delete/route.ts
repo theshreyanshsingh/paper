@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { deleteWorkspaceRecordings } from '@/lib/recordings';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string }> };
 
@@ -33,9 +34,6 @@ export async function POST(req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Delete failed' },
-      { status: 502 }
-    );
+    return workerErrorResponse(error, 'Delete failed');
   }
 }

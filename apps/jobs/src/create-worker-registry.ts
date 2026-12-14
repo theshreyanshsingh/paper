@@ -5,6 +5,7 @@ import { processSttMessage } from './consumers/stt-chunk';
 import { processRecordingTranscription } from './consumers/recording-stt';
 import { processRecordingPartTranscription } from './consumers/recording-part-stt';
 import { processEmailDelivery } from './consumers/email-delivery';
+import { processRecordingEmbeddingsPurge } from './consumers/recording-embeddings-purge';
 import { parseDomainEvent, type DomainEvent } from '@paper/shared';
 import { backoffMs, errMessage, internalFetch, isDeferError, isPermanentError, permanentError, retryAfterOf, sleep } from './lib/http';
 
@@ -69,7 +70,10 @@ async function dispatch(ev: DomainEvent, redis: Redis, attempt: number): Promise
       await processRecordingPartTranscription(ev);
       return;
     case 'embedding.queued':
-      await processEmbedMessage(ev);
+      await processEmbedMessage(ev, { redis });
+      return;
+    case 'recording.embeddings.purge':
+      await processRecordingEmbeddingsPurge(ev, { redis });
       return;
     case 'email.delivery.requested':
       await processEmailDelivery(ev);
@@ -213,6 +217,28 @@ export function createWorkerRegistry(deps: { redis: Redis; blockingClients: Redi
     }
   }
 
+  /**
+   * Put an orphaned job back, counting the lost run as an attempt so a job that keeps killing the
+   * process (OOM restart, crash) ends up dead-lettered instead of looping forever.
+   */
+  async function requeueOrphan(queue: string, raw: string): Promise<void> {
+    let payload: Envelope;
+    try {
+      payload = JSON.parse(raw) as Envelope;
+    } catch {
+      await deps.redis.rpush(queue, raw); // `handle` drops non-JSON payloads itself
+      return;
+    }
+    const next = readAttempt(payload) + 1;
+    const err = new Error('job was still running when its process died (orphaned in-flight entry)');
+    if (next >= MAX_ATTEMPTS) {
+      const parsed = parseDomainEvent(payload);
+      await deadLetter(queue, payload, parsed.success ? parsed.data : null, err);
+      return;
+    }
+    await deps.redis.rpush(queue, JSON.stringify({ ...payload, _attempt: next, _lastError: errMessage(err) }));
+  }
+
   /** Re-queue in-flight entries orphaned by a crashed/killed process. */
   async function recoverOrphans(): Promise<void> {
     const all = await deps.redis.hgetall(INFLIGHT_KEY);
@@ -223,7 +249,7 @@ export function createWorkerRegistry(deps: { redis: Redis; blockingClients: Redi
         const e = JSON.parse(v) as { raw: string; queue: string; startedAt: number };
         if (Date.now() - e.startedAt < INFLIGHT_STALE_MS) continue;
         if ((await deps.redis.hdel(INFLIGHT_KEY, token)) === 1) {
-          await deps.redis.rpush(e.queue, e.raw);
+          await requeueOrphan(e.queue, e.raw);
           n++;
         }
       } catch {

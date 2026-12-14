@@ -56,11 +56,28 @@ async function main(): Promise<void> {
   );
   const blockingClients = Array.from({ length: concurrency }, () => redis.duplicate());
 
+  /**
+   * The HTTP sidecar gets its own fail-fast client: with the workers' `maxRetriesPerRequest: null`
+   * + offline queue, `/enqueue` and `/healthz` would hang during a Redis outage and every buffered
+   * LPUSH would replay after reconnect (duplicating events the Worker already retried).
+   */
+  let httpRedis: Redis | undefined;
   const enqueuePort = process.env.PAPER_ENQUEUE_HTTP_PORT;
   if (enqueuePort) {
     const p = Number(enqueuePort);
     if (Number.isFinite(p) && p > 0) {
-      startEnqueueHttpServer(p, redis);
+      const client = new Redis(redisUrl, { enableOfflineQueue: false, maxRetriesPerRequest: 1, commandTimeout: 5_000 });
+      httpRedis = client;
+      // No offline queue: wait (bounded) until connected so the first requests don't all 503.
+      await new Promise<void>((resolve) => {
+        if (client.status === 'ready') return resolve();
+        const t = setTimeout(resolve, 10_000);
+        client.once('ready', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      startEnqueueHttpServer(p, client);
     }
   }
   const registry = createWorkerRegistry({ redis, blockingClients });
@@ -74,6 +91,7 @@ async function main(): Promise<void> {
     for (const client of blockingClients) {
       client.disconnect();
     }
+    httpRedis?.disconnect();
     await redis.quit();
     process.exit(0);
   };

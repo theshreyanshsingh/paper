@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
-import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
+import { workerStatusFromError } from '@/lib/worker-error-response';
 import { fetchKnowledgeDocuments, fetchUserPreferences } from '@/lib/workspace-api';
+import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { WorkspaceSettingsClient } from './workspace-settings-client';
 
@@ -14,24 +15,33 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
     redirect(`/login?callbackUrl=${encodeURIComponent(`/w/${workspaceId}/settings`)}`);
   }
 
-  const ensured = await ensureWebWorkspace({
-    webUserId: session.user.id,
-    email,
-    name: session.user.name ?? null,
-  });
-
-  if (ensured.workspaceId !== workspaceId) {
-    redirect(`/w/${encodeURIComponent(ensured.workspaceId)}/settings`);
-  }
-
+  // Any workspace the user belongs to (not only the personal one). The knowledge list doubles as
+  // the membership check: the Worker answers 403 for non-members.
   const [prefs, knowledge] = await Promise.all([
     fetchUserPreferences({ webUserId: session.user.id }).catch(() => ({
       popupAiModelId: null as string | null,
       dashboardChatModelId: null as string | null,
       participantEmailsEnabled: true,
     })),
-    fetchKnowledgeDocuments({ webUserId: session.user.id, workspaceId }).catch(() => ({ documents: [] })),
+    fetchKnowledgeDocuments({ webUserId: session.user.id, workspaceId }).catch((error) =>
+      workerStatusFromError(error) === 403 ? null : { documents: [] }
+    ),
   ]);
+
+  if (!knowledge) {
+    return (
+      <div className="mx-auto max-w-lg px-4 py-8 text-xs text-neutral-700">
+        <p className="font-medium text-neutral-900">You&apos;re not a member of this workspace.</p>
+        <p className="mt-2 text-neutral-600">
+          Ask a workspace admin to invite you, or{' '}
+          <Link href="/dashboard" className="underline underline-offset-2">
+            go back to your dashboard
+          </Link>
+          .
+        </p>
+      </div>
+    );
+  }
 
   return (
     <WorkspaceSettingsClient

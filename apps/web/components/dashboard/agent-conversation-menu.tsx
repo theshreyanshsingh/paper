@@ -1,6 +1,6 @@
 'use client';
 
-import type { AgentThreadRow } from '@/components/dashboard/agent-threads-context';
+import { useAgentThreads, type AgentThreadRow } from '@/components/dashboard/agent-threads-context';
 import type { PlusIconHandle } from '@/components/dashboard/icons/plus-icon';
 import { PlusIcon } from '@/components/dashboard/icons/plus-icon';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -67,6 +67,8 @@ function AgentConversationMenuPanelInner({
 }: MenuPanelProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
+  /** Workspace these threads were listed from; rename/delete must target the same one. */
+  const { workspaceId: threadsWorkspaceId } = useAgentThreads();
   const activeFromUrl = searchParams.get('thread');
   const activeThreadId = activeFromUrl;
   /** Hide “+ New chat” when dashboard has no thread in the URL (already a fresh composer). */
@@ -105,11 +107,14 @@ function AgentConversationMenuPanelInner({
     setRenameBusy(true);
     setRenameError(null);
     try {
-      const res = await fetch(`/api/agent/threads/${encodeURIComponent(renameTarget.id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title }),
-      });
+      const res = await fetch(
+        `/api/agent/threads/${encodeURIComponent(renameTarget.id)}?workspaceId=${encodeURIComponent(threadsWorkspaceId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title }),
+        }
+      );
       if (!res.ok) {
         const j = (await res.json().catch(() => null)) as { error?: string } | null;
         throw new Error(j?.error ?? `${res.status}`);
@@ -122,16 +127,17 @@ function AgentConversationMenuPanelInner({
     } finally {
       setRenameBusy(false);
     }
-  }, [renameDraft, renameTarget, patchThreadTitle, refreshThreads]);
+  }, [renameDraft, renameTarget, patchThreadTitle, refreshThreads, threadsWorkspaceId]);
 
   const submitDelete = useCallback(async () => {
     if (!deleteTarget) return;
     setDeleteBusy(true);
     setDeleteError(null);
     try {
-      const res = await fetch(`/api/agent/threads/${encodeURIComponent(deleteTarget.id)}`, {
-        method: 'DELETE',
-      });
+      const res = await fetch(
+        `/api/agent/threads/${encodeURIComponent(deleteTarget.id)}?workspaceId=${encodeURIComponent(threadsWorkspaceId)}`,
+        { method: 'DELETE' }
+      );
       if (!res.ok) {
         const j = (await res.json().catch(() => null)) as { error?: string } | null;
         throw new Error(j?.error ?? `${res.status}`);
@@ -148,7 +154,7 @@ function AgentConversationMenuPanelInner({
     } finally {
       setDeleteBusy(false);
     }
-  }, [deleteTarget, activeFromUrl, removeThread, refreshThreads, router]);
+  }, [deleteTarget, activeFromUrl, removeThread, refreshThreads, router, threadsWorkspaceId]);
 
   const [conversationFullscreen, setConversationFullscreen] = useState(false);
 

@@ -24,6 +24,7 @@ type Row = {
   ended_at: number | null;
   updated_at: number;
   stt_attempts: number;
+  processing_since: number | null;
 };
 
 async function enqueueMerge(env: PaperBindings, r: Row, parts: number, now: number): Promise<boolean> {
@@ -58,7 +59,7 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
 
   const staleUploads = await env.DB.prepare(
-    `SELECT id, workspace_id, r2_prefix, uploaded_parts, expected_parts, started_at, ended_at, updated_at, stt_attempts
+    `SELECT id, workspace_id, r2_prefix, uploaded_parts, expected_parts, started_at, ended_at, updated_at, stt_attempts, processing_since
      FROM recordings WHERE status = 'uploading' AND updated_at < ?1 ORDER BY updated_at ASC LIMIT ?2`
   )
     .bind(now - STALE_UPLOADING_SEC, BATCH)
@@ -73,7 +74,7 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
       continue;
     }
     const claimed = await env.DB.prepare(
-      "UPDATE recordings SET status = 'processing', expected_parts = ?1, ended_at = COALESCE(ended_at, updated_at), updated_at = ?2, stt_attempts = 0, merge_error = NULL WHERE id = ?3 AND status = 'uploading'"
+      "UPDATE recordings SET status = 'processing', expected_parts = ?1, ended_at = COALESCE(ended_at, updated_at), updated_at = ?2, processing_since = ?2, stt_attempts = 0, merge_error = NULL WHERE id = ?3 AND status = 'uploading'"
     )
       .bind(r.uploaded_parts, now, r.id)
       .run();
@@ -88,14 +89,17 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
   }
 
   const stuck = await env.DB.prepare(
-    `SELECT id, workspace_id, r2_prefix, uploaded_parts, expected_parts, started_at, ended_at, updated_at, stt_attempts
+    `SELECT id, workspace_id, r2_prefix, uploaded_parts, expected_parts, started_at, ended_at, updated_at, stt_attempts, processing_since
      FROM recordings WHERE status = 'processing' AND updated_at < ?1 ORDER BY updated_at ASC LIMIT ?2`
   )
     .bind(now - STALE_PROCESSING_SEC, BATCH)
     .all<Row>();
   for (const r of stuck.results ?? []) {
-    const capturedAt = r.ended_at ?? r.started_at ?? r.updated_at;
-    if (now - capturedAt > MAX_QUEUE_OUTAGE_SEC) {
+    // `updated_at` (above) is the progress clock: live merges bump it, so they are left alone.
+    // The 7-day give-up clock runs from when the row last entered `processing` (legacy rows:
+    // capture time), so a Regenerate of an old meeting is not failed on its first stale check.
+    const processingSince = r.processing_since ?? r.ended_at ?? r.started_at ?? r.updated_at;
+    if (now - processingSince > MAX_QUEUE_OUTAGE_SEC) {
       await env.DB.prepare(
         "UPDATE recordings SET status = 'failed', merge_error = COALESCE(merge_error, ?1), updated_at = ?2 WHERE id = ?3 AND status = 'processing'"
       )

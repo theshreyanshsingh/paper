@@ -1,3 +1,5 @@
+import { WORKER_FETCH_TIMEOUT_MS } from '@/lib/worker-error-response';
+
 type AuthEmailPayload =
   | {
       kind: 'otp_code';
@@ -32,6 +34,7 @@ async function postAuthEmail(payload: AuthEmailPayload): Promise<{ sent: boolean
     },
     body: JSON.stringify(payload),
     cache: 'no-store',
+    signal: AbortSignal.timeout(WORKER_FETCH_TIMEOUT_MS),
   });
 
   if (!res.ok) {

@@ -14,6 +14,59 @@ import {
 
 const MAX_ATTACHMENT_READ_BYTES = AGENT_ATTACHMENT_MAX_BYTES;
 
+/**
+ * Context budget for replayed history. Meetings and file attachments are expanded in full only for
+ * the newest user turns; older turns get one-line placeholders (the model can re-read a meeting
+ * with the recording tools). Replayed tool output is capped in total, oldest dropped first.
+ */
+const FULL_CONTEXT_RECENT_USER_TURNS = 2;
+const MAX_REPLAYED_TOOL_OUTPUT_CHARS = 96_000;
+const OMITTED_TOOL_OUTPUT = '[Earlier tool output omitted to save context.]';
+
+function utcDay(sec: number | null | undefined): string | null {
+  if (typeof sec !== 'number' || !Number.isFinite(sec)) return null;
+  return new Date(sec * 1000).toISOString().slice(0, 10);
+}
+
+/** Short stand-in for a meeting attached in an older turn (title + how to re-read it). */
+async function recordingPlaceholderForModel(
+  db: PaperBindings['DB'],
+  workspaceId: string,
+  recordingIds: string[]
+): Promise<string> {
+  const lines: string[] = [];
+  for (const rid of recordingIds) {
+    const id = rid.trim();
+    if (!id) continue;
+    const row = await db
+      .prepare(`SELECT title, started_at, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
+      .bind(id, workspaceId)
+      .first<{ title: string | null; started_at: number | null; created_at: number | null }>();
+    const title = typeof row?.title === 'string' && row.title.trim() ? row.title.trim() : 'Untitled meeting';
+    const day = utcDay(row?.started_at ?? row?.created_at);
+    lines.push(
+      `--- Attached Paper meeting: "${title}"${day ? ` (${day})` : ''} ---\n` +
+        `[Transcript omitted from this older message to save context. Unless a later message includes it, ` +
+        `re-read it with paper_list_recordings_for_date${day ? ` (date "${day}")` : ''} and paper_get_recording_transcript.]`
+    );
+  }
+  return lines.join('\n\n');
+}
+
+/** Replace the oldest replayed tool outputs once their total exceeds the budget. */
+function capReplayedToolOutput(messages: Array<Record<string, unknown>>): void {
+  let used = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== 'tool' || typeof m.content !== 'string') continue;
+    if (used + m.content.length > MAX_REPLAYED_TOOL_OUTPUT_CHARS) {
+      m.content = OMITTED_TOOL_OUTPUT;
+      continue;
+    }
+    used += m.content.length;
+  }
+}
+
 async function recordingContextPrefixForModel(
   db: PaperBindings['DB'],
   workspaceId: string,
@@ -98,7 +151,8 @@ export async function buildThreadMeetingScopeSupplement(
   return (
     `## Thread-scoped meetings (keep in mind)\n` +
     `Earlier user turns in this conversation contain blocks starting \`--- Attached Paper meeting:\` for: ${list}. ` +
-    `Transcript and any stored notes are already in those prior **user** messages—re-read them before asking for clarification. ` +
+    `For meetings attached in the most recent user turns, the transcript and any stored notes are in those **user** messages—re-read them before asking for clarification. ` +
+    `Older turns carry a short placeholder with the meeting's UTC date instead; to re-read such a meeting, call paper_list_recordings_for_date with that date, then paper_get_recording_transcript. ` +
     `Do **not** ask users for UTC dates or calendar days just to locate these meetings.`
   );
 }
@@ -120,10 +174,16 @@ export async function loadOpenAiMessagesForModel(
 
   const messages: Array<Record<string, unknown>> = [];
 
-  for (const r of dropLeadingRowsUntilUser(rows.results ?? [])) {
+  const windowRows = dropLeadingRowsUntilUser(rows.results ?? []);
+  const userRowCount = windowRows.filter((r) => r.role === 'user').length;
+  let userRowsSeen = 0;
+
+  for (const r of windowRows) {
     const j = parseContentJson(r.content_json);
     if (!j) continue;
     if (r.role === 'user') {
+      userRowsSeen += 1;
+      const fullContext = userRowCount - userRowsSeen < FULL_CONTEXT_RECENT_USER_TURNS;
       const text = String(j.text ?? '');
       const rawRec = j.recordingIds;
       const recordingIds = Array.isArray(rawRec)
@@ -131,7 +191,9 @@ export async function loadOpenAiMessagesForModel(
         : [];
       let prefix = '';
       if (recordingIds.length > 0) {
-        prefix = await recordingContextPrefixForModel(db, workspaceId, viewerD1UserId, recordingIds);
+        prefix = fullContext
+          ? await recordingContextPrefixForModel(db, workspaceId, viewerD1UserId, recordingIds)
+          : await recordingPlaceholderForModel(db, workspaceId, recordingIds);
       }
       const combinedText = [prefix, text].filter((s) => s.trim().length > 0).join('\n\n');
 
@@ -142,6 +204,15 @@ export async function loadOpenAiMessagesForModel(
       const validAtt = attachments.filter(
         (a) => typeof a.objectKey === 'string' && typeof a.mimeType === 'string'
       ) as Array<{ objectKey: string; mimeType: string; fileName?: string }>;
+
+      if (validAtt.length > 0 && !fullContext) {
+        const names = validAtt
+          .map((a) => (typeof a.fileName === 'string' && a.fileName.trim() ? a.fileName.trim() : 'file'))
+          .join(', ');
+        const note = `[Attachments from this older message omitted to save context: ${names}. Ask the user to re-attach if their contents are needed.]`;
+        messages.push({ role: 'user', content: [combinedText, note].filter((x) => x.trim().length > 0).join('\n\n') });
+        continue;
+      }
 
       if (validAtt.length === 0) {
         messages.push({
@@ -240,5 +311,6 @@ export async function loadOpenAiMessagesForModel(
     }
   }
 
+  capReplayedToolOutput(messages);
   return repairToolCallPairs(messages);
 }

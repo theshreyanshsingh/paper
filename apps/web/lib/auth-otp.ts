@@ -20,23 +20,59 @@ export function generateOtpCode(): string {
   return randomInt(0, 1_000_000).toString().padStart(6, '0');
 }
 
-export async function createOtpChallenge(emailRaw: string, code: string): Promise<void> {
+/**
+ * Replace the email's challenge with a new code. Wrong-guess attempts carry over from an
+ * unexpired challenge so resending cannot reset the counter; once locked, no new code is
+ * issued until the locked challenge expires.
+ */
+export async function createOtpChallenge(
+  emailRaw: string,
+  code: string,
+): Promise<{ ok: true } | { ok: false; retryAfterMs: number }> {
   const email = emailRaw.trim().toLowerCase();
   const pool = getPool();
   const hash = hashOtpCode(email, code);
-  const expires = new Date(Date.now() + OTP_TTL_MS);
-  await pool.query('BEGIN');
+  const now = Date.now();
+  const expires = new Date(now + OTP_TTL_MS);
+  const c = await pool.connect();
   try {
-    await pool.query('DELETE FROM web_otp_challenges WHERE email = $1', [email]);
-    await pool.query(
-      `INSERT INTO web_otp_challenges (email, code_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [email, hash, expires.toISOString()],
+    await c.query('BEGIN');
+    const prev = await c.query<{ attempts: number; expires_at: Date }>(
+      `SELECT attempts, expires_at
+       FROM web_otp_challenges
+       WHERE email = $1
+       FOR UPDATE`,
+      [email],
     );
-    await pool.query('COMMIT');
+    let carriedAttempts = 0;
+    let lockedUntil = 0;
+    for (const r of prev.rows) {
+      const exp = new Date(r.expires_at).getTime();
+      if (exp <= now) continue;
+      carriedAttempts = Math.max(carriedAttempts, r.attempts);
+      if (r.attempts >= MAX_ATTEMPTS) lockedUntil = Math.max(lockedUntil, exp);
+    }
+    if (lockedUntil > 0) {
+      await c.query('COMMIT');
+      return { ok: false, retryAfterMs: Math.max(0, lockedUntil - now) };
+    }
+    await c.query('DELETE FROM web_otp_challenges WHERE email = $1', [email]);
+    await c.query(
+      `INSERT INTO web_otp_challenges (email, code_hash, expires_at, attempts)
+       VALUES ($1, $2, $3, $4)`,
+      [email, hash, expires.toISOString(), carriedAttempts],
+    );
+    await c.query('COMMIT');
+    return { ok: true };
   } catch (e) {
-    await pool.query('ROLLBACK');
+    try {
+      await c.query('ROLLBACK');
+    } catch {
+      // ignore
+    }
     throw e;
+  } finally {
+    c.release();
   }
 }
 
@@ -72,8 +108,8 @@ export async function verifyOtpAndResolveUser(
       return null;
     }
     if (challenge.attempts >= MAX_ATTEMPTS) {
-      await c.query('DELETE FROM web_otp_challenges WHERE id = $1', [challenge.id]);
-      await c.query('COMMIT');
+      // Keep the locked row until it expires so a resend cannot reset the counter.
+      await c.query('ROLLBACK');
       return null;
     }
     const expected = Buffer.from(challenge.code_hash, 'hex');

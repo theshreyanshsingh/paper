@@ -7,7 +7,7 @@ import {
   recordingModeSchema,
   type RecordingMode,
 } from '@paper/shared';
-import { PAPER_MESSAGE } from '../../src/lib/messages';
+import { PAPER_CAPTURE_ERROR, PAPER_CAPTURE_SIGNAL_KEY, PAPER_MESSAGE } from '../../src/lib/messages';
 import { PAPER_INPAGE_HOST_ID, PAPER_EXT_ROOT_ID } from '../../src/lib/inpage-ids';
 import {
   fetchExtensionParticipantEmailsEnabled,
@@ -88,6 +88,15 @@ let capturePoll: ReturnType<typeof setInterval> | undefined;
 /** Fired from stop (delayed leave) or cleared when capture UI is re-applied. */
 let captureFlowTimer: ReturnType<typeof setTimeout> | undefined;
 
+/** Set by the mounted view: re-sync with the worker when capture starts or stops in any tab. */
+let onCaptureSignal: (() => void) | undefined;
+
+/** Status for the next `renderReady` (survives the re-render a storage change triggers). */
+let pendingStatus: { kind: 'info' | 'error'; message: string } | undefined;
+
+const MIC_DENIED_MESSAGE =
+  'Chrome blocked the microphone for Paper. Use “Enable microphone” below and allow it, or choose “Tab or system sound only”.';
+
 function clearCapturePoll(): void {
   if (!capturePoll) {
     return;
@@ -140,7 +149,7 @@ async function startCapturePort(
   includeMicrophone: boolean | undefined,
   displayTitle = '',
   participantEmails: string[] = []
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; code?: string }> {
   const inc = includeMicrophone ?? (await getIncludeMicrophone());
   return new Promise((resolve, reject) => {
     const port = chrome.runtime.connect({ name: 'paper-capture' });
@@ -149,7 +158,7 @@ async function startCapturePort(
       port.onMessage.removeListener(onMessage);
       port.onDisconnect.removeListener(onDisconnect);
     };
-    const finish = (result: { ok: boolean; error?: string }) => {
+    const finish = (result: { ok: boolean; error?: string; code?: string }) => {
       if (settled) {
         return;
       }
@@ -175,8 +184,12 @@ async function startCapturePort(
         fail('Invalid response from extension background.');
         return;
       }
-      const result = message as { ok?: boolean; error?: string };
-      finish({ ok: result.ok === true, error: typeof result.error === 'string' ? result.error : undefined });
+      const result = message as { ok?: boolean; error?: string; code?: string };
+      finish({
+        ok: result.ok === true,
+        error: typeof result.error === 'string' ? result.error : undefined,
+        code: typeof result.code === 'string' ? result.code : undefined,
+      });
     };
     const onDisconnect = () => {
       if (settled) {
@@ -374,6 +387,7 @@ function micRadioGroupHtml(micOn: boolean, extMicPrimed: boolean, embedSrc: stri
 
 function renderSignIn(): void {
   clearCapturePoll();
+  onCaptureSignal = undefined;
   const wrap = el(`
     <div class="paper-shell paper-shell--signin">
       <div class="paper-signin-logo" aria-label="${paperUiCopy.name}">${paperUiCopy.name}</div>
@@ -400,11 +414,16 @@ function bindModeTabs(wrap: HTMLElement): void {
   });
 }
 
-async function renderReady(mode: RecordingMode): Promise<void> {
+/**
+ * `signedOut`: the session expired while a recording runs. Show the recording view (Stop needs no
+ * session) with a sign-in prompt instead of the sign-in screen, which would hide Stop.
+ */
+async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }): Promise<void> {
   clearCapturePoll();
   /* Avoid a previous mount's setTimeout(leave) mutating a detached #go; clear before replaceChildren. */
   clearCaptureFlowTimer();
-  const prefSession = await getSession();
+  const signedOut = opts?.signedOut === true;
+  const prefSession = signedOut ? null : await getSession();
   const participantEmailsSectionEnabled =
     prefSession?.accessToken != null
       ? await fetchExtensionParticipantEmailsEnabled(prefSession.accessToken, await getApiBaseUrl())
@@ -511,6 +530,10 @@ async function renderReady(mode: RecordingMode): Promise<void> {
               <span class="paper-recorder-pill-value" id="recProgress">Background capture active</span>
             </div>
           </div>
+          <div id="recAuthNote" hidden>
+            <p class="paper-cap-hint">Your Paper session expired. Sign in again so this recording can finish uploading.</p>
+            <button type="button" class="paper-btn paper-btn--primary" id="recSignIn">Sign in again</button>
+          </div>
         </section>
       </div>
       <button type="button" class="paper-dock" id="paperDock" hidden title="Drag to move · tap to expand" aria-label="Paper recording dock — drag to move, tap to expand">
@@ -537,11 +560,17 @@ async function renderReady(mode: RecordingMode): Promise<void> {
   const recMenuBtn = wrap.querySelector('#recMenu') as HTMLButtonElement;
   const headCloseBtn = wrap.querySelector('#headClose') as HTMLButtonElement;
   const dock = wrap.querySelector('#paperDock') as HTMLButtonElement;
+  const recAuthNote = wrap.querySelector('#recAuthNote') as HTMLElement;
   const root = getRoot();
   let activeRecordingUrl: string | undefined;
   let startInFlight = false;
+  let stopInFlight = false;
   let collapsed = false;
   recDate.textContent = formatRecorderDate();
+  recAuthNote.hidden = !signedOut;
+  wrap.querySelector('#recSignIn')?.addEventListener('click', () => {
+    void chrome.runtime.sendMessage({ type: PAPER_MESSAGE.OPEN_EXTENSION_LOGIN });
+  });
 
   const participantChips = wrap.querySelector('#participantChips') as HTMLElement;
   const participantDraft = wrap.querySelector('#participantEmailDraft') as HTMLInputElement;
@@ -664,6 +693,18 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     if (!raw) {
       return { kind: 'error', message: 'Could not start recording. Try again.' };
     }
+    if (raw === PAPER_CAPTURE_ERROR.MIC_DENIED || raw === 'Microphone permission denied') {
+      return { kind: 'error', message: MIC_DENIED_MESSAGE };
+    }
+    if (raw.toLowerCase().includes('already recording in another tab')) {
+      return { kind: 'error', message: 'Paper is already recording in another tab. Stop that recording first.' };
+    }
+    if (raw.toLowerCase().includes('active stream')) {
+      return {
+        kind: 'error',
+        message: 'This tab is already being captured (by Paper or another extension). Stop that capture, then try again.',
+      };
+    }
     if (raw === 'Share cancelled.' || raw === 'Share canceled.') {
       return { kind: 'info', message: 'Selection cancelled. Pick a meeting when you are ready.' };
     }
@@ -702,7 +743,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
       };
     }
     if (
-      /Permission dismissed|NotAllowed|microphone is unavailable|mic is unavailable|NotReadableError/i.test(raw)
+      /Permission denied|Permission dismissed|NotAllowed|microphone is unavailable|mic is unavailable|NotReadableError/i.test(raw)
     ) {
       return {
         kind: 'error',
@@ -762,8 +803,24 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     }
   });
 
+  const ensureCapturePoll = () => {
+    if (!capturePoll) {
+      capturePoll = setInterval(() => {
+        void syncCaptureState();
+      }, 1_000);
+    }
+  };
+  /** Recording runs in a different tab: say so (Stop still works from here). */
+  const showRecordingElsewhere = (elsewhere: boolean) => {
+    if (recordingView.dataset.phase === 'finishing') {
+      return;
+    }
+    recState.textContent = elsewhere ? 'Recording in another tab' : 'Recording live';
+    recProgress.textContent = elsewhere ? 'Stop it here or from that tab' : 'Background capture active';
+  };
   const applyCaptureState = (startedAt?: number, recordingPageUrl?: string, opts?: { animate?: boolean }) => {
     const animate = opts?.animate === true;
+    ensureCapturePoll();
     const alreadyShowing =
       !recordingView.hidden && root.classList.contains('paper--recording') && opts?.animate !== true;
     if (alreadyShowing) {
@@ -809,6 +866,12 @@ async function renderReady(mode: RecordingMode): Promise<void> {
   };
   const leaveCaptureState = () => {
     clearCaptureFlowTimer();
+    clearCapturePoll();
+    if (signedOut) {
+      // Recording is over and there is no session: show the sign-in screen.
+      void render();
+      return;
+    }
     if (collapsed) {
       expandFromDock();
     }
@@ -844,9 +907,13 @@ async function renderReady(mode: RecordingMode): Promise<void> {
         const recordingPageUrl =
           typeof s.activeRecording.recordingPageUrl === 'string' ? s.activeRecording.recordingPageUrl : undefined;
         applyCaptureState(startedAt, recordingPageUrl, { animate: false });
+        showRecordingElsewhere(s.capturedHere === false);
         return true;
       }
-      leaveCaptureState();
+      // Only tear down a recording view; an idle form (title, participants being typed) stays.
+      if (root.classList.contains('paper--recording') || signedOut) {
+        leaveCaptureState();
+      }
       return false;
     } catch {
       return false;
@@ -854,6 +921,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
   };
   stopBtn.addEventListener('click', async () => {
     clearCapturePoll();
+    stopInFlight = true;
     recordingView.dataset.phase = 'finishing';
     stopBtn.disabled = true;
     recState.textContent = 'Wrapping up';
@@ -861,9 +929,10 @@ async function renderReady(mode: RecordingMode): Promise<void> {
     recProgress.textContent = 'Finishing upload';
     try {
       const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.STOP_CAPTURE })) as
-        | { ok: true; finalized?: boolean; pendingParts?: number }
+        | { ok: true; finalized?: boolean; pendingParts?: number; discarded?: boolean }
         | { ok: false; error?: string }
         | undefined;
+      stopInFlight = false;
       if (r && r.ok === false) {
         const out = normalizeCaptureError(r.error ?? 'Upload did not complete');
         recordingView.dataset.phase = 'recording';
@@ -872,7 +941,9 @@ async function renderReady(mode: RecordingMode): Promise<void> {
         setStatus(out.kind, out.message);
         return;
       }
-      if (r && r.ok && r.finalized === false) {
+      if (r && r.ok && r.discarded) {
+        setStatus('info', 'This recording was deleted in Paper, so nothing more was uploaded.');
+      } else if (r && r.ok && r.finalized === false) {
         setStatus(
           'info',
           `Recording saved on this computer. ${r.pendingParts ?? 0} part(s) are still uploading in the background and will finish automatically, even after a restart.`
@@ -885,6 +956,7 @@ async function renderReady(mode: RecordingMode): Promise<void> {
         leaveCaptureState();
       }, 1400);
     } catch (e) {
+      stopInFlight = false;
       const out = normalizeCaptureError(e);
       recordingView.dataset.phase = 'recording';
       stopBtn.disabled = false;
@@ -919,14 +991,23 @@ async function renderReady(mode: RecordingMode): Promise<void> {
       );
       if (r?.ok) {
         applyCaptureState(undefined, undefined, { animate: true });
-        capturePoll = setInterval(() => {
-          void syncCaptureState();
-        }, 1_000);
         await syncCaptureState();
+      } else if (r?.code === PAPER_CAPTURE_ERROR.ALREADY_RECORDING) {
+        // Another tab is recording: show it here (with Stop) instead of an idle Record button.
+        if (!(await syncCaptureState())) {
+          const out = normalizeCaptureError(r.error ?? r.code);
+          setStatus(out.kind, out.message);
+        }
       } else {
-        const out = normalizeCaptureError(r?.error ?? 'Failed to start capture');
+        const out = normalizeCaptureError(r?.code === PAPER_CAPTURE_ERROR.MIC_DENIED ? r.code : (r?.error ?? 'Failed to start capture'));
         leaveCaptureState();
         setStatus(out.kind, out.message);
+        if (r?.code === PAPER_CAPTURE_ERROR.MIC_DENIED && (await getExtMicPrimer())) {
+          // The one-time mic grant was revoked: clear it so “Enable microphone” shows again. The
+          // storage change re-renders this view, so carry the message over.
+          pendingStatus = out;
+          await chrome.storage.local.remove(PAPER_EXT_MIC_PRIMER_KEY);
+        }
       }
     } catch (e) {
       const out = normalizeCaptureError(e);
@@ -943,19 +1024,38 @@ async function renderReady(mode: RecordingMode): Promise<void> {
   wrap.querySelector('#go')?.addEventListener('click', () => {
     void start();
   });
-  void syncCaptureState().then((capturing) => {
-    if (!capturing || capturePoll) {
-      return;
-    }
-    capturePoll = setInterval(() => {
+  if (pendingStatus) {
+    setStatus(pendingStatus.kind, pendingStatus.message);
+    pendingStatus = undefined;
+  }
+  // Idle panels do not poll: the worker writes PAPER_CAPTURE_SIGNAL_KEY on every start/stop.
+  onCaptureSignal = () => {
+    if (!startInFlight && !stopInFlight) {
       void syncCaptureState();
-    }, 1_000);
-  });
+    }
+  };
+  void syncCaptureState();
+}
+
+/** True when the worker reports a recording in progress (any tab). */
+async function isCaptureActive(): Promise<boolean> {
+  try {
+    const s = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_STATE })) as
+      | { ok?: boolean; capturing?: boolean }
+      | undefined;
+    return s?.ok === true && s.capturing === true;
+  } catch {
+    return false;
+  }
 }
 
 async function render(): Promise<void> {
   const session = await getSession();
   if (!session) {
+    if (await isCaptureActive()) {
+      await renderReady((await getRecordingMode()) ?? 'video', { signedOut: true });
+      return;
+    }
     renderSignIn();
     return;
   }
@@ -975,8 +1075,15 @@ function watchSessionRerender(): void {
     return;
   }
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && (changes[PAPER_SESSION_KEY] || changes[PAPER_EXT_MIC_PRIMER_KEY])) {
+    if (area !== 'local') {
+      return;
+    }
+    if (changes[PAPER_SESSION_KEY] || changes[PAPER_EXT_MIC_PRIMER_KEY]) {
       void render();
+      return;
+    }
+    if (changes[PAPER_CAPTURE_SIGNAL_KEY]) {
+      onCaptureSignal?.();
     }
   });
 }

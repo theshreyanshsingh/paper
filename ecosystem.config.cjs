@@ -22,6 +22,9 @@ module.exports = {
       instances: 1,
       autorestart: true,
       max_memory_restart: '1G',
+      // On stop, paper-jobs waits up to 60 s for in-flight jobs, then re-queues the rest. PM2's
+      // default (1.6 s before SIGKILL) cut that short and stranded jobs in the in-flight hash.
+      kill_timeout: 90000,
       env: {
         NODE_ENV: 'production',
       },

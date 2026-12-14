@@ -1,5 +1,5 @@
 import type { RecordingMode } from '@paper/shared';
-import { mutateRecording, putPart as queuePart, putRecording } from '../lib/upload-queue';
+import { deletePart, mutateRecording, putPart as queuePart, putRecording } from '../lib/upload-queue';
 import { configureUploader, isDraining, kickDrain, pendingPartsFor, resumeAll, uploadBlobDirect, waitForFinalized } from './uploader';
 
 const CHUNK_MS = 20_000;
@@ -27,7 +27,31 @@ type StartRecordingMessage = {
   recordingId: string;
 };
 
-type StopResult = { finalized: boolean; pendingParts: number };
+/** `discarded`: the recording was deleted/aborted on the server, so nothing more is uploaded. */
+type StopResult = { finalized: boolean; pendingParts: number; discarded?: boolean };
+
+/** Error with a machine-readable `code` the popup can act on (e.g. `mic_denied`). */
+function captureError(message: string, code: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
+}
+
+function errorCode(e: unknown): string | undefined {
+  const code = e instanceof Error ? (e as Error & { code?: unknown }).code : undefined;
+  return typeof code === 'string' ? code : undefined;
+}
+
+/** Open the device mic; a permission refusal becomes a typed `mic_denied` error. */
+async function getMicrophone(): Promise<MediaStream> {
+  try {
+    return await navigator.mediaDevices.getUserMedia(MIC_GUM);
+  } catch (e) {
+    const name = e instanceof DOMException ? e.name : '';
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      throw captureError('Microphone permission denied', 'mic_denied');
+    }
+    throw e;
+  }
+}
 
 type RecordingHandle = {
   media: MediaStream;
@@ -47,23 +71,26 @@ type RecordingHandle = {
   mediaStartedAtMs: number;
   finishRecording?: (mediaEndedAtMs: number) => Promise<StopResult>;
   /**
-   * True between a segment-rollover `rec.stop()` and its `onstop`. During that gap the recorder
-   * is already `inactive` but the last segment has not been queued yet — Stop must wait for
-   * `onstop` (which sees `stopping` and finishes) instead of finishing immediately.
+   * True between any `rec.stop()` (segment rollover or source ended) and its `onstop`. During that
+   * gap the recorder is already `inactive` but the last segment has not been queued yet — Stop must
+   * wait for `onstop` (which sees `stopping` and finishes) instead of finishing immediately.
    */
-  rollingOver: boolean;
+  awaitingOnstop: boolean;
   /** Settles like `finished` once `finishRecording` was called (by onstop or directly). */
   finishedSignal: Promise<StopResult>;
   signalFinished: (p: Promise<StopResult>) => void;
 };
 
 let current: RecordingHandle | null = null;
+/** Last recording that finished on its own; a Stop arriving afterwards waits for its finalize. */
+let lastEnded: RecordingHandle | null = null;
 const documentLoadedAt = Date.now();
 
 function stopActiveMedia(h: RecordingHandle): void {
   h.releaseCapture();
   if (current === h) {
     current = null;
+    lastEnded = h;
   }
 }
 
@@ -92,6 +119,14 @@ configureUploader({
       return typeof r?.token === 'string' && r.token ? r.token : null;
     } catch {
       return null;
+    }
+  },
+  onRecordingGone: (recordingId) => {
+    // Deleted/aborted on the server while still capturing: stop the recorder instead of queueing
+    // parts that can never be uploaded.
+    if (current?.recordingId === recordingId) {
+      console.warn('paper: recording was deleted on the server; stopping capture', { recordingId });
+      void stopRecorderAndWaitForR2().catch(() => undefined);
     }
   },
 });
@@ -229,7 +264,7 @@ async function acquireCaptureStream(
             'No tab or system audio. Turn the microphone on in the header, or pick a source with sound. For desktop, enable “Share system audio” in the picker.'
           );
         }
-        const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+        const mic = await getMicrophone();
         toStop.push(mic);
         if (mic.getAudioTracks().length < 1) {
           throw new Error('The microphone is unavailable. Check browser permissions and try again.');
@@ -251,7 +286,7 @@ async function acquireCaptureStream(
           sourceTracks: sources.flatMap((x) => x.getTracks()),
         };
       }
-      const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+      const mic = await getMicrophone();
       toStop.push(mic);
       const { out, context } = await mixSystemAndMic(tabOnly, mic);
       mixCtx = context;
@@ -275,7 +310,7 @@ async function acquireCaptureStream(
         if (!includeMicrophone) {
           throw new Error('No tab audio. Make sure the tab is playing sound and is not muted, then try again.');
         }
-        const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+        const mic = await getMicrophone();
         toStop.push(mic);
         if (mic.getAudioTracks().length < 1) {
           throw new Error('The microphone is unavailable. Check permissions and try again.');
@@ -296,7 +331,7 @@ async function acquireCaptureStream(
         };
       }
 
-      const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+      const mic = await getMicrophone();
       toStop.push(mic);
       const { out, context } = await mixSystemAndMic(tabOnly, mic);
       mixCtx = context;
@@ -335,7 +370,7 @@ async function acquireCaptureStream(
           'No tab or system audio. Turn the microphone on in the header, or for desktop enable “Share system audio” in the picker.'
         );
       }
-      const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+      const mic = await getMicrophone();
       toStop.push(mic);
       if (mic.getAudioTracks().length < 1) {
         throw new Error('The microphone is unavailable. Check permissions and try again.');
@@ -355,7 +390,7 @@ async function acquireCaptureStream(
       };
     }
 
-    const mic = await navigator.mediaDevices.getUserMedia(MIC_GUM);
+    const mic = await getMicrophone();
     toStop.push(mic);
     const tabOnly = new MediaStream(tabAT);
     const { out, context } = await mixSystemAndMic(tabOnly, mic);
@@ -439,7 +474,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     workspaceId: m.workspaceId,
     recordingId: m.recordingId,
     mediaStartedAtMs: Date.now(),
-    rollingOver: false,
+    awaitingOnstop: false,
     finishedSignal: Promise.resolve({ finalized: true, pendingParts: 0 }),
     signalFinished: () => undefined,
   };
@@ -463,6 +498,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     updatedAt: Date.now(),
   });
   current = handle;
+  lastEnded = null;
   updateKeepalive();
   kickDrain(handle.recordingId);
 
@@ -483,7 +519,12 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
           await queuePart({ recordingId: handle.recordingId, part, blob, attempts: 0, createdAt: Date.now() });
-          await mutateRecording(handle.recordingId, (r) => ({ partsProduced: Math.max(r.partsProduced, part + 1) }));
+          const row = await mutateRecording(handle.recordingId, (r) => ({ partsProduced: Math.max(r.partsProduced, part + 1) }));
+          if (!row) {
+            // Recording row is gone (deleted/aborted on the server): this part can never upload.
+            await deletePart(handle.recordingId, part).catch(() => undefined);
+            return;
+          }
           kickDrain(handle.recordingId);
           return;
         } catch (e) {
@@ -510,11 +551,20 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     handle.finished = (async (): Promise<StopResult> => {
       await handle.writeChain;
       const startSec = Math.floor(handle.mediaStartedAtMs / 1000);
-      await mutateRecording(handle.recordingId, (r) => ({
+      const row = await mutateRecording(handle.recordingId, (r) => ({
         phase: 'stopped',
         partsProduced: Math.max(r.partsProduced, partIndex.n),
         captureEndSec: Math.max(startSec, Math.floor(mediaEndedAtMs / 1000)),
       }));
+      // Tell the service worker capture ended (badge, state, recording page) — also when it ended
+      // on its own (tab closed / navigated, track ended, recording deleted on the server).
+      void chrome.runtime
+        .sendMessage({ type: 'PAPER_OFFSCREEN_RECORDING_ENDED', recordingId: handle.recordingId, discarded: !row })
+        .catch(() => undefined);
+      if (!row) {
+        updateKeepalive();
+        return { finalized: false, pendingParts: 0, discarded: true };
+      }
       kickDrain(handle.recordingId);
       const finalized = await waitForFinalized(handle.recordingId, STOP_WAIT_MS);
       const pendingParts = finalized ? 0 : await pendingPartsFor(handle.recordingId);
@@ -555,7 +605,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
       console.error('paper: MediaRecorder error', (ev as ErrorEvent).message);
     };
     rec.onstop = () => {
-      handle.rollingOver = false;
+      handle.awaitingOnstop = false;
       clearSegmentTimer();
       if (chunks.length > 0) {
         enqueuePart(new Blob(chunks, { type: chunks[0]?.type || mimeType || 'video/webm' }));
@@ -576,7 +626,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     }
     handle.segmentTimer = window.setTimeout(() => {
       if (rec.state !== 'inactive') {
-        handle.rollingOver = true;
+        handle.awaitingOnstop = true;
         rec.stop();
       }
     }, CHUNK_MS);
@@ -593,8 +643,12 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     handle.stopping = true;
     clearSegmentTimer();
     if (handle.recorder && handle.recorder.state !== 'inactive') {
+      // A Stop arriving before this recorder's onstop must wait for it (last segment).
+      handle.awaitingOnstop = true;
       handle.recorder.stop();
-    } else if (!handle.rollingOver) {
+      // Finish even if onstop never fires (recorder died with its track).
+      void waitForFinishOrForce(handle);
+    } else if (!handle.awaitingOnstop) {
       void finishRecording(Date.now());
     }
     // else: the pending onstop sees `stopping` and finishes after queuing the last segment.
@@ -632,6 +686,11 @@ function waitForFinishOrForce(h: RecordingHandle): Promise<StopResult> {
 async function stopRecorderAndWaitForR2(): Promise<StopResult> {
   const h = current;
   if (!h) {
+    // Capture already ended on its own (tab closed, track ended): report its upload outcome
+    // instead of claiming it is finalized.
+    if (lastEnded?.finished) {
+      return lastEnded.finished;
+    }
     return { finalized: true, pendingParts: 0 };
   }
   if (h.finished) {
@@ -644,9 +703,9 @@ async function stopRecorderAndWaitForR2(): Promise<StopResult> {
   }
   const rec = h.recorder;
   if (!rec || rec.state === 'inactive') {
-    if (h.rollingOver) {
-      // Segment rollover in progress: its onstop queues the last segment, sees `stopping`, and
-      // calls finishRecording. Wait for that rather than finishing without the last part.
+    if (h.awaitingOnstop) {
+      // A rec.stop() (rollover or source ended) is pending: its onstop queues the last segment,
+      // sees `stopping`, and calls finishRecording. Wait for that rather than finishing without it.
       return waitForFinishOrForce(h);
     }
     return h.finishRecording!(Date.now());
@@ -656,6 +715,7 @@ async function stopRecorderAndWaitForR2(): Promise<StopResult> {
   } catch (e) {
     console.warn('paper: MediaRecorder.requestData', e);
   }
+  h.awaitingOnstop = true;
   rec.stop();
   // onstop queues the final segment, sees `stopping`, and calls finishRecording. Guard against a
   // recorder that never fires onstop (track died mid-stop): finish anyway after 10 s.
@@ -690,7 +750,11 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
         });
         sendResponse({ ok: true });
       } catch (error) {
-        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          ...(errorCode(error) ? { code: errorCode(error) } : {}),
+        });
       }
     })();
     return true;
@@ -700,7 +764,12 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
     void (async () => {
       try {
         const r = await stopRecorderAndWaitForR2();
-        sendResponse({ ok: true as const, finalized: r.finalized, pendingParts: r.pendingParts });
+        sendResponse({
+          ok: true as const,
+          finalized: r.finalized,
+          pendingParts: r.pendingParts,
+          ...(r.discarded ? { discarded: true } : {}),
+        });
       } catch (error) {
         sendResponse({ ok: false as const, error: error instanceof Error ? error.message : String(error) });
       }

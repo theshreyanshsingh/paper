@@ -1,5 +1,6 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
+import { workerHttpErrorResponse, workspaceSetupErrorResponse } from '@/lib/worker-error-response';
 import { z } from 'zod';
 
 export const runtime = 'nodejs';
@@ -9,6 +10,8 @@ const uploadBodySchema = z.object({
   fileName: z.string().min(1).max(512),
   contentType: z.string().min(1).max(256),
   dataBase64: z.string().min(1).max(9_000_000),
+  /** Workspace of the thread the file is sent to (keys are workspace-scoped). Worker checks membership. */
+  workspaceId: z.string().min(1).max(128).optional(),
 });
 
 function workerBase(): string {
@@ -19,23 +22,6 @@ function internalSecret(): string {
   const internal = process.env.PAPER_INTERNAL_SECRET;
   if (!internal) throw new Error('PAPER_INTERNAL_SECRET is not set');
   return internal;
-}
-
-async function workerErrorMessage(res: Response): Promise<string> {
-  const text = await res.text().catch(() => '');
-  const trimmed = text.trim();
-  if (!trimmed) return `Worker request failed (${res.status})`;
-  try {
-    const j = JSON.parse(trimmed) as { error?: unknown };
-    if (j && typeof j === 'object') {
-      const err = j.error;
-      if (typeof err === 'string') return err;
-      if (err != null) return String(err);
-    }
-  } catch {
-    /* ignore */
-  }
-  return trimmed.slice(0, 4096);
 }
 
 export async function POST(req: Request) {
@@ -63,10 +49,9 @@ export async function POST(req: Request) {
       email: session.user.email,
       name: session.user.name,
     });
-    workspaceId = ew.workspaceId;
+    workspaceId = body.workspaceId ?? ew.workspaceId;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return Response.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
   const res = await fetch(`${workerBase()}/v1/internal/agent/attachments`, {
@@ -86,7 +71,7 @@ export async function POST(req: Request) {
   });
 
   if (!res.ok) {
-    return Response.json({ error: await workerErrorMessage(res) }, { status: res.status });
+    return workerHttpErrorResponse(res, 'Upload failed');
   }
 
   const data = (await res.json()) as {

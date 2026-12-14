@@ -1,13 +1,13 @@
 import type { CSSProperties } from 'react';
 import { auth } from '@/auth';
 import Link from 'next/link';
-import { IconChrome } from '@/components/marketing/icon-chrome';
+import { DoodleIcon, DoodleRule } from '@/components/marketing/doodles';
 import { LandingScroll } from '@/components/marketing/landing-scroll';
 import { MobileMenu } from '@/components/marketing/mobile-menu';
-import { chromeExtensionUrl, mktButton, mktWide } from '@/lib/marketing';
+import { mktPaperBg, mktWide } from '@/lib/marketing';
 
 const navItem =
-  'inline-flex min-h-11 items-center rounded-md px-2.5 font-sans text-sm md:min-h-0 md:py-1 text-neutral-700 transition hover:bg-neutral-100 hover:text-neutral-900';
+  'inline-flex min-h-11 items-center rounded-md px-2.5 font-sans text-sm text-neutral-600 underline-offset-[6px] transition hover:text-neutral-900 hover:underline md:min-h-0 md:py-1';
 
 /** Marketing pages render in Space Grotesk: remap the sans/serif stacks for everything below. */
 const groteskVars = {
@@ -46,14 +46,20 @@ export default async function MarketingLayout({ children }: { children: React.Re
 
   return (
     <LandingScroll>
-      <div className="min-h-dvh bg-white font-sans text-sm" style={groteskVars}>
-        <header className="sticky top-0 z-50 w-full border-b border-neutral-200/70 bg-white/85 backdrop-blur supports-[backdrop-filter]:bg-white/70">
+      <div className={`min-h-dvh ${mktPaperBg} font-sans text-sm text-neutral-900`} style={groteskVars}>
+        {/* Sketch animations hide ink until script draws it; without script, show it all. */}
+        <noscript>
+          <style>{`[data-sketch] svg *, [data-sketch] .sketch-fade { opacity: 1 !important; animation: none !important; } [data-sketch] .sketch-strike { background-size: 100% 0.7em !important; }`}</style>
+        </noscript>
+        {/* Same paper color as the page, no border: the header sits seamlessly on top of the content. */}
+        <header className={`sticky top-0 z-50 w-full ${mktPaperBg}`}>
           <div className={`${mktWide} flex h-16 items-center justify-between gap-4`}>
             <Link
               href="/"
-              className="inline-flex min-h-11 items-center font-sans text-lg font-bold tracking-tight text-neutral-900 sm:text-xl"
+              className="inline-flex min-h-11 items-center gap-2 font-sans text-lg font-bold tracking-tight text-neutral-900 sm:text-xl"
               aria-label="Paper home"
             >
+              <DoodleIcon name="transcript" className="h-7 w-7" />
               Paper
             </Link>
 
@@ -82,10 +88,6 @@ export default async function MarketingLayout({ children }: { children: React.Re
                   Log in
                 </Link>
               )}
-              <a className={`${mktButton} hidden sm:inline-flex`} href={chromeExtensionUrl} rel="noreferrer" target="_blank">
-                <IconChrome className="h-4 w-4 shrink-0" />
-                <span>Add to Chrome</span>
-              </a>
               <MobileMenu />
             </div>
           </div>
@@ -93,13 +95,19 @@ export default async function MarketingLayout({ children }: { children: React.Re
 
         {children}
 
-        <footer className="border-t border-neutral-200 bg-white">
+        <footer>
+          <div className={mktWide}>
+            <DoodleRule className="h-2.5 w-full text-neutral-300" />
+          </div>
           <div className={`${mktWide} grid gap-10 py-14 sm:grid-cols-2 md:grid-cols-[2fr_1fr_1fr_1fr]`}>
             <div className="max-w-xs">
-              <p className="font-sans text-lg font-bold tracking-tight text-neutral-900">Paper</p>
+              <p className="inline-flex items-center gap-2 font-sans text-lg font-bold tracking-tight text-neutral-900">
+                <DoodleIcon name="transcript" className="h-6 w-6" />
+                Paper
+              </p>
               <p className="mt-3 font-sans text-sm leading-relaxed text-neutral-600">
-                Meeting notes from the Chrome tab you already use. Record Meet, Teams, and Zoom in the browser, then
-                search, replay, and ask about every call.
+                Meeting notes from the Chrome tab you already use. Paper records Google Meet, Microsoft Teams, and Zoom
+                calls in the browser, then writes the transcript and summary for you.
               </p>
             </div>
             {footerColumns.map((col) => (
@@ -123,7 +131,7 @@ export default async function MarketingLayout({ children }: { children: React.Re
               </div>
             ))}
           </div>
-          <div className={`${mktWide} border-t border-neutral-100 py-6 font-sans text-xs text-neutral-500`}>
+          <div className={`${mktWide} py-6 font-sans text-xs text-neutral-500`}>
             © {new Date().getFullYear()} Paper. All rights reserved.
           </div>
         </footer>

@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { shareWorkspaceRecordingWithMembers } from '@/lib/recordings';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string; recordingId: string }> };
 
@@ -33,9 +34,6 @@ export async function POST(req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Share failed' },
-      { status: 502 }
-    );
+    return workerErrorResponse(error, 'Share failed');
   }
 }

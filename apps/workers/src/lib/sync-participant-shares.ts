@@ -8,29 +8,51 @@ export async function syncParticipantSharesForWorkspaceMember(
   db: D1Database,
   input: { workspaceId: string; memberUserId: string; memberEmailLower: string }
 ): Promise<void> {
+  const emailLower = input.memberEmailLower.trim().toLowerCase();
+  if (!emailLower) return;
   const now = Math.floor(Date.now() / 1000);
+  /** Invite emails are stored trimmed + lower-cased, so `pi.email = ?` can use its index. */
   const rows = await db
     .prepare(
-      `SELECT pi.recording_id, r.user_id AS owner_id
+      `SELECT pi.recording_id
        FROM recording_participant_invites pi
        INNER JOIN recordings r ON r.id = pi.recording_id AND r.workspace_id = ?1
-       WHERE lower(trim(pi.email)) = ?2`
+       WHERE pi.email = ?2 AND r.user_id != ?3
+         AND NOT EXISTS (
+           SELECT 1 FROM recording_shares sh
+           WHERE sh.recording_id = pi.recording_id AND sh.shared_with_user_id = ?3
+         )`
     )
-    .bind(input.workspaceId, input.memberEmailLower)
-    .all<{ recording_id: string; owner_id: string }>();
+    .bind(input.workspaceId, emailLower, input.memberUserId)
+    .all<{ recording_id: string }>();
+  await insertParticipantShares(
+    db,
+    (rows.results ?? []).map((r) => ({ recordingId: r.recording_id, workspaceId: input.workspaceId })),
+    input.memberUserId,
+    now
+  );
+}
 
-  for (const r of rows.results ?? []) {
-    if (r.owner_id === input.memberUserId) {
-      continue;
+/** `INSERT OR IGNORE` share rows in chunked batches (one round-trip per chunk instead of per row). */
+async function insertParticipantShares(
+  db: D1Database,
+  rows: { recordingId: string; workspaceId: string }[],
+  userId: string,
+  now: number
+): Promise<void> {
+  const CHUNK = 50;
+  for (let i = 0; i < rows.length; i += CHUNK) {
+    const stmts = rows.slice(i, i + CHUNK).map((r) =>
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO recording_shares (id, recording_id, workspace_id, shared_with_user_id, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5)`
+        )
+        .bind(crypto.randomUUID(), r.recordingId, r.workspaceId, userId, now)
+    );
+    if (stmts.length > 0) {
+      await db.batch(stmts);
     }
-    const sid = crypto.randomUUID();
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO recording_shares (id, recording_id, workspace_id, shared_with_user_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)`
-      )
-      .bind(sid, r.recording_id, input.workspaceId, input.memberUserId, now)
-      .run();
   }
 }
 
@@ -79,25 +101,27 @@ export async function syncParticipantInviteSharesForUser(
   const emailLower = input.memberEmailLower.trim().toLowerCase();
   if (!emailLower) return;
   const now = Math.floor(Date.now() / 1000);
+  /**
+   * Runs on every login: equality on the stored (trimmed, lower-cased) email uses
+   * `idx_recording_participant_invites_email`, and NOT EXISTS skips shares that already exist.
+   */
   const rows = await db
     .prepare(
-      `SELECT pi.recording_id, r.workspace_id, r.user_id AS owner_id
+      `SELECT pi.recording_id, r.workspace_id
        FROM recording_participant_invites pi
        INNER JOIN recordings r ON r.id = pi.recording_id
-       WHERE lower(trim(pi.email)) = ?1`
+       WHERE pi.email = ?1 AND r.user_id != ?2
+         AND NOT EXISTS (
+           SELECT 1 FROM recording_shares sh
+           WHERE sh.recording_id = pi.recording_id AND sh.shared_with_user_id = ?2
+         )`
     )
-    .bind(emailLower)
-    .all<{ recording_id: string; workspace_id: string; owner_id: string }>();
-
-  for (const r of rows.results ?? []) {
-    if (r.owner_id === input.memberUserId) continue;
-    const sid = crypto.randomUUID();
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO recording_shares (id, recording_id, workspace_id, shared_with_user_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)`
-      )
-      .bind(sid, r.recording_id, r.workspace_id, input.memberUserId, now)
-      .run();
-  }
+    .bind(emailLower, input.memberUserId)
+    .all<{ recording_id: string; workspace_id: string }>();
+  await insertParticipantShares(
+    db,
+    (rows.results ?? []).map((r) => ({ recordingId: r.recording_id, workspaceId: r.workspace_id })),
+    input.memberUserId,
+    now
+  );
 }

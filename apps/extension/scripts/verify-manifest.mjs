@@ -60,7 +60,7 @@ if (manifest.action && Object.hasOwn(manifest.action, 'default_popup')) {
   );
 }
 
-const needPerms = ['offscreen', 'tabCapture', 'desktopCapture', 'scripting'];
+const needPerms = ['offscreen', 'tabCapture', 'scripting'];
 for (const p of needPerms) {
   if (!Array.isArray(manifest.permissions) || !manifest.permissions.includes(p)) {
     fail(`dist/manifest.json must list permission: ${p}`);

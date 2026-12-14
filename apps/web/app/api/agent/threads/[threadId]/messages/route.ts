@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { NextResponse } from 'next/server';
+import { workerHttpErrorResponse, workspaceSetupErrorResponse } from '@/lib/worker-error-response';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -30,6 +31,8 @@ export async function GET(
     return NextResponse.json({ error: 'threadId required' }, { status: 400 });
   }
 
+  const requestedWorkspaceId = new URL(req.url).searchParams.get('workspaceId')?.trim();
+
   let workspaceId: string;
   try {
     const ew = await ensureWebWorkspace({
@@ -37,27 +40,47 @@ export async function GET(
       email: session.user.email,
       name: session.user.name,
     });
-    workspaceId = ew.workspaceId;
+    /** The thread's own workspace when it isn't the personal one; the Worker checks membership. */
+    workspaceId =
+      requestedWorkspaceId && requestedWorkspaceId.length <= 128 ? requestedWorkspaceId : ew.workspaceId;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return NextResponse.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
-  const workerUrl = `${workerBase()}/v1/internal/agent/threads/${encodeURIComponent(threadId)}/messages?${new URLSearchParams({
-    webUserId: session.user.id,
-    workspaceId,
-  }).toString()}`;
-
-  const res = await fetch(workerUrl, {
-    headers: { 'X-Paper-Internal': internalSecret() },
-    cache: 'no-store',
-  });
+  const query = new URLSearchParams({ webUserId: session.user.id, workspaceId }).toString();
+  const hdrs = { 'X-Paper-Internal': internalSecret() };
+  const [res, threadStatus] = await Promise.all([
+    fetch(`${workerBase()}/v1/internal/agent/threads/${encodeURIComponent(threadId)}/messages?${query}`, {
+      headers: hdrs,
+      cache: 'no-store',
+    }),
+    fetchThreadStatus(`${workerBase()}/v1/internal/agent/threads?${query}&limit=50`, hdrs, threadId),
+  ]);
 
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return NextResponse.json({ error: text.slice(0, 2048) || `Upstream ${res.status}` }, { status: res.status });
+    return workerHttpErrorResponse(res, 'Could not load conversation');
   }
 
   const data = (await res.json()) as { messages?: unknown };
-  return NextResponse.json(data);
+  return NextResponse.json({ ...data, threadStatus });
+}
+
+/**
+ * Run status of a top-level thread (`running` while an answer is still being generated), from the
+ * Worker's thread list. `null` when unknown (branch threads are not listed, or the lookup failed).
+ */
+async function fetchThreadStatus(
+  url: string,
+  headers: Record<string, string>,
+  threadId: string
+): Promise<string | null> {
+  try {
+    const r = await fetch(url, { headers, cache: 'no-store' });
+    if (!r.ok) return null;
+    const j = (await r.json()) as { threads?: Array<{ id?: unknown; status?: unknown }> };
+    const row = Array.isArray(j.threads) ? j.threads.find((t) => t?.id === threadId) : undefined;
+    return typeof row?.status === 'string' ? row.status : null;
+  } catch {
+    return null;
+  }
 }

@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { updateWorkspacePolicies } from '@/lib/workspace-api';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string }> };
 
@@ -28,7 +29,6 @@ export async function PATCH(req: Request, { params }: Ctx): Promise<NextResponse
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    return NextResponse.json({ error: msg }, { status: 502 });
+    return workerErrorResponse(error, 'Could not update workspace policies');
   }
 }

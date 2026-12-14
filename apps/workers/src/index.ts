@@ -4,6 +4,7 @@ import { health } from './routes/health';
 import { createV1 } from './routes/v1';
 import { requestId } from './middleware/request-id';
 import { reconcileRecordings } from './lib/recording-reconcile';
+import { processPendingR2Deletes } from './lib/r2-delete-outbox';
 import type { PaperBindings } from './types';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
@@ -54,6 +55,11 @@ export default {
     ctx.waitUntil(
       reconcileRecordings(env).catch((e) => {
         console.error('[reconcile] failed', e);
+      })
+    );
+    ctx.waitUntil(
+      processPendingR2Deletes(env).catch((e) => {
+        console.error('[r2-cleanup] failed', e);
       })
     );
   },

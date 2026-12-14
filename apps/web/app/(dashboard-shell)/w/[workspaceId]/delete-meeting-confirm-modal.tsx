@@ -6,13 +6,15 @@ type Props = {
   open: boolean;
   meetingTitle: string;
   busy: boolean;
+  /** Shown above the actions when the last delete attempt failed. */
+  error?: string | null;
   onClose: () => void;
   onConfirm: () => Promise<void>;
 };
 
 /** Matches recording title / reprocess modals: backdrop + rounded white sheet + footer actions. */
 export function DeleteMeetingConfirmModal(props: Props) {
-  const { open, meetingTitle, busy, onClose, onConfirm } = props;
+  const { open, meetingTitle, busy, error, onClose, onConfirm } = props;
 
   useEffect(() => {
     if (!open) return;
@@ -51,6 +53,11 @@ export function DeleteMeetingConfirmModal(props: Props) {
             Delete meeting “{meetingTitle}”?{' '}
             <span className="font-medium text-neutral-800">This cannot be undone.</span>
           </p>
+          {error ? (
+            <p className="mt-2 text-xs text-red-600" role="alert">
+              {error}
+            </p>
+          ) : null}
         </div>
         <div className="flex justify-end gap-2 border-t border-neutral-100 px-5 py-3">
           <button

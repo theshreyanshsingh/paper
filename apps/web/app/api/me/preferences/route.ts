@@ -2,6 +2,7 @@ import { auth } from '@/auth';
 import { fetchUserPreferences, saveUserPreferences } from '@/lib/workspace-api';
 import { coerceDashboardChatModelId, isAllowedDashboardChatModelId } from '@paper/shared';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 export async function GET(): Promise<NextResponse> {
   const session = await auth();
@@ -12,8 +13,7 @@ export async function GET(): Promise<NextResponse> {
     const prefs = await fetchUserPreferences({ webUserId: session.user.id });
     return NextResponse.json(prefs);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    return NextResponse.json({ error: msg }, { status: 502 });
+    return workerErrorResponse(error, 'Could not load preferences');
   }
 }
 
@@ -69,7 +69,6 @@ export async function PATCH(req: Request): Promise<NextResponse> {
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    return NextResponse.json({ error: msg }, { status: 502 });
+    return workerErrorResponse(error, 'Could not save preferences');
   }
 }

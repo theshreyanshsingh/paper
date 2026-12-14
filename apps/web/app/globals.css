@@ -82,13 +82,7 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
 }
 
 .paper-skeleton-shimmer {
-  background: linear-gradient(
-    90deg,
-    #f4f4f5 0%,
-    #e4e4e7 20%,
-    #f4f4f5 40%,
-    #f4f4f5 100%
-  );
+  background: linear-gradient(90deg, #f4f4f5 0%, #e4e4e7 20%, #f4f4f5 40%, #f4f4f5 100%);
   background-size: 200% 100%;
   animation: paper-shimmer 1.2s ease-in-out infinite;
 }
@@ -162,18 +156,180 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
   color: transparent;
 }
 
-/* Floating feature tiles (marketing hero). */
-@keyframes paper-float {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-8px); }
-}
-.paper-float { animation: paper-float 5s ease-in-out infinite; }
-.paper-float-slow { animation: paper-float 7s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) {
-  .paper-float, .paper-float-slow { animation: none; }
-}
-
 /* Marketing anchors (#features, #faq, …) land below the sticky 4rem header. */
 section[id] {
   scroll-margin-top: 4rem;
+}
+
+/*
+ * Sketch animations (marketing). A `Sketch` wrapper marks its SVG ink `armed` (hidden), gives every
+ * stroke `pathLength="1"` and a staggered `--sketch-delay`, then flips to `drawn` when scrolled into
+ * view: strokes draw on like a pen, labels and fills fade in after them. Reduced motion and no-JS
+ * (see the <noscript> rule in the marketing layout) show everything at once.
+ */
+[data-sketch='armed'] svg :is(path, text, circle, rect),
+[data-sketch='armed'] .sketch-fade {
+  opacity: 0;
+}
+[data-sketch='drawn'] svg path[pathLength] {
+  stroke-dasharray: 1 1;
+  animation: sketch-draw var(--sketch-dur, 750ms) cubic-bezier(0.55, 0.1, 0.35, 1) both;
+  animation-delay: var(--sketch-delay, 0ms);
+}
+[data-sketch='drawn'] svg :is(text, circle, rect, path:not([pathLength])),
+[data-sketch='drawn'] .sketch-fade {
+  animation: sketch-fade 450ms ease-out both;
+  animation-delay: var(--sketch-delay, 0ms);
+}
+/* Recorder details that keep moving once drawn: the live dot blinks, the level bars bob. */
+[data-sketch='drawn'] svg circle.sketch-blink {
+  animation:
+    sketch-fade 450ms ease-out both,
+    sketch-blink 1.6s ease-in-out infinite;
+  animation-delay: var(--sketch-delay, 0ms), calc(var(--sketch-delay, 0ms) + 900ms);
+}
+[data-sketch='drawn'] svg path.sketch-bob {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation:
+    sketch-draw 500ms ease-out both,
+    sketch-bob 900ms ease-in-out infinite alternate;
+  animation-delay:
+    var(--sketch-delay, 0ms), calc(var(--sketch-delay, 0ms) + 600ms + var(--bob, 0ms));
+}
+/* Hand-drawn strike-through that follows wrapped lines (one wavy stroke per line box). */
+.sketch-strike {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 10' preserveAspectRatio='none'%3E%3Cpath d='M1 6.2C18 3.6 33 7.6 50 5.2S82 3.4 99 5.6' fill='none' stroke='%23404040' stroke-width='1.7' stroke-linecap='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 0 55%;
+  background-size: 100% 0.7em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+[data-sketch] .sketch-strike {
+  transition: background-size 700ms cubic-bezier(0.55, 0.1, 0.35, 1);
+  transition-delay: var(--sketch-delay, 250ms);
+}
+[data-sketch='armed'] .sketch-strike {
+  background-size: 0% 0.7em;
+}
+/* Scribbled underline under the hero headline draws itself on load, stroke by stroke (pure CSS). */
+.scribble-in path {
+  stroke-dasharray: 1 1;
+  animation: sketch-draw 950ms cubic-bezier(0.65, 0, 0.35, 1) 450ms both;
+}
+.scribble-in path + path {
+  animation-duration: 650ms;
+  animation-delay: 1250ms;
+}
+/* Paper plane trail: dashes flow away from the plane while it floats. */
+[data-sketch='drawn'] svg path.sketch-flow {
+  animation:
+    sketch-fade 600ms ease-out both,
+    sketch-flow 1.6s linear infinite;
+  animation-delay: var(--sketch-delay, 0ms), 0ms;
+}
+.sketch-float {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sketch-float 5s ease-in-out infinite;
+}
+/* Notes sheet hangs from its paper clip and sways a little. */
+.sketch-sway {
+  transform-box: view-box;
+  transform-origin: 726px 40px;
+  animation: sketch-sway 8s ease-in-out infinite;
+}
+/* Gooey ink: blurred blobs thresholded back to sharp edges, so they merge and split as they drift. */
+.ink-blob {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ink-drift var(--dur, 10s) ease-in-out infinite alternate;
+  animation-delay: var(--delay, 0s);
+}
+@keyframes sketch-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes sketch-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes sketch-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+@keyframes sketch-bob {
+  from {
+    transform: scaleY(1);
+  }
+  to {
+    transform: scaleY(0.45);
+  }
+}
+@keyframes sketch-flow {
+  to {
+    stroke-dashoffset: 26;
+  }
+}
+@keyframes sketch-float {
+  0%,
+  100% {
+    transform: translate(0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate(3px, -6px) rotate(-5deg);
+  }
+}
+@keyframes sketch-sway {
+  0%,
+  100% {
+    transform: rotate(-1deg);
+  }
+  50% {
+    transform: rotate(1deg);
+  }
+}
+@keyframes ink-drift {
+  from {
+    transform: translate(0, 0) scale(1);
+  }
+  to {
+    transform: translate(var(--dx, 0px), var(--dy, 0px)) scale(var(--s, 1));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-sketch] svg :is(path, text, circle, rect),
+  [data-sketch] .sketch-fade,
+  [data-sketch] svg circle.sketch-blink,
+  [data-sketch] svg path.sketch-bob,
+  [data-sketch] svg path.sketch-flow,
+  .scribble-in path,
+  .sketch-float,
+  .sketch-sway,
+  .ink-blob {
+    opacity: 1 !important;
+    animation: none !important;
+  }
+  [data-sketch] svg path[pathLength],
+  .scribble-in path {
+    stroke-dasharray: none !important;
+  }
+  [data-sketch] .sketch-strike {
+    transition: none;
+    background-size: 100% 0.7em !important;
+  }
 }

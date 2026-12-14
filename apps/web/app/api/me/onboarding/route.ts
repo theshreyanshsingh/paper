@@ -51,8 +51,8 @@ export async function POST(req: Request): Promise<NextResponse> {
       answers,
     });
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Failed';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    console.error('[me/onboarding]', e);
+    return NextResponse.json({ error: 'Could not save onboarding' }, { status: 500 });
   }
   return NextResponse.json({ ok: true });
 }

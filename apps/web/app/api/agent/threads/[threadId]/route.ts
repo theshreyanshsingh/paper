@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { NextResponse } from 'next/server';
+import { workerHttpErrorResponse, workspaceSetupErrorResponse } from '@/lib/worker-error-response';
 import { z } from 'zod';
 
 export const runtime = 'nodejs';
@@ -9,6 +10,12 @@ export const dynamic = 'force-dynamic';
 const patchBodySchema = z.object({
   title: z.string().min(1).max(256),
 });
+
+/** Optional `?workspaceId=` (the thread's own workspace); the Worker checks membership. */
+function requestedWorkspaceId(req: Request): string | undefined {
+  const v = new URL(req.url).searchParams.get('workspaceId')?.trim();
+  return v && v.length <= 128 ? v : undefined;
+}
 
 function workerBase(): string {
   return (process.env.PAPER_API_BASE ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
@@ -52,10 +59,9 @@ export async function PATCH(
       email: session.user.email,
       name: session.user.name,
     });
-    workspaceId = ew.workspaceId;
+    workspaceId = requestedWorkspaceId(req) ?? ew.workspaceId;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return NextResponse.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
   const workerUrl = `${workerBase()}/v1/internal/agent/threads/${encodeURIComponent(threadId)}`;
@@ -74,15 +80,14 @@ export async function PATCH(
   });
 
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return NextResponse.json({ error: text.slice(0, 2048) || `Upstream ${res.status}` }, { status: res.status });
+    return workerHttpErrorResponse(res, 'Could not rename conversation');
   }
 
   return NextResponse.json({ ok: true });
 }
 
 export async function DELETE(
-  _req: Request,
+  req: Request,
   ctx: { params: Promise<{ threadId: string }> }
 ): Promise<NextResponse> {
   const session = await auth();
@@ -102,10 +107,9 @@ export async function DELETE(
       email: session.user.email,
       name: session.user.name,
     });
-    workspaceId = ew.workspaceId;
+    workspaceId = requestedWorkspaceId(req) ?? ew.workspaceId;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return NextResponse.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
   const workerUrl = `${workerBase()}/v1/internal/agent/threads/${encodeURIComponent(threadId)}?${new URLSearchParams({
@@ -120,8 +124,7 @@ export async function DELETE(
   });
 
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return NextResponse.json({ error: text.slice(0, 2048) || `Upstream ${res.status}` }, { status: res.status });
+    return workerHttpErrorResponse(res, 'Could not delete conversation');
   }
 
   return NextResponse.json({ ok: true });

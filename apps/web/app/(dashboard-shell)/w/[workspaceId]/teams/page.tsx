@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
-import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
+import { workerStatusFromError } from '@/lib/worker-error-response';
 import { fetchWorkspaceTeamSnapshot } from '@/lib/workspace-api';
+import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { TeamsPageClient } from './teams-page-client';
 
@@ -14,23 +15,29 @@ export default async function WorkspaceTeamsPage({ params }: Props) {
     redirect(`/login?callbackUrl=${encodeURIComponent(`/w/${workspaceId}/teams`)}`);
   }
 
-  const ensured = await ensureWebWorkspace({
-    webUserId: session.user.id,
-    email,
-    name: session.user.name ?? null,
-  });
-
-  if (ensured.workspaceId !== workspaceId) {
-    redirect(`/w/${encodeURIComponent(ensured.workspaceId)}/teams`);
-  }
-
+  // Any workspace the user belongs to (not only the personal one); the Worker checks membership.
   let snapshot;
   try {
     snapshot = await fetchWorkspaceTeamSnapshot({
       webUserId: session.user.id,
       workspaceId,
     });
-  } catch {
+  } catch (error) {
+    if (workerStatusFromError(error) === 403) {
+      return (
+        <div className="mx-auto max-w-lg px-4 py-8 text-xs text-neutral-700">
+          <p className="font-medium text-neutral-900">You&apos;re not a member of this workspace.</p>
+          <p className="mt-2 text-neutral-600">
+            Ask a workspace admin to invite you, or{' '}
+            <Link href="/dashboard" className="underline underline-offset-2">
+              go back to your dashboard
+            </Link>
+            .
+          </p>
+        </div>
+      );
+    }
+    console.error('[teams] team snapshot failed', error);
     return (
       <div className="mx-auto max-w-lg px-4 py-8 text-xs text-neutral-700">
         <p className="text-red-700">Could not load team for this workspace.</p>

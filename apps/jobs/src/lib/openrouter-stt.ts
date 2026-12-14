@@ -4,6 +4,12 @@ import { errorForResponse, fetchRetry, permanentError, retryableError } from './
 /** Per-attempt timeout for a multimodal STT request (20 s clip ≈ a few seconds normally). */
 const STT_TIMEOUT_MS = 180_000;
 const STT_ATTEMPTS = 3;
+/**
+ * Output cap for one ~20 s part. Real speech needs well under 1k tokens; the headroom covers
+ * reasoning tokens, and the cap stops a repetition loop (~16k chars max, far below the 64k
+ * segment limit). Not applied to whole-file STT (`transcription.queued`), which can be long.
+ */
+const STT_PART_MAX_TOKENS = 4_096;
 
 /** Must match extension `CHUNK_MS` in `offscreen/index.ts` (MediaRecorder time slice). */
 export const RECORDING_TIMESLICE_MS = 20_000;
@@ -60,7 +66,7 @@ const DEFAULT_OPENROUTER_STT_MODEL = 'google/gemini-3.1-flash-lite';
  */
 export async function transcribeWebmWithOpenRouter(
   buf: Buffer,
-  opts?: { model?: string }
+  opts?: { model?: string; maxTokens?: number }
 ): Promise<string> {
   if (buf.byteLength > MAX_WEBM_STT_BYTES) {
     throw permanentError(
@@ -92,6 +98,7 @@ export async function transcribeWebmWithOpenRouter(
         { type: 'input_audio', input_audio: { data: b64, format: 'webm' } },
       ];
 
+  const maxTokens = opts?.maxTokens != null ? { max_tokens: opts.maxTokens } : {};
   const res = await fetchRetry(
     `${getOpenRouterBaseUrl()}/chat/completions`,
     {
@@ -99,6 +106,7 @@ export async function transcribeWebmWithOpenRouter(
       headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
       body: JSON.stringify({
         model,
+        ...maxTokens,
         messages: [{ role: 'user' as const, content }],
       }),
     },
@@ -115,6 +123,7 @@ export async function transcribeWebmWithOpenRouter(
         headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
         body: JSON.stringify({
           model,
+          ...maxTokens,
           messages: [
             {
               role: 'user' as const,
@@ -177,8 +186,14 @@ export async function transcribeWebmWithOpenRouterTimedSegments(
   // The model ignored the JSON instruction. Keep the words instead of dropping the whole clip:
   // if the reply looks like a plain transcript use it, otherwise re-ask for plain text.
   const looksLikeJson = /^\s*(```|\{|\[)/.test(raw);
-  const plain = (looksLikeJson ? await transcribeWebmWithOpenRouter(buf, opts) : raw).trim();
-  if (!plain || /^\(?no speech detected\)?\.?$/i.test(plain)) {
+  const plain = (
+    looksLikeJson ? await transcribeWebmWithOpenRouter(buf, { ...opts, maxTokens: STT_PART_MAX_TOKENS }) : raw
+  ).trim();
+  if (!plain) {
+    // Same rule as above: an empty reply is a provider glitch, not silence.
+    throw retryableError('OpenRouter STT returned an empty plain-text fallback reply');
+  }
+  if (/^\(?no speech detected\)?\.?$/i.test(plain)) {
     return [];
   }
   const approxSec = Math.max(1, Math.round(RECORDING_TIMESLICE_MS / 1000));
@@ -227,6 +242,7 @@ async function transcribeWebmWithOpenRouterPrompt(
       headers: { Authorization: `Bearer ${apiKey}`, ...getOpenRouterJsonHeaders() },
       body: JSON.stringify({
         model,
+        max_tokens: STT_PART_MAX_TOKENS,
         messages: [{ role: 'user' as const, content }],
       }),
     },
@@ -242,7 +258,18 @@ async function transcribeWebmWithOpenRouterPrompt(
   return extractAssistantText(j.choices?.[0]?.message);
 }
 
-function parseTimedTranscriptJson(raw: string): TimedTranscriptSegment[] | null {
+/** Accepts numbers and numeric strings ("1.5"); anything else (e.g. "0:05") is NaN. */
+function toSeconds(v: unknown): number {
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string' && v.trim() !== '') return Number(v);
+  return Number.NaN;
+}
+
+/**
+ * `null` = unusable (caller falls back to plain text), `[]` = the model reported no speech.
+ * Rows that carry text but no usable times never turn into silence: if none survive, `null`.
+ */
+export function parseTimedTranscriptJson(raw: string): TimedTranscriptSegment[] | null {
   const trimmed = raw.trim();
   const jsonText = trimmed.startsWith('```')
     ? trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
@@ -260,17 +287,25 @@ function parseTimedTranscriptJson(raw: string): TimedTranscriptSegment[] | null 
       return null;
     }
   }
-  const rows = (parsed as { segments?: unknown }).segments;
+  const rows = (parsed as { segments?: unknown } | null)?.segments;
   if (!Array.isArray(rows)) return null;
   const out: TimedTranscriptSegment[] = [];
+  let rowsWithText = 0;
   for (const row of rows) {
-    const r = row as { startSec?: unknown; endSec?: unknown; text?: unknown };
-    if (typeof r.startSec !== 'number' || typeof r.endSec !== 'number' || typeof r.text !== 'string') continue;
+    const r = (row ?? {}) as { startSec?: unknown; endSec?: unknown; start?: unknown; end?: unknown; text?: unknown };
+    if (typeof r.text !== 'string') continue;
     const text = r.text.trim();
     if (!text) continue;
-    const startSec = Math.max(0, r.startSec);
-    const endSec = Math.max(startSec + 0.1, r.endSec);
+    rowsWithText++;
+    const rawStart = toSeconds(r.startSec ?? r.start);
+    const rawEnd = toSeconds(r.endSec ?? r.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+    const startSec = Math.max(0, rawStart);
+    const endSec = Math.max(startSec + 0.1, rawEnd);
     out.push({ startSec, endSec, text });
+  }
+  if (out.length === 0 && rowsWithText > 0) {
+    return null;
   }
   return out;
 }

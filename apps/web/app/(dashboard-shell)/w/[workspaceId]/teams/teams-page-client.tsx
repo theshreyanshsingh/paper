@@ -150,21 +150,47 @@ function InviteModal(props: {
     }
     setBusy(true);
     setMsg(null);
+    const failed: Array<{ email: string; error: string }> = [];
+    let sent = 0;
     try {
       for (const email of emails) {
-        const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/team/invite`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin',
-          body: JSON.stringify({ email, role: effectiveRole }),
-        });
-        await res.json().catch(() => ({}));
+        try {
+          const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/team/invite`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ email, role: effectiveRole }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { error?: unknown };
+          if (res.ok) {
+            sent += 1;
+          } else {
+            failed.push({
+              email,
+              error: typeof data.error === 'string' && data.error ? data.error : `Invite failed (${res.status}).`,
+            });
+          }
+        } catch {
+          failed.push({ email, error: 'Network error. Try again.' });
+        }
       }
-      onSent();
-      setText('');
-      setRole(inviteRole);
-      setMsg(null);
-      onClose();
+      if (sent > 0) onSent();
+      if (failed.length === 0) {
+        setText('');
+        setRole(inviteRole);
+        setMsg(null);
+        onClose();
+        return;
+      }
+      // Keep the modal open with only the failed addresses so they can be fixed and resent.
+      setText(failed.map((f) => f.email).join('\n'));
+      setMsg(
+        [
+          ...(sent > 0 ? [`Sent ${sent} invite${sent === 1 ? '' : 's'}.`] : []),
+          `Could not invite ${failed.length === 1 ? 'this address' : 'these addresses'}:`,
+          ...failed.map((f) => `${f.email}: ${f.error}`),
+        ].join('\n')
+      );
     } finally {
       setBusy(false);
     }

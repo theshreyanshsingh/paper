@@ -16,6 +16,12 @@ const bulkBodySchema = z.object({
   segments: z.array(bodySchema).min(1).max(500),
   /** First batch of a (re-)merge: delete existing segments + translations in the same transaction. */
   replace: z.boolean().optional(),
+  /**
+   * Explicit sequence of `segments[0]` (segment i gets `startSequence + i`), written as an upsert on
+   * `(recording_id, sequence)` so a retried batch overwrites instead of appending duplicates.
+   * Omitted: append after the current MAX(sequence) (previous behaviour).
+   */
+  startSequence: z.number().int().min(0).max(10_000_000).optional(),
 });
 
 async function readJson(c: { req: { json: () => Promise<unknown> } }): Promise<{ ok: true; value: unknown } | { ok: false }> {
@@ -106,14 +112,16 @@ segments.post('/workspaces/:ws/recordings/:rid/segments-bulk', requireInternal, 
   }
 
   const replace = parsed.data.replace === true;
-  const row = replace
-    ? null
-    : await c.env.DB.prepare(
-        'SELECT COALESCE(MAX(sequence), -1) as n FROM recording_transcript_segments WHERE recording_id = ?1'
-      )
-        .bind(recordingId)
-        .first<{ n: number }>();
-  const startSeq = (row?.n ?? -1) + 1;
+  const explicitStart = parsed.data.startSequence;
+  const row =
+    replace || explicitStart != null
+      ? null
+      : await c.env.DB.prepare(
+          'SELECT COALESCE(MAX(sequence), -1) as n FROM recording_transcript_segments WHERE recording_id = ?1'
+        )
+          .bind(recordingId)
+          .first<{ n: number }>();
+  const startSeq = explicitStart ?? (row?.n ?? -1) + 1;
   const now = Math.floor(Date.now() / 1000);
 
   const records = parsed.data.segments.map((s, i) => ({
@@ -126,11 +134,21 @@ segments.post('/workspaces/:ws/recordings/:rid/segments-bulk', requireInternal, 
   }));
 
   const statements = records.map((rec) =>
-    c.env.DB!.prepare(
-      `INSERT INTO recording_transcript_segments
-        (id, recording_id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pipe', ?8)`
-    ).bind(rec.id, recordingId, rec.sequence, rec.startMs, rec.endMs, rec.text, rec.speakerLabel, now)
+    explicitStart != null
+      ? c.env.DB.prepare(
+          `INSERT INTO recording_transcript_segments
+            (id, recording_id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pipe', ?8)
+           ON CONFLICT(recording_id, sequence) DO UPDATE SET
+             start_ms = excluded.start_ms, end_ms = excluded.end_ms, text = excluded.text,
+             speaker_label = excluded.speaker_label, stt_model = excluded.stt_model, created_at = excluded.created_at
+           RETURNING id`
+        ).bind(rec.id, recordingId, rec.sequence, rec.startMs, rec.endMs, rec.text, rec.speakerLabel, now)
+      : c.env.DB.prepare(
+          `INSERT INTO recording_transcript_segments
+            (id, recording_id, sequence, start_ms, end_ms, text, speaker_label, stt_model, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pipe', ?8)`
+        ).bind(rec.id, recordingId, rec.sequence, rec.startMs, rec.endMs, rec.text, rec.speakerLabel, now)
   );
 
   const prelude = replace
@@ -139,7 +157,19 @@ segments.post('/workspaces/:ws/recordings/:rid/segments-bulk', requireInternal, 
         c.env.DB.prepare('DELETE FROM recording_language_variants WHERE recording_id = ?1').bind(recordingId),
       ]
     : [];
-  await c.env.DB.batch([...prelude, ...statements]);
+  // Merge progress heartbeat: the reconciler re-drives `processing` rows by `updated_at`.
+  const touch = c.env.DB.prepare(
+    "UPDATE recordings SET updated_at = MAX(updated_at, ?1) WHERE id = ?2 AND status = 'processing'"
+  ).bind(now, recordingId);
+  const results = await c.env.DB.batch([...prelude, ...statements, touch]);
+
+  if (explicitStart != null) {
+    // An upsert keeps the existing row's id; report the stored id so embeddings reference it.
+    records.forEach((rec, i) => {
+      const stored = (results[prelude.length + i]?.results as { id?: unknown }[] | undefined)?.[0]?.id;
+      if (typeof stored === 'string' && stored) rec.id = stored;
+    });
+  }
 
   return c.json({
     segments: records.map((rec) => ({

@@ -1,4 +1,8 @@
-const patterns = [/^https:\/\/teams\.microsoft\.com\//, /^https:\/\/teams\.live\.com\//];
+const patterns = [
+  /^https:\/\/teams\.microsoft\.com\//,
+  /^https:\/\/teams\.live\.com\//,
+  /^https:\/\/([a-z0-9-]+\.)*teams\.cloud\.microsoft\//i,
+];
 
 export function matchTeamsUrl(url: string): boolean {
   return patterns.some((p) => p.test(url));

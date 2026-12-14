@@ -1,5 +1,6 @@
 import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
+import { workspaceSetupErrorResponse } from '@/lib/worker-error-response';
 import { shouldOfferFollowUpSuggestions } from '@/lib/derive-follow-up-questions';
 import { z } from 'zod';
 
@@ -62,8 +63,7 @@ export async function POST(req: Request) {
     });
     workspaceId = ew.workspaceId;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return Response.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
   let res: Response;
@@ -88,11 +88,8 @@ export async function POST(req: Request) {
 
   const payload: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    const err =
-      payload && typeof payload === 'object' && 'error' in payload
-        ? String((payload as { error?: unknown }).error ?? res.statusText)
-        : res.statusText;
-    return Response.json({ questions: [], error: err }, { status: res.status });
+    console.error('[agent/follow-up-suggestions]', res.status, payload);
+    return Response.json({ questions: [], error: 'upstream_error' }, { status: res.status });
   }
 
   const data = payload as { questions?: unknown };

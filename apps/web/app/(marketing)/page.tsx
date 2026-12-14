@@ -4,12 +4,13 @@ import { FeaturesBento } from '@/components/marketing/features-bento';
 import { FeatureSpotlight } from '@/components/marketing/feature-spotlight';
 import { FinalCtaSection } from '@/components/marketing/final-cta-section';
 import { HeroSection } from '@/components/marketing/hero-section';
-import { AssistantGraphic, WorkspaceGraphic } from '@/components/marketing/illustrations';
+import { AssistantDoodle, WorkspaceDoodle } from '@/components/marketing/doodles';
 import { StepsSection } from '@/components/marketing/steps-section';
 import { UseCasesSection } from '@/components/marketing/use-cases-section';
 import { CrewSection } from '@/components/marketing/crew-section';
 import { PlatformsSection } from '@/components/marketing/platforms-section';
 import { PrivacySection } from '@/components/marketing/privacy-section';
+import { ProblemsSection } from '@/components/marketing/problems-section';
 import { HomeJsonLd } from '@/components/seo/json-ld';
 import { homeTitle, siteDescription, siteName, siteUrl } from '@/lib/seo';
 
@@ -57,26 +58,27 @@ export default function MarketingPage() {
       <HomeJsonLd />
       <main>
         <HeroSection />
+        <ProblemsSection />
         <FeatureSpotlight
           id="features"
-          kicker="Assistant"
-          title="Ask anything about a meeting."
+          kicker="Ask Paper"
+          title="Ask your meetings anything."
           subtitle="Answers come from the transcript."
-          body="Ask for a recap, action items, or who said what. Paper answers from what was actually said in the call, so replies trace back to the transcript instead of generic filler."
-          points={['Recaps and action items on demand', 'Follow-up questions in plain English', 'Translate transcripts and summaries']}
+          body="Ask for a recap, the next steps, or what was said about pricing. Paper answers from the call’s transcript and summary, and you can keep asking follow-up questions."
+          points={['Recaps and action items on request', 'Attach any meeting to the chat', 'Follow-up questions in plain language']}
           align="right"
-          graphic={<AssistantGraphic className="block h-auto w-full" />}
+          graphic={<AssistantDoodle className="block h-auto w-full" />}
         />
         <CrewSection />
         <PlatformsSection />
         <FeatureSpotlight
           kicker="Workspaces"
-          title="Your team’s meetings,"
-          subtitle="organized in one place."
-          body="Every meeting lives in a workspace, so search, history, and the assistant stay tied to the right people and projects instead of one giant folder of random calls."
-          points={['Separate workspaces per team or client', 'Search across every past meeting', 'Invite teammates to share context']}
+          title="Every meeting, filed"
+          subtitle="where your team can find it."
+          body="Workspaces group calls by team, client, or project. Find a meeting by name, open its transcript, and share the recording with the people who need it."
+          points={['A workspace per team or client', 'Find any meeting by name', 'Invite teammates and share recordings']}
           align="left"
-          graphic={<WorkspaceGraphic className="block h-auto w-full" />}
+          graphic={<WorkspaceDoodle className="block h-auto w-full" />}
         />
         <StepsSection />
         <UseCasesSection />

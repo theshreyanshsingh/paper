@@ -164,9 +164,12 @@ export function ShareRecordingModal(props: {
           alert(j.error ?? 'Could not share meeting');
           return;
         }
-        onShared?.();
-        router.refresh();
+        // The caller refreshes its own list (keeping search/pagination); otherwise refresh the route.
+        if (onShared) onShared();
+        else router.refresh();
         onClose();
+      } catch {
+        alert('Network error. Try again.');
       } finally {
         setBusy(false);
       }

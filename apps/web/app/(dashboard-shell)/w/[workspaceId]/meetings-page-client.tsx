@@ -8,7 +8,7 @@ import { ShareRecordingModal } from './share-recording-modal';
 import Link from 'next/link';
 import { useMeetingsRecordingSearch } from '@/components/dashboard/meetings-recording-search-context';
 import { useRecordingTipsPreference } from '@/hooks/use-recording-tips-preference';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
 type DatePreset = 'any' | 'today' | '7d' | '14d' | '30d' | 'custom';
@@ -127,20 +127,37 @@ function recordedByLabel(recording: RecordingListItem): string | null {
   return null;
 }
 
-function formatDate(ts: number): string {
+const subscribeNoop = () => () => {};
+
+/**
+ * Time zone for list dates: UTC during SSR and hydration (the server's zone is not the viewer's),
+ * then the viewer's own zone once hydrated, so the markup matches and no mismatch is thrown.
+ */
+function useListTimeZone(): string | undefined {
+  const hydrated = useSyncExternalStore(
+    subscribeNoop,
+    () => true,
+    () => false
+  );
+  return hydrated ? undefined : 'UTC';
+}
+
+function formatDate(ts: number, timeZone?: string): string {
   return new Intl.DateTimeFormat('en', {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
     year: 'numeric',
+    timeZone,
   }).format(new Date(ts * 1000));
 }
 
-function formatTime(ts: number | null): string {
+function formatTime(ts: number | null, timeZone?: string): string {
   if (!ts) return 'Time unavailable';
   return new Intl.DateTimeFormat('en', {
     hour: 'numeric',
     minute: '2-digit',
+    timeZone,
   }).format(new Date(ts * 1000));
 }
 
@@ -247,10 +264,13 @@ function applyMeetingFilters(
   });
 }
 
-function groupByDay(recordings: RecordingListItem[]): Array<[string, RecordingListItem[]]> {
+function groupByDay(
+  recordings: RecordingListItem[],
+  timeZone?: string
+): Array<[string, RecordingListItem[]]> {
   const groups = new Map<string, RecordingListItem[]>();
   for (const recording of recordings) {
-    const day = formatDate(recording.startedAt ?? recording.createdAt);
+    const day = formatDate(recording.startedAt ?? recording.createdAt, timeZone);
     groups.set(day, [...(groups.get(day) ?? []), recording]);
   }
   return Array.from(groups.entries());
@@ -418,6 +438,9 @@ export function MeetingsPageClient(props: Props) {
   const [shareRecording, setShareRecording] = useState<RecordingListItem | null>(null);
   const [deleteConfirmRecording, setDeleteConfirmRecording] = useState<RecordingListItem | null>(null);
   const [deleteMeetingBusy, setDeleteMeetingBusy] = useState(false);
+  const [deleteMeetingError, setDeleteMeetingError] = useState<string | null>(null);
+  const [titleSaveBusy, setTitleSaveBusy] = useState(false);
+  const [titleSaveError, setTitleSaveError] = useState<string | null>(null);
   const recordingTipsEnabled = useRecordingTipsPreference();
 
   const wireFiltersRef = useCallback(
@@ -477,7 +500,11 @@ export function MeetingsPageClient(props: Props) {
     [recordings, datePreset, customFrom, customTo, durationPreset, transcriptFilter, selectedParticipantKeys]
   );
 
-  const grouped = useMemo(() => groupByDay(filteredRecordings), [filteredRecordings]);
+  const listTimeZone = useListTimeZone();
+  const grouped = useMemo(
+    () => groupByDay(filteredRecordings, listTimeZone),
+    [filteredRecordings, listTimeZone]
+  );
 
   const hasActiveFilters =
     datePreset !== 'any' ||
@@ -489,13 +516,24 @@ export function MeetingsPageClient(props: Props) {
     const rec = deleteConfirmRecording;
     if (!rec) return;
     setDeleteMeetingBusy(true);
+    setDeleteMeetingError(null);
     try {
       const rw = recordingWorkspaceId(rec, workspaceId);
       const res = await fetch(
         `/api/recordings/${encodeURIComponent(rw)}/${encodeURIComponent(rec.id)}`,
         { method: 'DELETE', credentials: 'same-origin' }
       );
-      if (!res.ok) return;
+      if (!res.ok) {
+        const j = (await res.json().catch(() => null)) as { error?: unknown } | null;
+        setDeleteMeetingError(
+          res.status === 403
+            ? 'You do not have permission to delete this meeting.'
+            : typeof j?.error === 'string' && j.error
+              ? j.error
+              : 'Could not delete the meeting. Try again.'
+        );
+        return;
+      }
       if (meetingsTab === 'mine') {
         setMineRecordings((prev) => prev.filter((r) => r.id !== rec.id));
         setMineTotalCount((n) => Math.max(0, n - 1));
@@ -504,6 +542,8 @@ export function MeetingsPageClient(props: Props) {
         setSharedTotalCount((n) => Math.max(0, n - 1));
       }
       setDeleteConfirmRecording(null);
+    } catch {
+      setDeleteMeetingError('Network error. Try again.');
     } finally {
       setDeleteMeetingBusy(false);
     }
@@ -520,7 +560,10 @@ export function MeetingsPageClient(props: Props) {
   }, []);
 
   useEffect(() => {
-    if (titleEditRecording) setTitleDraft(titleForRecording(titleEditRecording));
+    if (titleEditRecording) {
+      setTitleDraft(titleForRecording(titleEditRecording));
+      setTitleSaveError(null);
+    }
   }, [titleEditRecording]);
 
   useEffect(() => {
@@ -579,6 +622,22 @@ export function MeetingsPageClient(props: Props) {
     return () => {
       cancelled = true;
     };
+  }, [debouncedRecordingSearch, workspaceId]);
+
+  /** After sharing, refresh the rows on screen for the current search (keeps loaded pages). */
+  const refreshListAfterShare = useCallback(async () => {
+    const q = debouncedRecordingSearch;
+    const key = `${workspaceId}\n${q.trim()}`;
+    try {
+      const pages = await fetchFirstRecordingPages(workspaceId, q);
+      if (!pages || listQueryKeyRef.current !== key) return;
+      setMineRecordings((prev) => refreshRecordingsWithFirstPage(prev, pages.mine.recordings));
+      if (typeof pages.mine.totalCount === 'number') setMineTotalCount(pages.mine.totalCount);
+      setSharedRecordings((prev) => refreshRecordingsWithFirstPage(prev, pages.shared.recordings));
+      if (typeof pages.shared.totalCount === 'number') setSharedTotalCount(pages.shared.totalCount);
+    } catch (e) {
+      console.warn('[meetings] refresh after share failed', e);
+    }
   }, [debouncedRecordingSearch, workspaceId]);
 
   const hasInFlightRecording = useMemo(
@@ -1028,17 +1087,19 @@ export function MeetingsPageClient(props: Props) {
                 <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                   {items.map((recording) => {
                     const rw = recordingWorkspaceId(recording, workspaceId);
-                    const meta = `${formatDate(recording.startedAt ?? recording.createdAt)} · ${formatTime(recording.startedAt)} · ${formatDuration(recording)}`;
+                    const meta = `${formatDate(recording.startedAt ?? recording.createdAt, listTimeZone)} · ${formatTime(recording.startedAt, listTimeZone)} · ${formatDuration(recording)}`;
                     const fromLabel = recordedByLabel(recording);
                     const detailHref = `/w/${encodeURIComponent(rw)}/recordings/${encodeURIComponent(recording.id)}`;
                     const showVideoPreview =
                       recording.captureMode === 'video' &&
                       recording.uploadedParts > 0 &&
                       (recording.status === 'ready' || recording.status === 'processing');
+                    /**
+                     * First frame only: part 0 is a complete WebM in every recording (standalone parts and
+                     * legacy continuation streams alike), so it never needs the merged `/media` stream.
+                     */
                     const partSrc = showVideoPreview
-                      ? recording.mergedR2Key
-                        ? `/api/recordings/${encodeURIComponent(rw)}/${encodeURIComponent(recording.id)}/media`
-                        : `/api/recordings/${encodeURIComponent(rw)}/${encodeURIComponent(recording.id)}/part/0`
+                      ? `/api/recordings/${encodeURIComponent(rw)}/${encodeURIComponent(recording.id)}/part/0`
                       : null;
                     const showStatusBadge = recording.status !== 'ready';
                     return (
@@ -1104,7 +1165,10 @@ export function MeetingsPageClient(props: Props) {
                             <RecordingCardMenu
                               allowMutate={meetingsTab === 'mine'}
                               onRequestShare={() => setShareRecording(recording)}
-                              onRequestDelete={() => setDeleteConfirmRecording(recording)}
+                              onRequestDelete={() => {
+                                setDeleteMeetingError(null);
+                                setDeleteConfirmRecording(recording);
+                              }}
                               onRequestTitleEdit={() => setTitleEditRecording(recording)}
                             />
                           </div>
@@ -1131,6 +1195,7 @@ export function MeetingsPageClient(props: Props) {
         open={deleteConfirmRecording != null}
         meetingTitle={deleteConfirmRecording ? titleForRecording(deleteConfirmRecording) : ''}
         busy={deleteMeetingBusy}
+        error={deleteMeetingError}
         onClose={() => {
           if (!deleteMeetingBusy) setDeleteConfirmRecording(null);
         }}
@@ -1142,6 +1207,7 @@ export function MeetingsPageClient(props: Props) {
           workspaceId={recordingWorkspaceId(shareRecording, workspaceId)}
           recording={shareRecording}
           onClose={() => setShareRecording(null)}
+          onShared={() => void refreshListAfterShare()}
         />
       ) : null}
 
@@ -1172,6 +1238,11 @@ export function MeetingsPageClient(props: Props) {
                     if (e.key === 'Escape') setTitleEditRecording(null);
                   }}
                 />
+                {titleSaveError ? (
+                  <p className="mt-2 text-xs text-red-600" role="alert">
+                    {titleSaveError}
+                  </p>
+                ) : null}
                 <div className="mt-4 flex justify-end gap-2">
                   <button
                     type="button"
@@ -1182,29 +1253,48 @@ export function MeetingsPageClient(props: Props) {
                   </button>
                   <button
                     type="button"
+                    disabled={titleSaveBusy}
                     onClick={() => {
                       const t = titleDraft.trim();
                       const rec = titleEditRecording;
-                      if (!t || !rec) return;
+                      if (!t || !rec || titleSaveBusy) return;
+                      setTitleSaveBusy(true);
+                      setTitleSaveError(null);
                       void (async () => {
-                        const rw = recordingWorkspaceId(rec, workspaceId);
-                        const res = await fetch(
-                          `/api/recordings/${encodeURIComponent(rw)}/${encodeURIComponent(rec.id)}/title`,
-                          {
-                            method: 'PATCH',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ title: t }),
-                            credentials: 'same-origin',
+                        try {
+                          const rw = recordingWorkspaceId(rec, workspaceId);
+                          const res = await fetch(
+                            `/api/recordings/${encodeURIComponent(rw)}/${encodeURIComponent(rec.id)}/title`,
+                            {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ title: t }),
+                              credentials: 'same-origin',
+                            }
+                          );
+                          if (!res.ok) {
+                            setTitleSaveError(
+                              res.status === 403
+                                ? 'You do not have permission to rename this meeting.'
+                                : 'Could not save the title. Try again.'
+                            );
+                            return;
                           }
-                        );
-                        if (!res.ok) return;
-                        setMineRecordings((prev) => prev.map((r) => (r.id === rec.id ? { ...r, title: t } : r)));
-                        setTitleEditRecording(null);
+                          const rename = (prev: RecordingListItem[]) =>
+                            prev.map((r) => (r.id === rec.id ? { ...r, title: t } : r));
+                          setMineRecordings(rename);
+                          setSharedRecordings(rename);
+                          setTitleEditRecording(null);
+                        } catch {
+                          setTitleSaveError('Network error. Try again.');
+                        } finally {
+                          setTitleSaveBusy(false);
+                        }
                       })();
                     }}
-                    className="rounded-md bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
+                    className="rounded-md bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    Save
+                    {titleSaveBusy ? 'Saving…' : 'Save'}
                   </button>
                 </div>
               </div>

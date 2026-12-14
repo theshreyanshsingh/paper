@@ -204,7 +204,8 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
     setDashboardModelId(resolveStoredDashboardChatModelId(props.initialDashboardModelId));
   }, [props.initialDashboardModelId]);
 
-  const persistModels = useCallback(async (popup: string, dashboard: string) => {
+  /** Saves both models; `revert` restores the select that changed if the save fails. */
+  const persistModels = useCallback(async (popup: string, dashboard: string, revert: () => void) => {
     setModelsSaving(true);
     setModelsMsg(null);
     try {
@@ -220,6 +221,7 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
       if (!res.ok) throw new Error('Save failed');
       setModelsMsg('Saved.');
     } catch {
+      revert();
       setModelsMsg('Could not save. Try again.');
     } finally {
       setModelsSaving(false);
@@ -251,8 +253,9 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
               disabled={modelsSaving}
               onChange={(e) => {
                 const v = e.target.value;
+                const prev = popupModelId;
                 setPopupModelId(v);
-                void persistModels(v, dashboardModelId);
+                void persistModels(v, dashboardModelId, () => setPopupModelId(prev));
               }}
               className="w-full min-w-0 max-w-md cursor-pointer rounded-md border-0 bg-neutral-100 py-1.5 pl-2 pr-9 text-xs text-neutral-900 shadow-none outline-none ring-0 ring-offset-0 appearance-none transition focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:cursor-not-allowed disabled:opacity-60 sm:min-w-[12rem]"
             >
@@ -289,8 +292,9 @@ const AiSettingsPanel = memo(function AiSettingsPanel(props: {
               disabled={modelsSaving}
               onChange={(e) => {
                 const v = e.target.value as DashboardChatModelId;
+                const prev = dashboardModelId;
                 setDashboardModelId(v);
-                void persistModels(popupModelId, v);
+                void persistModels(popupModelId, v, () => setDashboardModelId(prev));
               }}
               className="w-full min-w-0 max-w-md cursor-pointer rounded-md border-0 bg-neutral-100 py-1.5 pl-2 pr-9 text-xs text-neutral-900 shadow-none outline-none ring-0 ring-offset-0 appearance-none transition focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:cursor-not-allowed disabled:opacity-60 sm:min-w-[12rem]"
             >

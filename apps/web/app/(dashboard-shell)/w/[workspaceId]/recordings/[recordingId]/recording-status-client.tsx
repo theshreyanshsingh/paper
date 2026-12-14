@@ -749,7 +749,13 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
     setRecordingContentTab('summary');
   }, [workspaceId, recordingId]);
 
-  const onPlaybackDurationResolved = useCallback((total: number, _complete: boolean) => {
+  /**
+   * Only a total covering every part: while parts play one at a time, the decoded sum is just the
+   * parts played so far (e.g. 20 s of a 10 min meeting) and would override the wall-clock length in
+   * the header and the playback bar's total.
+   */
+  const onPlaybackDurationResolved = useCallback((total: number, complete: boolean) => {
+    if (!complete) return;
     setPlaybackDurationSec((prev) => (Object.is(prev, total) ? prev : total));
   }, []);
 
@@ -1385,6 +1391,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
         workspaceId={workspaceId}
         recordingId={recordingId}
         partCount={Math.max(0, row.uploadedParts)}
+        /** Fallback only (legacy continuation-fragment recordings); playback is per part. */
         mergedMediaUrl={
           row.mergedR2Key
             ? `/api/recordings/${encodeURIComponent(workspaceId)}/${encodeURIComponent(recordingId)}/media`

@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { fetchKnowledgeDocuments, uploadKnowledgeDocument } from '@/lib/workspace-api';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse, workerStatusFromError } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string }> };
 
@@ -14,8 +15,7 @@ export async function GET(_req: Request, { params }: Ctx): Promise<NextResponse>
     const out = await fetchKnowledgeDocuments({ webUserId: session.user.id, workspaceId });
     return NextResponse.json(out);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    return NextResponse.json({ error: msg }, { status: 502 });
+    return workerErrorResponse(error, 'Could not load knowledge documents');
   }
 }
 
@@ -55,7 +55,9 @@ export async function POST(req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json(out);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    return NextResponse.json({ error: msg }, { status: 502 });
+    if (workerStatusFromError(error) === 400) {
+      return NextResponse.json({ error: 'Unsupported or invalid file' }, { status: 400 });
+    }
+    return workerErrorResponse(error, 'Upload failed');
   }
 }

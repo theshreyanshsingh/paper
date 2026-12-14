@@ -1,66 +1,69 @@
-import { FeatureGlyph, type GlyphIcon, type GlyphTone } from '@/components/marketing/feature-glyph';
-
-const stepLook: { tone: GlyphTone; icon: GlyphIcon }[] = [
-  { tone: 'lime', icon: 'puzzle' },
-  { tone: 'orange', icon: 'tab' },
-  { tone: 'violet', icon: 'lines' },
-];
+import { DoodleArrow, DoodleIcon, type DoodleIconName } from '@/components/marketing/doodles';
 import { MotionSection } from '@/components/marketing/motion-section';
-import { mktKickerPill, mktSectionTitle, mktSerifTitle, mktWide } from '@/lib/marketing';
+import { Sketch } from '@/components/marketing/sketch';
+import { mktCard, mktIconWiggle, mktKickerPill, mktSectionTitle, mktWide } from '@/lib/marketing';
 
-const steps = [
+const steps: { n: string; icon: DoodleIconName; title: string; text: string }[] = [
   {
-    n: '01',
+    n: '1',
+    icon: 'install',
     title: 'Add Paper to Chrome',
-    text: 'One click from our site. Paper only runs when you’re in a supported meeting tab. You stay in control.',
+    text: 'Install the extension from the Chrome Web Store and sign in to your Paper account.',
   },
   {
-    n: '02',
-    title: 'Join the call as usual',
-    text: 'Open Meet, Teams, or Zoom in the browser. Paper captures audio from the tab (with clear consent cues) and saves what you need for later.',
+    n: '2',
+    icon: 'meeting',
+    title: 'Press Record in the meeting tab',
+    text: 'Join Meet, Teams, or Zoom in Chrome as usual, open Paper, and press Record. The recording is saved on your computer as you go.',
   },
   {
-    n: '03',
-    title: 'Use transcripts after processing',
-    text: 'Jump back to highlights, search something someone said, or ask for a recap once the transcript is ready, without replaying an hour-long recording.',
+    n: '3',
+    icon: 'transcript',
+    title: 'Read, replay, and ask',
+    text: 'When the call ends, Paper writes the transcript and a summary. Replay any moment, or ask a question about the call.',
   },
-] as const;
+];
 
 export function StepsSection() {
   return (
-    <MotionSection className="bg-white" id="how-it-works">
+    <MotionSection id="how-it-works">
       <div className={`${mktWide} py-14 sm:py-20`}>
         <div className="flex flex-col items-center text-center">
           <p className={mktKickerPill}>How it works</p>
           <h2 className={mktSectionTitle}>
-            Get started in minutes.
+            Three steps to your first summary.
             <br />
-            <span className="text-neutral-500">Three steps to your first recap.</span>
+            <span className="text-neutral-500">No bots, no setup call.</span>
           </h2>
         </div>
-        <div className="mt-12 overflow-hidden rounded-[1.5rem] border border-neutral-200 bg-neutral-50/60 sm:mt-16">
-          <div className="grid grid-cols-1 md:grid-cols-3">
+        <Sketch className="mt-12 sm:mt-16">
+          <ol className="grid grid-cols-1 gap-4 md:grid-cols-3 md:gap-10">
             {steps.map((s, i) => (
-              <div
-                key={s.n}
-                className={`p-8 md:p-10 ${i > 0 ? 'md:border-l md:border-neutral-200' : ''}`}
-              >
-                <div className="flex items-center gap-3">
-                  <FeatureGlyph tone={stepLook[i]!.tone} icon={stepLook[i]!.icon} className="h-12 w-12" />
-                  <p className="font-sans text-sm font-medium text-neutral-500">Step {s.n}</p>
+              <li key={s.n} className={`${mktCard} relative p-7`}>
+                {i < steps.length - 1 ? (
+                  <DoodleArrow className="absolute -right-11 top-12 z-10 hidden h-8 w-12 text-neutral-500 md:block" />
+                ) : null}
+                <div className="flex items-center justify-between">
+                  <DoodleIcon
+                    name={s.icon}
+                    className={`${mktIconWiggle} h-12 w-12 text-neutral-900`}
+                  />
+                  <span
+                    className="font-sans text-4xl font-semibold leading-none text-neutral-200"
+                    aria-hidden
+                  >
+                    {s.n}
+                  </span>
                 </div>
-                <h3
-                  className={`${mktSerifTitle} mt-4 text-left text-lg sm:text-xl`}
-                >
+                <h3 className="mt-5 font-sans text-lg font-semibold tracking-tight text-neutral-900">
+                  <span className="sr-only">Step {s.n}: </span>
                   {s.title}
                 </h3>
-                <p className="mt-3 text-left font-sans text-sm leading-relaxed text-neutral-600">
-                  {s.text}
-                </p>
-              </div>
+                <p className="mt-2 font-sans text-sm leading-relaxed text-neutral-600">{s.text}</p>
+              </li>
             ))}
-          </div>
-        </div>
+          </ol>
+        </Sketch>
       </div>
     </MotionSection>
   );

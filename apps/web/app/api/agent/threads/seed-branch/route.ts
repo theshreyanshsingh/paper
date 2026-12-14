@@ -2,6 +2,7 @@ import { auth } from '@/auth';
 import { ensureWebWorkspace } from '@/lib/ensure-web-workspace';
 import { agentSeedBranchTurnSchema } from '@paper/shared';
 import { NextResponse } from 'next/server';
+import { workerHttpErrorResponse, workspaceSetupErrorResponse } from '@/lib/worker-error-response';
 import { z } from 'zod';
 
 export const runtime = 'nodejs';
@@ -12,6 +13,8 @@ const bodySchema = z
     turns: z.array(agentSeedBranchTurnSchema).min(1).max(160),
     parentThreadId: z.string().uuid().optional(),
     branchAnchorMessageId: z.string().uuid().optional(),
+    /** Workspace of the parent thread; the branch is created there. Worker checks membership. */
+    workspaceId: z.string().min(1).max(128).optional(),
   })
   .superRefine((v, ctx) => {
     const hasParent = Boolean(v.parentThreadId?.trim());
@@ -33,23 +36,6 @@ function internalSecret(): string {
   const internal = process.env.PAPER_INTERNAL_SECRET;
   if (!internal) throw new Error('PAPER_INTERNAL_SECRET is not set');
   return internal;
-}
-
-async function workerErrorMessage(res: Response): Promise<string> {
-  const text = await res.text().catch(() => '');
-  const trimmed = text.trim();
-  if (!trimmed) return `Worker request failed (${res.status})`;
-  try {
-    const j = JSON.parse(trimmed) as { error?: unknown };
-    if (j && typeof j === 'object') {
-      const err = j.error;
-      if (typeof err === 'string') return err;
-      if (err != null) return String(err);
-    }
-  } catch {
-    /* not JSON */
-  }
-  return trimmed.slice(0, 4096);
 }
 
 /** Proxies Workers internal POST — creates thread + persists branched transcript (no agent run). */
@@ -77,10 +63,9 @@ export async function POST(req: Request): Promise<NextResponse> {
       email: session.user.email,
       name: session.user.name,
     });
-    workspaceId = ew.workspaceId;
+    workspaceId = parsed.data.workspaceId ?? ew.workspaceId;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Workspace setup failed';
-    return NextResponse.json({ error: msg }, { status: 503 });
+    return workspaceSetupErrorResponse(e);
   }
 
   const hdrs = internalSecret();
@@ -105,7 +90,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   });
 
   if (!res.ok) {
-    return NextResponse.json({ error: await workerErrorMessage(res) }, { status: res.status });
+    return workerHttpErrorResponse(res, 'Could not create branch');
   }
 
   const data = (await res.json()) as { threadId?: string; inheritedTurnCount?: number };

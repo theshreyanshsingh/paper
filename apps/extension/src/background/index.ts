@@ -1,4 +1,4 @@
-import { PAPER_MESSAGE } from '../lib/messages';
+import { PAPER_CAPTURE_ERROR, PAPER_MESSAGE } from '../lib/messages';
 import { PAPER_INPAGE_HOST_ID } from '../lib/inpage-ids';
 import { isInjectableUrl, isSupportedMeetingUrl } from '../lib/injectable-tab';
 import {
@@ -17,15 +17,18 @@ import {
   MAX_RECORDING_PARTICIPANT_EMAILS,
   paperExtensionExternalMessageSchema,
   type SessionState,
-  type RecordingMode,
 } from '@paper/shared';
-import { chooseDesktopStreamId } from '../lib/desktop-pick';
 import {
+  ALREADY_RECORDING_MESSAGE,
+  captureErrorCode,
   getActiveRecording,
+  getCapturedSourceHost,
   getCapturedSourceTabId,
   getCaptureState,
   getTabStreamId,
   listMeetingCandidates,
+  onOffscreenRecordingEnded,
+  refreshBadge,
   restoreCaptureState,
   resumePendingUploads,
   startCaptureWithMode,
@@ -62,42 +65,28 @@ async function withServiceWorkerHeartbeat<T>(work: Promise<T>): Promise<T> {
  *      is already viewing. No picker is shown; recording starts immediately.
  *   3. Last-resort fallback: query the current window's active tab.
  *
- * If `tabCapture` is rejected (cross-origin frame, tab not capturable, activation drift, etc.),
- * we fall back to `chrome.desktopCapture.chooseDesktopMedia` with `targetTab` set — required by
- * MV3 service workers, otherwise Chrome rejects with
- * "A target tab is required when called from a service worker context."
+ * If `tabCapture` is rejected, the error is surfaced to the panel. (There is no desktop-picker
+ * fallback: from a service worker `chooseDesktopMedia` needs `targetTab`, and such a stream id can
+ * only be used by frames in that tab, never by the offscreen recorder.)
  */
 async function acquireStreamId(
-  mode: RecordingMode,
   requestedTabId: number | undefined,
   senderTabId: number | undefined
-): Promise<{ streamId: string; pickedKind: 'tab' | 'desktop'; pickedTabInfo?: chrome.tabs.Tab }> {
-  const pickerSources: Array<'tab' | 'screen' | 'window' | 'audio'> =
-    mode === 'audio' ? ['tab', 'audio'] : ['tab', 'screen', 'window', 'audio'];
-
-  const tabIdToUse = requestedTabId ?? senderTabId;
-  if (typeof tabIdToUse === 'number') {
-    try {
-      const streamId = await getTabStreamId(tabIdToUse);
-      const tab = await chrome.tabs.get(tabIdToUse).catch(() => undefined);
-      console.log('paper bg: tabCapture ok', { tabId: tabIdToUse });
-      return { streamId, pickedKind: 'tab', pickedTabInfo: tab };
-    } catch (err) {
-      console.warn('paper bg: tabCapture failed, opening desktop picker', err);
-      const focusTab = await chrome.tabs.get(tabIdToUse).catch(() => undefined);
-      const streamId = await chooseDesktopStreamId(pickerSources, focusTab);
-      return { streamId, pickedKind: 'desktop', pickedTabInfo: focusTab };
-    }
+): Promise<{ streamId: string; pickedKind: 'tab'; pickedTabInfo?: chrome.tabs.Tab }> {
+  let tabIdToUse = requestedTabId ?? senderTabId;
+  if (typeof tabIdToUse !== 'number') {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    tabIdToUse = activeTab?.id;
   }
-
-  const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!activeTab) {
+  if (typeof tabIdToUse !== 'number') {
     throw new Error(
       'Could not find an active tab to record. Switch to the tab you want to record and try again.'
     );
   }
-  const streamId = await chooseDesktopStreamId(pickerSources, activeTab);
-  return { streamId, pickedKind: 'desktop', pickedTabInfo: activeTab };
+  const streamId = await getTabStreamId(tabIdToUse);
+  const tab = await chrome.tabs.get(tabIdToUse).catch(() => undefined);
+  console.log('paper bg: tabCapture ok', { tabId: tabIdToUse });
+  return { streamId, pickedKind: 'tab', pickedTabInfo: tab };
 }
 
 async function showInPagePanel(tabId: number | undefined): Promise<void> {
@@ -125,13 +114,18 @@ async function showInPagePanel(tabId: number | undefined): Promise<void> {
   }
 }
 
-async function toggleUnsupportedTabPopup(tabId: number): Promise<void> {
-  console.log('paper bg: toggleUnsupportedTabPopup begin', { tabId });
+/**
+ * Card for tabs where the full panel is not offered. While a recording is running it becomes a
+ * Stop card: the recorded tab may have navigated away from the meeting, and this is then the only
+ * place left to stop it.
+ */
+async function toggleUnsupportedTabPopup(tabId: number, recording = false): Promise<void> {
+  console.log('paper bg: toggleUnsupportedTabPopup begin', { tabId, recording });
   try {
     const fontUrl = chrome.runtime.getURL('font/InstrumentSerif-Regular.woff2');
     await chrome.scripting.executeScript({
       target: { tabId },
-      func: (paperHostId: string, serifFontUrl: string) => {
+      func: (paperHostId: string, serifFontUrl: string, isRecording: boolean, stopMessageType: string) => {
         const hostId = 'paper-extension-unsupported-host';
         const existing = document.getElementById(hostId);
         if (existing) {
@@ -191,7 +185,7 @@ async function toggleUnsupportedTabPopup(tabId: number): Promise<void> {
         });
 
         const title = document.createElement('div');
-        title.textContent = 'Open Paper on a meeting tab';
+        title.textContent = isRecording ? 'Paper is recording' : 'Open Paper on a meeting tab';
         Object.assign(title.style, {
           marginTop: '18px',
           fontSize: '20px',
@@ -200,8 +194,9 @@ async function toggleUnsupportedTabPopup(tabId: number): Promise<void> {
         });
 
         const body = document.createElement('p');
-        body.textContent =
-          'Paper works on Google Meet, Microsoft Teams, and Zoom meeting tabs in Chrome.';
+        body.textContent = isRecording
+          ? 'A tab is still being recorded in the background, even if the meeting is over.'
+          : 'Paper works on Google Meet, Microsoft Teams, and Zoom meeting tabs in Chrome.';
         Object.assign(body.style, {
           margin: '10px 0 0',
           fontSize: '14px',
@@ -210,7 +205,9 @@ async function toggleUnsupportedTabPopup(tabId: number): Promise<void> {
         });
 
         const help = document.createElement('p');
-        help.textContent = 'Switch to your meeting tab, then click the Paper extension icon again.';
+        help.textContent = isRecording
+          ? 'Stop it here, or from the Paper panel on the meeting tab.'
+          : 'Switch to your meeting tab, then click the Paper extension icon again.';
         Object.assign(help.style, {
           margin: '8px 0 0',
           fontSize: '13px',
@@ -238,19 +235,82 @@ async function toggleUnsupportedTabPopup(tabId: number): Promise<void> {
           host.remove();
         });
 
-        card.append(brand, title, body, help, close);
+        const buttons: HTMLElement[] = [close];
+        if (isRecording) {
+          Object.assign(close.style, {
+            marginTop: '8px',
+            background: '#fff',
+            color: '#171717',
+            border: '1px solid rgba(23,23,23,.2)',
+          });
+          const stop = document.createElement('button');
+          stop.type = 'button';
+          stop.textContent = 'Stop recording';
+          Object.assign(stop.style, {
+            marginTop: '18px',
+            width: '100%',
+            border: '0',
+            borderRadius: '10px',
+            background: '#b91c1c',
+            color: '#fff',
+            padding: '10px 12px',
+            font: 'inherit',
+            fontSize: '14px',
+            fontWeight: '600',
+            cursor: 'pointer',
+          });
+          stop.addEventListener('click', () => {
+            stop.disabled = true;
+            stop.textContent = 'Stopping…';
+            help.textContent = 'Finishing the upload. On a slow connection this can take up to a minute.';
+            chrome.runtime
+              .sendMessage({ type: stopMessageType })
+              .then((r: { ok?: boolean; error?: string; finalized?: boolean; pendingParts?: number; discarded?: boolean } | undefined) => {
+                if (r?.ok) {
+                  title.textContent = 'Recording stopped';
+                  body.textContent = r.discarded
+                    ? 'This recording was deleted in Paper, so nothing more was uploaded.'
+                    : r.finalized === false
+                      ? `Saved on this computer. ${r.pendingParts ?? 0} part(s) will finish uploading in the background.`
+                      : 'Your recording is saved.';
+                  help.textContent = '';
+                  stop.remove();
+                  return;
+                }
+                help.textContent = r?.error || 'Could not stop the recording. Try again.';
+                stop.disabled = false;
+                stop.textContent = 'Stop recording';
+              })
+              .catch((e: unknown) => {
+                help.textContent = e instanceof Error ? e.message : 'Could not stop the recording. Try again.';
+                stop.disabled = false;
+                stop.textContent = 'Stop recording';
+              });
+          });
+          buttons.unshift(stop);
+        }
+
+        card.append(brand, title, body, help, ...buttons);
         host.append(card);
         document.documentElement.appendChild(host);
       },
-      args: [PAPER_INPAGE_HOST_ID, fontUrl],
+      args: [PAPER_INPAGE_HOST_ID, fontUrl, recording, PAPER_MESSAGE.STOP_CAPTURE],
     });
     console.log('paper bg: toggleUnsupportedTabPopup injected');
   } catch (err) {
     console.warn('paper bg: toggleUnsupportedTabPopup failed', err);
+    if (recording) {
+      // Restricted page (chrome://, Web Store): open the Paper UI in its own window so Stop is
+      // still reachable.
+      await chrome.windows
+        .create({ url: chrome.runtime.getURL('app/popup/index.html'), type: 'popup', width: 420, height: 640 })
+        .catch((e) => console.warn('paper bg: could not open Paper window', e));
+      return;
+    }
     void chrome.action.setBadgeText({ text: '!' });
     void chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' });
     setTimeout(() => {
-      void chrome.action.setBadgeText({ text: '' });
+      refreshBadge();
     }, 3000);
   }
 }
@@ -281,6 +341,42 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     await stopCapture();
   })().catch((e) => {
     console.error('paper bg: stopCapture after source tab close failed', e);
+  });
+});
+
+/**
+ * Tab capture follows a tab across navigations: once the recorded tab leaves the meeting site
+ * (user typed a new URL after the call), stop instead of recording whatever it shows next.
+ */
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  const url = changeInfo.url;
+  if (!url) {
+    return;
+  }
+  void (async () => {
+    await restoreCaptureState();
+    if (getCaptureState() !== 'capturing' || getCapturedSourceTabId() !== tabId) {
+      return;
+    }
+    if (isSupportedMeetingUrl(url)) {
+      return;
+    }
+    // Same site as when recording started (e.g. an in-app navigation on a meeting site we don't
+    // list as supported): keep recording. Only leaving for another site stops it.
+    let host = '';
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      /* not a parseable URL: treat as leaving */
+    }
+    const startHost = getCapturedSourceHost();
+    if (startHost && host === startHost) {
+      return;
+    }
+    console.log('paper bg: recorded tab left the meeting site, finalizing recording', { tabId });
+    await stopCapture();
+  })().catch((e) => {
+    console.error('paper bg: stopCapture after source tab navigation failed', e);
   });
 });
 
@@ -327,6 +423,12 @@ chrome.runtime.onConnect.addListener((port) => {
       safePost({ ok: false, error: 'Select audio or video in the popup first.' });
       return;
     }
+    // Synchronous check (no await before acquireStreamId); startCaptureWithMode re-checks after
+    // syncing with the offscreen recorder.
+    if (getCaptureState() === 'capturing') {
+      safePost({ ok: false, error: ALREADY_RECORDING_MESSAGE, code: PAPER_CAPTURE_ERROR.ALREADY_RECORDING });
+      return;
+    }
 
     const senderTabId = typeof port.sender?.tab?.id === 'number' ? port.sender.tab.id : undefined;
     const requestedTabId = typeof m.tabId === 'number' ? m.tabId : undefined;
@@ -347,7 +449,7 @@ chrome.runtime.onConnect.addListener((port) => {
      */
     void (async () => {
       try {
-        const acquired = await acquireStreamId(mode, requestedTabId, senderTabId);
+        const acquired = await acquireStreamId(requestedTabId, senderTabId);
         const includeMicrophone =
           typeof fromPortIncludeMic === 'boolean'
             ? fromPortIncludeMic
@@ -363,7 +465,8 @@ chrome.runtime.onConnect.addListener((port) => {
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         console.error('paper bg: startCaptureRequest threw', errMsg);
-        safePost({ ok: false, error: errMsg });
+        const code = captureErrorCode(error);
+        safePost({ ok: false, error: errMsg, ...(code ? { code } : {}) });
       }
     })();
   });
@@ -381,7 +484,8 @@ chrome.action.onClicked.addListener((tab) => {
     const supported = isSupportedMeetingUrl(url);
     console.log('paper bg: action click', { tabId, url, injectable, supported });
     if (!injectable || !supported) {
-      await toggleUnsupportedTabPopup(tabId);
+      await syncCaptureStateWithOffscreen().catch(() => undefined);
+      await toggleUnsupportedTabPopup(tabId, getCaptureState() === 'capturing');
       return;
     }
     try {
@@ -471,6 +575,10 @@ chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResp
   return true;
 });
 
+function isOffscreenSender(sender: chrome.runtime.MessageSender): boolean {
+  return !!sender.url && sender.url.split(/[?#]/)[0] === chrome.runtime.getURL('offscreen.html');
+}
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (typeof message !== 'object' || message === null) {
     return false;
@@ -486,12 +594,28 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   // Offscreen uploader got a 401: hand it the current session token (user may have re-signed in).
   if (m.type === 'PAPER_GET_ACCESS_TOKEN') {
     // Only the offscreen recorder/uploader may ask for the session token.
-    if (!sender.url || sender.url.split(/[?#]/)[0] !== chrome.runtime.getURL('offscreen.html')) {
+    if (!isOffscreenSender(sender)) {
       sendResponse({ ok: false });
       return false;
     }
     void getSession().then((s) => sendResponse({ ok: true, token: s?.accessToken ?? null }));
     return true;
+  }
+
+  // Offscreen recorder finished (Stop, tab closed / navigated, track ended, deleted on server).
+  if (m.type === 'PAPER_OFFSCREEN_RECORDING_ENDED') {
+    if (!isOffscreenSender(sender)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    const ended = message as { recordingId?: unknown; discarded?: unknown };
+    if (typeof ended.recordingId === 'string') {
+      void onOffscreenRecordingEnded(ended.recordingId, ended.discarded === true).catch((e) =>
+        console.warn('paper bg: handling recording end failed', e)
+      );
+    }
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (m.type === PAPER_MESSAGE.OPEN_EXTENSION_LOGIN) {
@@ -550,12 +674,19 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     })().then((mode) => {
       const currentState = getCaptureState();
       const ar = getActiveRecording();
+      const capturedTabId = getCapturedSourceTabId();
+      const senderTabId = sender.tab?.id;
       sendResponse({
         ok: true,
         state: currentState,
         capturing: currentState === 'capturing',
         mode: mode ?? null,
         activeRecording: ar,
+        /** false: the recording runs in another tab than the asking panel; null: unknown. */
+        capturedHere:
+          currentState === 'capturing' && capturedTabId != null && typeof senderTabId === 'number'
+            ? senderTabId === capturedTabId
+            : null,
       });
     });
     return true;

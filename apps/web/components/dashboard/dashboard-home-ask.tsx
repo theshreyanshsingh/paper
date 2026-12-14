@@ -55,6 +55,42 @@ const ease: [number, number, number, number] = [0.25, 0.1, 0.25, 1];
 /** User-visible status while web lookups run (composer still says “Deep research”). */
 const RESEARCHING_HEADLINE = 'Researching';
 
+/** Shown when an opened thread's answer is still being generated (e.g. after navigating away mid-reply). */
+const STILL_ANSWERING_HEADLINE = 'Still answering…';
+const THREAD_RUNNING_POLL_MS = 3000;
+/** Matches the Worker's stale-run window; stop polling after this even if it still says running. */
+const THREAD_RUNNING_POLL_MAX_MS = 10 * 60 * 1000;
+const THREAD_BUSY_MESSAGE =
+  'Paper is still answering in this conversation. Wait for that reply to finish, then send again.';
+
+/**
+ * Dashboard URL for a thread. `ws` carries the thread's own workspace when it isn't the personal
+ * one (e.g. a chat about a team recording), so reloads and follow-ups keep using it.
+ */
+function dashboardThreadHref(threadId: string, workspaceId?: string | null): string {
+  const q = new URLSearchParams({ thread: threadId });
+  if (workspaceId) q.set('ws', workspaceId);
+  return `/dashboard?${q.toString()}`;
+}
+
+function withWorkspaceQuery(path: string, workspaceId?: string | null): string {
+  return workspaceId ? `${path}?workspaceId=${encodeURIComponent(workspaceId)}` : path;
+}
+
+function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const t = window.setTimeout(resolve, ms);
+    signal.addEventListener(
+      'abort',
+      () => {
+        window.clearTimeout(t);
+        resolve();
+      },
+      { once: true }
+    );
+  });
+}
+
 type AgentActivity = { headline: string; subtitle?: string; researchQueries?: string[] };
 
 function agentToolActivityHeadline(toolName: string): string {
@@ -390,13 +426,11 @@ function SuggestionRowItem({ s, onPick }: SuggestionRowProps) {
   );
 }
 
-function pickTitle(greetingName: string | null) {
+function pickTitle(greetingName: string | null, index: number) {
   if (greetingName) {
-    const i = Math.floor(Math.random() * HEADLINES_NAMED.length);
-    return `${greetingName}, ${HEADLINES_NAMED[i]}`;
+    return `${greetingName}, ${HEADLINES_NAMED[index % HEADLINES_NAMED.length]}`;
   }
-  const j = Math.floor(Math.random() * HEADLINES_NO_NAME.length);
-  return HEADLINES_NO_NAME[j] ?? 'What should we work on together?';
+  return HEADLINES_NO_NAME[index % HEADLINES_NO_NAME.length] ?? 'What should we work on together?';
 }
 
 type AttachmentItem = { id: string; file: File; url: string; /** Stable when synthetic File size is wrong */ sizeBytes?: number };
@@ -1480,7 +1514,7 @@ function ChatMessageBlock({
   /** Fork this thread into a blank composer with context. */
   onBranch?: () => void | Promise<void>;
   /** Persisted branches from this bubble (bottom-right label + links). */
-  branchBadge?: { threadIds: string[] };
+  branchBadge?: { threadIds: string[]; workspaceId?: string | null };
 }) {
   const user = variant === 'user';
   const showLabel = typeof label === 'string' && label.trim().length > 0;
@@ -1546,7 +1580,7 @@ function ChatMessageBlock({
                   {branchBadge.threadIds.map((cid) => (
                     <Link
                       key={cid}
-                      href={`/dashboard?thread=${encodeURIComponent(cid)}`}
+                      href={dashboardThreadHref(cid, branchBadge.workspaceId)}
                       className="text-[11px] font-medium text-neutral-600 underline-offset-2 hover:text-neutral-900 hover:underline"
                     >
                       Open thread
@@ -1777,6 +1811,8 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
   const router = useRouter();
   const searchParams = useSearchParams();
   const threadFromUrl = searchParams.get('thread');
+  /** Workspace of the thread in the URL when it isn't the personal one (see `dashboardThreadHref`). */
+  const threadWorkspaceFromUrl = searchParams.get('ws')?.trim() || null;
   const attachRecording = searchParams.get('attachRecording');
   const attachWorkspace = searchParams.get('attachWorkspace');
   const [draft, setDraft] = useState('');
@@ -1787,7 +1823,9 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     title: string;
   } | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
-  const [titleText] = useState(() => pickTitle(greetingName));
+  /** Index 0 for SSR + hydration (no mismatch); a random line is picked once mounted. */
+  const [titleIndex, setTitleIndex] = useState(0);
+  const titleText = pickTitle(greetingName, titleIndex);
   const [portalReady, setPortalReady] = useState(false);
   const [conversationActive, setConversationActive] = useState(false);
   const prefersReducedMotion = useReducedMotion();
@@ -1799,6 +1837,10 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
   const composerId = useId();
   const composerLimitDescId = useId();
   const [threadId, setThreadId] = useState<string | null>(null);
+  /** Workspace the current thread lives in; null = the personal workspace (route default). */
+  const [threadWorkspaceId, setThreadWorkspaceId] = useState<string | null>(null);
+  /** Loaded thread whose answer is still being generated server-side (no live stream here). */
+  const [threadRunning, setThreadRunning] = useState(false);
   /** After branch: number of inherited `ChatTurn`s; divider shows before the first new turn. */
   const [branchInheritedTurnCount, setBranchInheritedTurnCount] = useState<number | null>(null);
   const [transcript, setTranscript] = useState<ChatTurn[]>([]);
@@ -1831,7 +1873,14 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
 
   const attachA = useToolbarIcon();
   const sendA = useAnimation();
-  const { refreshThreads, patchThreadTitle } = useAgentThreads();
+  const { workspaceId: threadsWorkspaceId, refreshThreads, patchThreadTitle } = useAgentThreads();
+
+  /** Stop updating from an in-flight stream once the chat unmounts (the Worker keeps answering). */
+  useEffect(() => () => abandonAgentConversation(), [abandonAgentConversation]);
+
+  useEffect(() => {
+    setTitleIndex(Math.floor(Math.random() * HEADLINES_NAMED.length));
+  }, []);
   const followUpsPreference = useFollowUpsPreference();
 
   const branchIntoNewChat = useCallback(
@@ -1851,9 +1900,10 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
               : live.length;
           turns = branchTurnsFromChat(sliceEnd > 0 ? live.slice(0, sliceEnd) : []);
         } else {
-          const r = await fetch(`/api/agent/threads/${encodeURIComponent(tid)}/messages`, {
-            cache: 'no-store',
-          });
+          const r = await fetch(
+            withWorkspaceQuery(`/api/agent/threads/${encodeURIComponent(tid)}/messages`, threadWorkspaceId),
+            { cache: 'no-store' }
+          );
           if (!r.ok) {
             branchDiscardThreadIdRef.current = null;
             return;
@@ -1901,6 +1951,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
           ...(anchorId && UUID_RE.test(anchorId)
             ? { parentThreadId: tid, branchAnchorMessageId: anchorId }
             : {}),
+          ...(threadWorkspaceId ? { workspaceId: threadWorkspaceId } : {}),
         });
         window.dispatchEvent(new CustomEvent('paper:new-chat'));
       } catch {
@@ -1908,7 +1959,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         /* noop */
       }
     },
-    [threadFromUrl, threadId]
+    [threadFromUrl, threadId, threadWorkspaceId]
   );
 
   const [followUpPrompts, setFollowUpPrompts] = useState<string[]>([]);
@@ -2197,6 +2248,8 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         setConversationActive(false);
         setAgentError(null);
         setHistoryLoading(false);
+        setThreadWorkspaceId(null);
+        setThreadRunning(false);
       }
       return;
     }
@@ -2210,6 +2263,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       suppressHistoryFetchRef.current = null;
       syncedFromUrlRef.current = true;
       setThreadId(tid);
+      setThreadWorkspaceId(threadWorkspaceFromUrl);
       setConversationActive(true);
       return;
     }
@@ -2223,62 +2277,86 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     setStreamingAssistant('');
     setAgentActivity(null);
     setThreadId(tid);
+    setThreadWorkspaceId(threadWorkspaceFromUrl);
+    setThreadRunning(false);
     setHistoryLoading(true);
 
-    void (async () => {
-      try {
-        const r = await fetch(`/api/agent/threads/${encodeURIComponent(tid)}/messages`, {
-          signal: ac.signal,
-          cache: 'no-store',
-        });
-        if (!r.ok) throw new Error('Could not load conversation');
-        const j = (await r.json()) as {
-          messages?: Array<{
-            id?: string;
-            role: string;
-            text: string;
-            createdAt?: number;
-            recordings?: Array<{ id: string; title: string }>;
-            branchedIntoThreadIds?: string[];
-          }>;
-        };
-        const rows = Array.isArray(j.messages) ? j.messages : [];
-        if (ac.signal.aborted) return;
-        const mapped: ChatTurn[] = rows
-          .filter((m) => m.role === 'user' || m.role === 'assistant')
-          .map((m) => {
-            const mid = typeof m.id === 'string' ? m.id.trim() : '';
-            const sid = mid && UUID_RE.test(mid) ? mid : undefined;
-            if (m.role === 'user') {
-              const u: Extract<ChatTurn, { role: 'user' }> = {
-                role: 'user',
-                text: String(m.text ?? ''),
-                ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
-                ...(m.recordings?.length ? { recordings: m.recordings } : {}),
-                ...(sid ? { serverMessageId: sid } : {}),
-              };
-              return u;
-            }
-            const rawBr = m.branchedIntoThreadIds;
-            const branchIds =
-              Array.isArray(rawBr) && rawBr.length > 0
-                ? rawBr.filter((x): x is string => typeof x === 'string' && UUID_RE.test(x.trim()))
-                : [];
-            const a: Extract<ChatTurn, { role: 'assistant' }> = {
-              role: 'assistant',
+    const messagesUrl = withWorkspaceQuery(
+      `/api/agent/threads/${encodeURIComponent(tid)}/messages`,
+      threadWorkspaceFromUrl
+    );
+
+    const loadTurns = async (): Promise<{ mapped: ChatTurn[]; running: boolean }> => {
+      const r = await fetch(messagesUrl, {
+        signal: ac.signal,
+        cache: 'no-store',
+      });
+      if (!r.ok) throw new Error('Could not load conversation');
+      const j = (await r.json()) as {
+        messages?: Array<{
+          id?: string;
+          role: string;
+          text: string;
+          createdAt?: number;
+          recordings?: Array<{ id: string; title: string }>;
+          branchedIntoThreadIds?: string[];
+        }>;
+        threadStatus?: string | null;
+      };
+      const rows = Array.isArray(j.messages) ? j.messages : [];
+      const mapped: ChatTurn[] = rows
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .map((m) => {
+          const mid = typeof m.id === 'string' ? m.id.trim() : '';
+          const sid = mid && UUID_RE.test(mid) ? mid : undefined;
+          if (m.role === 'user') {
+            const u: Extract<ChatTurn, { role: 'user' }> = {
+              role: 'user',
               text: String(m.text ?? ''),
               ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
+              ...(m.recordings?.length ? { recordings: m.recordings } : {}),
               ...(sid ? { serverMessageId: sid } : {}),
-              ...(branchIds.length ? { branchedIntoThreadIds: branchIds } : {}),
             };
-            return a;
-          });
+            return u;
+          }
+          const rawBr = m.branchedIntoThreadIds;
+          const branchIds =
+            Array.isArray(rawBr) && rawBr.length > 0
+              ? rawBr.filter((x): x is string => typeof x === 'string' && UUID_RE.test(x.trim()))
+              : [];
+          const a: Extract<ChatTurn, { role: 'assistant' }> = {
+            role: 'assistant',
+            text: String(m.text ?? ''),
+            ...(typeof m.createdAt === 'number' ? { createdAt: m.createdAt } : {}),
+            ...(sid ? { serverMessageId: sid } : {}),
+            ...(branchIds.length ? { branchedIntoThreadIds: branchIds } : {}),
+          };
+          return a;
+        });
+      return { mapped, running: j.threadStatus === 'running' };
+    };
+
+    /** Cheap change check so polling only re-renders (and scrolls) when the transcript changed. */
+    const turnsSignature = (turns: ChatTurn[]) => {
+      const last = turns[turns.length - 1];
+      return `${turns.length}:${last?.role ?? ''}:${last?.text.length ?? 0}`;
+    };
+
+    void (async () => {
+      let running = false;
+      let signature = '';
+      try {
+        const first = await loadTurns();
+        if (ac.signal.aborted) return;
         const marker = readBranchInheritedMarker(tid);
-        setBranchInheritedTurnCount(marker != null && marker <= mapped.length ? marker : null);
+        setBranchInheritedTurnCount(marker != null && marker <= first.mapped.length ? marker : null);
         setTranscript((prev) => {
           revokeChatTurnBlobUrls(prev);
-          return mapped;
+          return first.mapped;
         });
+        running = first.running;
+        signature = turnsSignature(first.mapped);
+        setThreadRunning(running);
       } catch (e) {
         if ((e as Error).name === 'AbortError') return;
         setAgentError(e instanceof Error ? e.message : 'Failed to load');
@@ -2290,10 +2368,39 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       } finally {
         if (!ac.signal.aborted) setHistoryLoading(false);
       }
+
+      // The answer is still being generated (e.g. the user navigated away mid-reply): poll until
+      // the Worker marks the run finished, keeping the composer blocked meanwhile.
+      const pollUntil = Date.now() + THREAD_RUNNING_POLL_MAX_MS;
+      const polled = running;
+      while (running && !ac.signal.aborted && Date.now() < pollUntil) {
+        await sleepUnlessAborted(THREAD_RUNNING_POLL_MS, ac.signal);
+        if (ac.signal.aborted) return;
+        try {
+          const next = await loadTurns();
+          if (ac.signal.aborted) return;
+          const sig = turnsSignature(next.mapped);
+          if (sig !== signature) {
+            signature = sig;
+            setTranscript((prev) => {
+              revokeChatTurnBlobUrls(prev);
+              return next.mapped;
+            });
+          }
+          running = next.running;
+        } catch {
+          if (ac.signal.aborted) return;
+          running = false;
+        }
+      }
+      if (polled && !ac.signal.aborted) {
+        setThreadRunning(false);
+        void refreshThreads();
+      }
     })();
 
     return () => ac.abort();
-  }, [abandonAgentConversation, threadFromUrl]);
+  }, [abandonAgentConversation, refreshThreads, threadFromUrl, threadWorkspaceFromUrl]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
@@ -2334,6 +2441,8 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
     setStreamingAssistant('');
     setAgentActivity(null);
     setThreadId(null);
+    setThreadWorkspaceId(null);
+    setThreadRunning(false);
     setConversationActive(false);
     setAgentError(null);
     setHistoryLoading(false);
@@ -2364,6 +2473,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                         branchAnchorMessageId: branchSnap.branchAnchorMessageId.trim(),
                       }
                     : {}),
+                  ...(branchSnap.workspaceId ? { workspaceId: branchSnap.workspaceId } : {}),
                 }),
                 cache: 'no-store',
               });
@@ -2383,7 +2493,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
               stashBranchInheritedMarker(tid, inherited);
               suppressHistoryFetchRef.current = tid;
               void refreshThreads();
-              router.replace(`/dashboard?thread=${encodeURIComponent(tid)}`, { scroll: false });
+              router.replace(dashboardThreadHref(tid, branchSnap.workspaceId), { scroll: false });
             } catch {
               /* keep local-only transcript */
             }
@@ -2404,7 +2514,14 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
   const submitToAgent = useCallback(async () => {
     const draftText = draft.trim();
     const pick = attachments;
-    if ((!draftText && pick.length === 0 && !pendingRecording) || agentBusy || historyLoading) return;
+    if (
+      (!draftText && pick.length === 0 && !pendingRecording) ||
+      agentBusy ||
+      historyLoading ||
+      threadRunning
+    ) {
+      return;
+    }
     if (submitInFlightRef.current) return;
 
     for (const it of pick) {
@@ -2413,6 +2530,16 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         setAgentError(v.reason);
         return;
       }
+    }
+
+    // A thread lives in one workspace; a recording from another can only start a new chat.
+    if (
+      threadId &&
+      pendingRecording &&
+      pendingRecording.workspaceId !== (threadWorkspaceId ?? threadsWorkspaceId)
+    ) {
+      setAgentError('This recording is from another workspace. Start a new chat to ask about it.');
+      return;
     }
 
     const priorThreadId = threadId;
@@ -2446,8 +2573,11 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
 
       const recordingIdsForBody =
         pendingRecording != null ? [pendingRecording.recordingId] : undefined;
-      /** Attached recordings can live in a team workspace; the route must use that workspace. */
-      const workspaceIdForBody = pendingRecording != null ? pendingRecording.workspaceId : undefined;
+      /**
+       * The thread's workspace: an attached (team) recording's for a new chat, else the workspace the
+       * thread already lives in. Undefined = the personal workspace (route default).
+       */
+      const workspaceIdForBody = pendingRecording?.workspaceId ?? threadWorkspaceId ?? undefined;
 
       setConversationActive(true);
       setAgentError(null);
@@ -2482,6 +2612,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                     fileName: it.file.name,
                     contentType: it.file.type || 'application/octet-stream',
                     dataBase64,
+                    ...(workspaceIdForBody ? { workspaceId: workspaceIdForBody } : {}),
                   }),
                   cache: 'no-store',
                 });
@@ -2548,12 +2679,19 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       const nextThread = res.headers.get('x-paper-agent-thread-id') ?? res.headers.get('X-Paper-Agent-Thread-Id');
       if (nextThread) {
         setThreadId(nextThread);
+        setThreadWorkspaceId(workspaceIdForBody ?? null);
         if (!priorThreadId) {
           suppressHistoryFetchRef.current = nextThread;
         }
-        router.replace(`/dashboard?thread=${encodeURIComponent(nextThread)}`, { scroll: false });
+        router.replace(dashboardThreadHref(nextThread, workspaceIdForBody), { scroll: false });
       }
       if (!res.ok) {
+        if (res.status === 409) {
+          // The thread is still answering an earlier message (another tab, or a reply that kept
+          // running after navigating away). Give the text back so it can be resent.
+          setDraft((d) => d || draftText);
+          throw new Error(THREAD_BUSY_MESSAGE);
+        }
         const msg = await res.json().catch(() => null);
         const errText =
           msg && typeof msg === 'object' && 'error' in msg ? String((msg as { error: unknown }).error) : '';
@@ -2678,21 +2816,21 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         void refreshThreads();
       }, 2800);
     }
-  }, [agentBusy, attachments, deepResearch, draft, historyLoading, patchThreadTitle, pendingRecording, refreshThreads, router, threadId]);
+  }, [agentBusy, attachments, deepResearch, draft, historyLoading, patchThreadTitle, pendingRecording, refreshThreads, router, threadId, threadRunning, threadWorkspaceId, threadsWorkspaceId]);
 
   const handleComposerKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (e.key !== 'Enter') return;
       if (e.shiftKey) return;
       if (e.nativeEvent.isComposing) return;
-      if (agentBusy || outboundSending || historyLoading) {
+      if (agentBusy || outboundSending || historyLoading || threadRunning) {
         e.preventDefault();
         return;
       }
       e.preventDefault();
       void submitToAgent();
     },
-    [agentBusy, historyLoading, outboundSending, submitToAgent]
+    [agentBusy, historyLoading, outboundSending, submitToAgent, threadRunning]
   );
 
   const openFilePicker = useCallback(() => {
@@ -2854,7 +2992,9 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                             : undefined
                         }
                         branchBadge={
-                          branchThreadIds.length > 0 ? { threadIds: branchThreadIds } : undefined
+                          branchThreadIds.length > 0
+                            ? { threadIds: branchThreadIds, workspaceId: threadWorkspaceId }
+                            : undefined
                         }
                       >
                         {md}
@@ -2869,8 +3009,10 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
                   }
                   return out;
                 })()}
-                {agentBusy && streamingAssistant === '' ? (
-                  <AgentStreamWaitingShell activity={agentActivity} />
+                {(agentBusy || threadRunning) && streamingAssistant === '' ? (
+                  <AgentStreamWaitingShell
+                    activity={agentBusy ? agentActivity : { headline: STILL_ANSWERING_HEADLINE }}
+                  />
                 ) : null}
                 {streamingAssistant !== '' ? (
                   <ChatMessageBlock
@@ -3090,7 +3232,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
 
                 <motion.button
                   type="button"
-                  disabled={agentBusy || outboundSending || historyLoading || (!draft.trim() && attachments.length === 0 && !pendingRecording)}
+                  disabled={agentBusy || outboundSending || historyLoading || threadRunning || (!draft.trim() && attachments.length === 0 && !pendingRecording)}
                   className={`inline-flex h-10 w-10 shrink-0 items-center justify-center self-auto rounded-md border-0 bg-transparent outline-none focus-visible:ring-2 focus-visible:ring-neutral-400 [touch-action:manipulation] [-webkit-tap-highlight-color:transparent] sm:h-9 sm:min-h-0 sm:min-w-0 sm:w-9 ${
                     agentBusy || outboundSending
                       ? 'cursor-not-allowed opacity-100'

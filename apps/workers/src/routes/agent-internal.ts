@@ -25,9 +25,11 @@ import {
   deleteAgentThreadForOwner,
   getThreadRow,
   insertAssistantJson,
+  insertStreamEvent,
   insertUserMessage,
   loadBranchChildThreadsByAnchor,
   loadUiChatTurns,
+  maxCommittedStreamSeq,
   renameAgentThreadForOwner,
 } from '../agent/store';
 import { sseHeaders } from '../agent/stream/sse';
@@ -354,27 +356,37 @@ app.post('/threads/seed-branch', requireInternal, async (c) => {
   return c.json({ threadId, inheritedTurnCount: b.turns.length });
 });
 
-/** A `running` thread whose `updated_at` is older than this is considered stale and re-claimable. */
-const AGENT_RUN_STALE_AFTER_SEC = 600;
 /**
- * Hard wall-clock cap for one background run. Kept below the stale window so a live run is never
- * re-claimed by a concurrent request; on expiry the run is aborted and marked interrupted.
+ * A `running` thread whose `updated_at` is older than this is considered stale and re-claimable.
+ * Live runs refresh `updated_at` every {@link AGENT_RUN_HEARTBEAT_MS}, so a run whose Worker was
+ * cancelled (client gone > 30 s, isolate evicted) frees the thread within ~90 s instead of 10 min.
  */
+const AGENT_RUN_STALE_AFTER_SEC = 90;
+const AGENT_RUN_HEARTBEAT_MS = 15_000;
+/** Hard wall-clock cap for one background run; on expiry the run is aborted and marked interrupted. */
 const AGENT_RUN_MAX_MS = 540_000;
 
 /**
  * Atomically flip the thread to `running` unless another (non-stale) run already holds it.
- * Returns false when the thread is already running.
+ * Returns `'stale'` when it took over a dead run's claim, false when the thread is already running.
  */
-async function claimThreadForRun(db: D1Database, threadId: string, now: number): Promise<boolean> {
-  const res = await db
+async function claimThreadForRun(db: D1Database, threadId: string, now: number): Promise<false | 'fresh' | 'stale'> {
+  const fresh = await db
     .prepare(
       `UPDATE agent_threads SET status = 'running', last_error = NULL, updated_at = ?1
-       WHERE id = ?2 AND (status != 'running' OR updated_at < ?3)`
+       WHERE id = ?2 AND status != 'running'`
+    )
+    .bind(now, threadId)
+    .run();
+  if ((fresh.meta?.changes ?? 0) > 0) return 'fresh';
+  const stale = await db
+    .prepare(
+      `UPDATE agent_threads SET status = 'running', last_error = NULL, updated_at = ?1
+       WHERE id = ?2 AND status = 'running' AND updated_at < ?3`
     )
     .bind(now, threadId, now - AGENT_RUN_STALE_AFTER_SEC)
     .run();
-  return (res.meta?.changes ?? 0) > 0;
+  return (stale.meta?.changes ?? 0) > 0 ? 'stale' : false;
 }
 
 async function pipeAgentTurnToSse(
@@ -422,6 +434,21 @@ async function pipeAgentTurnToSse(
   const claimed = await claimThreadForRun(db, params.threadId, Math.floor(Date.now() / 1000));
   if (!claimed) {
     return c.json({ error: 'Thread is already running' }, 409);
+  }
+  if (claimed === 'stale') {
+    // We took over a stale claim: close the dead run in the replay log so readers stop waiting on it.
+    try {
+      const seq = (await maxCommittedStreamSeq(db, params.threadId)) + 1;
+      await insertStreamEvent(
+        db,
+        params.threadId,
+        seq,
+        { kind: 'interrupted', recoverable: true, reason: 'stale_run_reclaimed' },
+        Math.floor(Date.now() / 1000)
+      );
+    } catch (err) {
+      console.warn('[agent-run] could not persist interrupted event for stale run', err);
+    }
   }
 
   let continuationRevision = row.continuation_revision;
@@ -472,6 +499,15 @@ async function pipeAgentTurnToSse(
 
   const runPromise = (async () => {
     const deadline = setTimeout(() => abort.abort(new Error('run_timeout')), AGENT_RUN_MAX_MS);
+    /** Keep the claim fresh while this run is alive (see AGENT_RUN_STALE_AFTER_SEC). */
+    const claimHeartbeat = setInterval(() => {
+      db.prepare(`UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2 AND status = 'running'`)
+        .bind(Math.floor(Date.now() / 1000), params.threadId)
+        .run()
+        .catch((err: unknown) => {
+          console.warn('[agent-run] claim heartbeat failed', err);
+        });
+    }, AGENT_RUN_HEARTBEAT_MS);
     try {
       await runAgentTurnLoop({
         ctx,
@@ -482,6 +518,7 @@ async function pipeAgentTurnToSse(
       console.error('[agent-run] turn loop threw', err);
     } finally {
       clearTimeout(deadline);
+      clearInterval(claimHeartbeat);
       /** Guarantee a terminal status on every exit path (incl. early returns / throws). */
       await releaseClaim(db, params.threadId, abort.signal.aborted ? 'aborted' : 'run_ended_unexpectedly');
       try {

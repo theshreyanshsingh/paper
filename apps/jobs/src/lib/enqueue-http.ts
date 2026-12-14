@@ -1,10 +1,23 @@
 import { createServer, type IncomingMessage } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type Redis from 'ioredis';
 import { parseDomainEvent } from '@paper/shared';
+import { sleep } from './http';
 
 /** Domain events are small JSON; embed events carry ≤64 KB segment text. */
 const MAX_BODY_BYTES = 1_000_000;
+const HEALTH_PING_TIMEOUT_MS = 2_000;
+/**
+ * Window in which an identical event is pushed only once. The Worker retries a timed-out
+ * `/enqueue` with the byte-identical body, so dedupe on the whole serialized event (which includes
+ * `idempotencyKey`; every Worker producer also stamps `occurredAt`): retries collapse, while a re-drive that
+ * reuses a key (finalize `rec-tx-<id>`, part re-upload `rec-<id>-part-<n>`, re-embed within the
+ * same second) still differs in `occurredAt` / text and goes through.
+ */
+const DEDUPE_TTL_SEC = 120;
+/** Atomic "mark seen + push": a timed-out reply can never leave the marker set without the push. */
+const PUSH_ONCE_LUA =
+  "if redis.call('set', KEYS[1], '1', 'NX', 'EX', ARGV[2]) then redis.call('lpush', KEYS[2], ARGV[1]) return 1 end return 0";
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -48,7 +61,7 @@ function queueKey(t: string): string {
   if (t === 'transcription.queued' || t === 'recording.transcription.requested' || t === 'recording.part.transcription.queued') {
     return 'paper:queue:transcription';
   }
-  if (t === 'embedding.queued') {
+  if (t === 'embedding.queued' || t === 'recording.embeddings.purge') {
     return 'paper:queue:embedding';
   }
   if (t === 'email.delivery.requested') {
@@ -57,11 +70,18 @@ function queueKey(t: string): string {
   throw new Error(`unknown event type: ${t}`);
 }
 
-/** Dev/local: `POST /enqueue` with a domain event JSON → Redis LPUSH (same queues as the BRPOP workers). */
+/**
+ * `POST /enqueue` with a domain event JSON → Redis LPUSH (same queues as the BRPOP workers).
+ * `redis` should fail fast (no offline queue): during an outage requests get a 503 instead of
+ * hanging and being replayed after reconnect.
+ */
 export function startEnqueueHttpServer(port: number, redis: Redis): void {
   const srv = createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/healthz') {
-      const ok = await redis.ping().then(() => true).catch(() => false);
+      const ok = await Promise.race([
+        redis.ping().then(() => true),
+        sleep(HEALTH_PING_TIMEOUT_MS).then(() => false),
+      ]).catch(() => false);
       res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok }));
       return;
@@ -99,17 +119,29 @@ export function startEnqueueHttpServer(port: number, redis: Redis): void {
       return;
     }
     const ev = parsed.data;
+    let pushed = true;
     try {
-      await redis.lpush(queueKey(ev.type), JSON.stringify(ev));
+      const queue = queueKey(ev.type);
+      const serialized = JSON.stringify(ev);
+      if (ev.idempotencyKey) {
+        const seenKey = `paper:enqueue:seen:${createHash('sha256').update(serialized).digest('hex')}`;
+        pushed = (await redis.eval(PUSH_ONCE_LUA, 2, seenKey, queue, serialized, String(DEDUPE_TTL_SEC))) === 1;
+      } else {
+        await redis.lpush(queue, serialized);
+      }
     } catch (err) {
       console.error('paper-jobs: enqueue LPUSH failed', err);
       res.writeHead(503);
       res.end('redis unavailable');
       return;
     }
-    console.log(`paper-jobs: enqueued ${ev.type} → ${queueKey(ev.type)}`);
+    console.log(
+      pushed
+        ? `paper-jobs: enqueued ${ev.type} → ${queueKey(ev.type)}`
+        : `paper-jobs: duplicate ${ev.type} (${ev.idempotencyKey}) within ${DEDUPE_TTL_SEC}s; not re-queued`
+    );
     res.writeHead(202);
-    res.end('ok');
+    res.end(pushed ? 'ok' : 'duplicate');
   });
   srv.on('error', (err) => {
     console.error(`paper-jobs: enqueue HTTP failed to listen on :${port}`, err);

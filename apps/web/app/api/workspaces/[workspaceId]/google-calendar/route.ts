@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { getWorkspaceGoogleCalendar, setWorkspaceGoogleCalendar } from '@/lib/workspace-api';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string }> };
 
@@ -17,9 +18,7 @@ export async function GET(_req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json(data);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    const status = msg.includes('403') ? 403 : 502;
-    return NextResponse.json({ error: msg }, { status });
+    return workerErrorResponse(error, 'Google Calendar request failed');
   }
 }
 
@@ -45,8 +44,6 @@ export async function POST(req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json(data);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    const status = msg.includes('403') ? 403 : 502;
-    return NextResponse.json({ error: msg }, { status });
+    return workerErrorResponse(error, 'Google Calendar request failed');
   }
 }

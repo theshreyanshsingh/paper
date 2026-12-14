@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { listWorkspaceRecordingsPage, type RecordingListCursor } from '@/lib/recordings';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string }> };
 
@@ -35,9 +36,6 @@ export async function GET(req: Request, { params }: Ctx): Promise<NextResponse> 
     });
     return NextResponse.json({ recordings, nextCursor, totalCount });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Recording list failed' },
-      { status: 502 }
-    );
+    return workerErrorResponse(error, 'Recording list failed');
   }
 }

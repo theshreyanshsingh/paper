@@ -154,7 +154,10 @@ export async function getExtMicPrimer(): Promise<boolean> {
   return raw[PAPER_EXT_MIC_PRIMER_KEY] === true;
 }
 
-/** Loads workspace preference from API (defaults to enabled when unreachable). */
+/** The panel waits on this before rendering: never let a hanging network leave it blank. */
+const PREFERENCES_TIMEOUT_MS = 3_000;
+
+/** Loads workspace preference from API (defaults to enabled when unreachable or slow). */
 export async function fetchExtensionParticipantEmailsEnabled(
   accessToken: string,
   apiBase: string
@@ -163,6 +166,7 @@ export async function fetchExtensionParticipantEmailsEnabled(
   try {
     const res = await fetch(`${base}/v1/me/extension-preferences`, {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(PREFERENCES_TIMEOUT_MS),
     });
     if (!res.ok) {
       return true;

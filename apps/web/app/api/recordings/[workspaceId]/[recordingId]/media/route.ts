@@ -1,5 +1,6 @@
 import { auth } from '@/auth';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string; recordingId: string }> };
 
@@ -45,9 +46,9 @@ export async function GET(_req: Request, { params }: Ctx): Promise<Response> {
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return NextResponse.json(
-      { error: text || `Worker ${res.status}` },
-      { status: res.status === 404 ? 404 : 502 }
+    return workerErrorResponse(
+      new Error(`Worker request failed (${res.status}): ${text}`),
+      'Could not load recording media'
     );
   }
 

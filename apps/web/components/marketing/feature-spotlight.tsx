@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react';
 import { MotionSection } from '@/components/marketing/motion-section';
+import { Sketch } from '@/components/marketing/sketch';
+import { DoodleIcon } from '@/components/marketing/doodles';
 import { mktKickerPill, mktSectionTitle, mktWide } from '@/lib/marketing';
 
 type Props = {
@@ -28,7 +30,7 @@ export function FeatureSpotlight({
   id,
 }: Props) {
   return (
-    <MotionSection className="bg-white" id={id}>
+    <MotionSection id={id}>
       <div
         className={`${mktWide} flex flex-col gap-8 py-14 sm:py-20 lg:flex-row lg:items-center lg:gap-16 ${
           align === 'right' ? 'lg:flex-row-reverse' : ''
@@ -49,17 +51,11 @@ export function FeatureSpotlight({
           {points && points.length > 0 ? (
             <ul className="mt-6 space-y-2.5">
               {points.map((p) => (
-                <li key={p} className="flex items-start gap-2.5 font-sans text-sm leading-relaxed text-neutral-800">
-                  <svg
-                    aria-hidden
-                    viewBox="0 0 20 20"
-                    className="mt-0.5 h-4 w-4 shrink-0 text-neutral-900"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                  >
-                    <path d="m5 10.5 3.2 3L15 7" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
+                <li
+                  key={p}
+                  className="flex items-start gap-2.5 font-sans text-sm leading-relaxed text-neutral-800"
+                >
+                  <DoodleIcon name="check" className="mt-0.5 h-5 w-5 shrink-0 text-neutral-900" />
                   <span>{p}</span>
                 </li>
               ))}
@@ -67,7 +63,7 @@ export function FeatureSpotlight({
           ) : null}
         </div>
         <div className="min-w-0 flex-1">
-          <div className="rounded-[1.5rem] border border-neutral-200 bg-neutral-50 p-3 sm:p-5">{graphic}</div>
+          <Sketch className="text-neutral-900">{graphic}</Sketch>
         </div>
       </div>
     </MotionSection>

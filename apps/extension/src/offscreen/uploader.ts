@@ -4,8 +4,10 @@
  */
 import {
   countPendingParts,
+  deleteOrphanParts,
   deletePart,
   deleteRecording,
+  deleteRecordingIfDrained,
   getRecording,
   listParts,
   listRecordings,
@@ -17,22 +19,37 @@ import {
 } from '../lib/upload-queue';
 
 const PART_TIMEOUT_MS = 120_000;
+/**
+ * Slowest upload rate we still wait for. A fixed timeout on big video parts made slow uplinks
+ * time out on the same parts forever; the per-part timeout grows with the part size instead.
+ */
+const MIN_UPLOAD_BYTES_PER_SEC = 25 * 1024;
 const FINALIZE_TIMEOUT_MS = 30_000;
 const UPLOAD_CONCURRENCY = 2;
 /** Extension JWTs live 7 days; parts older than this can never be uploaded with the captured identity. */
 const MAX_PART_AGE_MS = 6.5 * 24 * 60 * 60 * 1000;
+/**
+ * Stop retrying finalize this long after the recording started: the token can no longer work, and
+ * the server reconciler auto-finalizes recordings that stop receiving parts.
+ */
+const MAX_FINALIZE_AGE_MS = MAX_PART_AGE_MS;
 const MAX_BACKOFF_MS = 60_000;
+/** Minimum wait after an auth failure (token expired / other account signed in). */
+const AUTH_BACKOFF_MS = 30_000;
 
-type UploadOutcome = 'ok' | 'retry' | 'drop' | 'gone' | 'auth';
+type UploadOutcome = 'ok' | 'retry' | 'timeout' | 'drop' | 'gone' | 'auth';
 
 export type UploaderHooks = {
   /** Fresh session token from the service worker (after a 401), or null. */
   refreshToken: () => Promise<string | null>;
+  /** The server no longer accepts this recording (deleted / aborted); its local queue was discarded. */
+  onRecordingGone: (recordingId: string) => void;
   log: (msg: string, extra?: unknown) => void;
 };
 
 let hooks: UploaderHooks = {
   refreshToken: async () => null,
+  onRecordingGone: () => undefined,
   log: (msg, extra) => console.log(`paper uploader: ${msg}`, extra ?? ''),
 };
 
@@ -109,6 +126,7 @@ async function uploadOnce(rec: QueuedRecording, p: QueuedPart): Promise<UploadOu
   try {
     const digest = await crypto.subtle.digest('SHA-256', body);
     const checksum = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const timeoutMs = Math.max(PART_TIMEOUT_MS, Math.ceil(body.byteLength / MIN_UPLOAD_BYTES_PER_SEC) * 1000);
     const r = await fetch(recordingUrl(rec, `/parts/${p.part}`), {
       method: 'PUT',
       headers: {
@@ -117,7 +135,7 @@ async function uploadOnce(rec: QueuedRecording, p: QueuedPart): Promise<UploadOu
         'X-Paper-Part-Sha256': checksum,
       },
       body,
-      signal: AbortSignal.timeout(PART_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (r.ok) return 'ok';
     const detail = (await r.text().catch(() => '')).slice(0, 300);
@@ -125,7 +143,7 @@ async function uploadOnce(rec: QueuedRecording, p: QueuedPart): Promise<UploadOu
     return classify(r.status);
   } catch (e) {
     hooks.log(`part ${p.part} network error`, e instanceof Error ? e.message : String(e));
-    return 'retry';
+    return e instanceof DOMException && e.name === 'TimeoutError' ? 'timeout' : 'retry';
   }
 }
 
@@ -176,6 +194,8 @@ async function refreshAuth(rec: QueuedRecording): Promise<QueuedRecording | null
 
 async function drainLoop(recordingId: string): Promise<void> {
   let failures = 0;
+  /** Dropped to 1 after a part upload timed out: parallel uploads on a slow uplink both time out. */
+  let concurrency = UPLOAD_CONCURRENCY;
   for (;;) {
     let rec = await getRecording(recordingId);
     if (!rec) {
@@ -198,20 +218,38 @@ async function drainLoop(recordingId: string): Promise<void> {
         const next = await refreshAuth(rec);
         if (next) continue;
       }
-      if (outcome === 'ok' || outcome === 'gone' || outcome === 'drop' || outcome === 'incomplete') {
+      if (outcome === 'ok') {
+        // Only drop the row if nothing was queued meanwhile (a late final part must still upload;
+        // the server accepts parts after finalize and re-merges).
+        if (await deleteRecordingIfDrained(recordingId)) {
+          hooks.log(`recording ${recordingId} finalize ok`);
+          notifyFinalized(recordingId, true);
+          return;
+        }
+        failures = 0;
+        continue;
+      }
+      if (outcome === 'gone' || outcome === 'drop' || outcome === 'incomplete') {
         hooks.log(`recording ${recordingId} finalize ${outcome}`);
         await deleteRecording(recordingId);
-        notifyFinalized(recordingId, outcome === 'ok');
+        notifyFinalized(recordingId, false);
+        return;
+      }
+      if (Date.now() - rec.createdAt > MAX_FINALIZE_AGE_MS) {
+        hooks.log(`recording ${recordingId} could not be finalized for too long (${outcome}); giving up`);
+        await deleteRecording(recordingId);
+        notifyFinalized(recordingId, false);
         return;
       }
       failures++;
-      await sleepOrWake(recordingId, backoff(failures));
+      await sleepOrWake(recordingId, outcome === 'auth' ? Math.max(backoff(failures), AUTH_BACKOFF_MS) : backoff(failures));
       continue;
     }
 
     let progressed = false;
     let authFailed = false;
     let gone = false;
+    let timedOut = false;
     let cursor = 0;
     const current = rec;
     const worker = async (): Promise<void> => {
@@ -237,18 +275,24 @@ async function drainLoop(recordingId: string): Promise<void> {
         } else if (outcome === 'auth') {
           authFailed = true;
         } else {
+          if (outcome === 'timeout') timedOut = true;
           await putPart({ ...p, attempts: p.attempts + 1 });
           // Stop this pass on the first transient failure; the backoff below applies.
           cursor = parts.length;
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, parts.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(concurrency, parts.length) }, worker));
+    if (timedOut && concurrency > 1) {
+      hooks.log(`part upload timed out; uploading ${recordingId} one part at a time`);
+      concurrency = 1;
+    }
 
     if (gone) {
       hooks.log(`recording ${recordingId} no longer accepts uploads (deleted/aborted); discarding local parts`);
       await deleteRecording(recordingId);
       notifyFinalized(recordingId, false);
+      hooks.onRecordingGone(recordingId);
       return;
     }
     if (authFailed) {
@@ -256,7 +300,7 @@ async function drainLoop(recordingId: string): Promise<void> {
       if (rec) continue;
       failures++;
       // Token is invalid and the user is not signed in again yet: keep parts, retry slowly.
-      await sleepOrWake(recordingId, Math.max(backoff(failures), 30_000));
+      await sleepOrWake(recordingId, Math.max(backoff(failures), AUTH_BACKOFF_MS));
       continue;
     }
     if (progressed) {
@@ -338,6 +382,8 @@ export async function pendingPartsFor(recordingId: string): Promise<number> {
  * MediaRecorder: finalize it with what was captured.
  */
 export async function resumeAll(liveRecordingId: string | null, createdBefore = Date.now()): Promise<number> {
+  const orphans = await deleteOrphanParts().catch(() => 0);
+  if (orphans > 0) hooks.log(`removed ${orphans} queued part(s) whose recording no longer exists`);
   const recs = await listRecordings();
   for (const r of recs) {
     if (r.recordingId === liveRecordingId) continue;

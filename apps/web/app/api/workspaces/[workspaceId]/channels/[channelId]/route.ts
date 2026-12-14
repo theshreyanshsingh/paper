@@ -5,6 +5,7 @@ import {
   updateWorkspaceChannel,
 } from '@/lib/workspace-api';
 import { NextResponse } from 'next/server';
+import { workerErrorResponse } from '@/lib/worker-error-response';
 
 type Ctx = { params: Promise<{ workspaceId: string; channelId: string }> };
 
@@ -22,12 +23,7 @@ export async function GET(_req: Request, { params }: Ctx): Promise<NextResponse>
     });
     return NextResponse.json(data);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    if (msg.includes('404') || msg.includes('Not found')) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-    const status = msg.includes('403') ? 403 : 502;
-    return NextResponse.json({ error: msg }, { status });
+    return workerErrorResponse(error, 'Could not load channel');
   }
 }
 
@@ -52,12 +48,7 @@ export async function PATCH(req: Request, { params }: Ctx): Promise<NextResponse
     });
     return NextResponse.json(data);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    if (msg.includes('404') || msg.includes('Not found')) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-    const status = msg.includes('403') ? 403 : 502;
-    return NextResponse.json({ error: msg }, { status });
+    return workerErrorResponse(error, 'Could not update channel');
   }
 }
 
@@ -75,11 +66,6 @@ export async function DELETE(_req: Request, { params }: Ctx): Promise<NextRespon
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed';
-    if (msg.includes('404') || msg.includes('Not found')) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-    const status = msg.includes('403') || msg.includes('Forbidden') ? 403 : 502;
-    return NextResponse.json({ error: msg }, { status });
+    return workerErrorResponse(error, 'Could not delete channel');
   }
 }
