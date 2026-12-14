@@ -26,6 +26,7 @@ export default async function DashboardShellRouteGroupLayout({ children }: { chi
     return (
       <DashboardShellLayout
         fallbackWorkspaceId={ensured.workspaceId}
+        userId={ensured.d1UserId}
         email={email}
         displayName={session.user.name ?? null}
       >

@@ -81,6 +81,32 @@ export const recordingPartTranscriptionQueuedSchema = eventEnvelopeBaseSchema.ex
   openRouterSttModel: z.string().min(1).max(160).optional(),
 });
 
+/** Per-user events (no single workspace): the weekly digest spans every workspace the user records in. */
+const userEventBaseSchema = eventEnvelopeBaseSchema.omit({ workspaceId: true });
+
+export const weeklyDigestRecipientSchema = z.object({
+  userId: z.string().min(1).max(128),
+  /** Local date (YYYY-MM-DD) of the Saturday the digest is for; see `weeklyDigestWindow`. */
+  weekKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+});
+
+/**
+ * Worker cron → jobs: the recipients one tick claimed in D1 `weekly_digest_sends`. Jobs fans this out
+ * into one `weekly.digest.requested` per user, so a tick costs the Worker a single enqueue call.
+ */
+export const weeklyDigestBatchSchema = userEventBaseSchema.extend({
+  type: z.literal('weekly.digest.batch'),
+  recipients: z.array(weeklyDigestRecipientSchema).min(1).max(500),
+  idempotencyKey: z.string().min(1),
+});
+
+/** Build + send one user's weekly digest (LLM "week in review" + Resend) in jobs. */
+export const weeklyDigestRequestedSchema = userEventBaseSchema.extend({
+  type: z.literal('weekly.digest.requested'),
+  ...weeklyDigestRecipientSchema.shape,
+  idempotencyKey: z.string().min(1),
+});
+
 export const domainEventSchema = z.discriminatedUnion('type', [
   transcribeEventSchema,
   embedEventSchema,
@@ -89,6 +115,8 @@ export const domainEventSchema = z.discriminatedUnion('type', [
   recordingTranscriptionRequestedSchema,
   recordingPartTranscriptionQueuedSchema,
   recordingEmbeddingsPurgeSchema,
+  weeklyDigestBatchSchema,
+  weeklyDigestRequestedSchema,
 ]);
 
 export const parseDomainEvent = (value: unknown) => {
@@ -108,5 +136,8 @@ export type AgentUserMessageEvent = z.infer<typeof agentUserMessageEventSchema>;
 export type RecordingTranscriptionRequestedEvent = z.infer<typeof recordingTranscriptionRequestedSchema>;
 export type RecordingPartTranscriptionQueuedEvent = z.infer<typeof recordingPartTranscriptionQueuedSchema>;
 export type RecordingEmbeddingsPurgeEvent = z.infer<typeof recordingEmbeddingsPurgeSchema>;
+export type WeeklyDigestRecipient = z.infer<typeof weeklyDigestRecipientSchema>;
+export type WeeklyDigestBatchEvent = z.infer<typeof weeklyDigestBatchSchema>;
+export type WeeklyDigestRequestedEvent = z.infer<typeof weeklyDigestRequestedSchema>;
 export type DomainEvent = z.infer<typeof domainEventSchema>;
 export type ChatRequestBody = z.infer<typeof chatRequestBodySchema>;

@@ -39,6 +39,8 @@ bunx wrangler d1 migrations apply DB --local
 bunx wrangler d1 migrations apply DB --remote
 ```
 
+Migration `0029_weekly_digest.sql` adds the per-user timezone and weekly digest preference plus the `weekly_digest_sends` table. Apply it before deploying the Worker and jobs that use it (see [Weekly digest](configuration.md#weekly-digest)).
+
 For local Worker development:
 
 - `bun run dev` in `apps/workers` forwards the repo-root `.env` into Wrangler and runs fast local Miniflare simulations of D1/R2.
@@ -68,3 +70,4 @@ Build with `bun run build --filter=@paper/extension` and load **`apps/extension/
 
 - **R2** is the object store for meeting media. Worker runtime uses the `AUDIO_BUCKET` binding in `apps/workers/wrangler.toml`; R2 S3 API credentials are only needed for external tools/scripts that bypass the Worker binding.
 - For email, set `RESEND_API_KEY` and `EMAIL_FROM` for backend-owned auth mail plus transcript delivery, or use the `dev-tools` profile with Mailpit in `docker compose`.
+- The **weekly digest** (Saturdays 18:00 in each user's timezone) needs no extra secrets: jobs sends it with `RESEND_API_KEY`, links use the Worker's `PAPER_APP_URL`, and unsubscribe links are signed with `PAPER_INTERNAL_SECRET`. Set `PAPER_APP_URL` to the public web origin, or the links will point at `http://localhost:3000`. Details in [`docs/configuration.md`](configuration.md#weekly-digest).

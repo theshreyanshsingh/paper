@@ -68,7 +68,7 @@ Used by `apps/jobs`.
 | `OPENROUTER_EMBEDDING_MODEL` | Optional | Defaults to `openai/text-embedding-3-small`. |
 | `OPENROUTER_HTTP_REFERER`, `OPENROUTER_APP_URL`, `PAPER_APP_URL`, `NEXT_PUBLIC_APP_URL` | Optional | OpenRouter attribution URL, first non-empty value wins. |
 | `OPENROUTER_X_TITLE` | Optional | OpenRouter attribution title. |
-| `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Transcript-ready emails. |
+| `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Transcript-ready emails and the [weekly digest](#weekly-digest). |
 | `PAPER_ENQUEUE_HTTP_PORT` | Optional but required for Worker→Redis enqueue | Starts `POST /enqueue` in jobs; pair with `PAPER_ENQUEUE_BASE_URL` in Worker env. |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | Required in jobs for STT | Same as Worker S3 path: jobs read `part-*.webm` from R2 for transcription. |
 | `OPENROUTER_STT_MODEL` | Optional | STT default: `google/gemini-3.1-flash-lite` (must accept video input for `data:video/webm` URLs where used). |
@@ -171,6 +171,37 @@ bunx wrangler whoami
 
 - **`REDIS_URL`** is used only by **Node** (`apps/jobs`) with a normal TCP connection (`ioredis`).
 - The **Worker** cannot use `REDIS_URL` (no raw TCP in Workers). It sends **`POST` JSON to `PAPER_ENQUEUE_BASE_URL/enqueue`**, and the **jobs** process (when started with `PAPER_ENQUEUE_HTTP_PORT`) performs **`LPUSH`** to the **same** Redis. No Upstash: one Redis, one `REDIS_URL` for jobs, one HTTP base URL for the Worker to reach the sidecar.
+
+## Weekly digest
+
+Every Saturday at 18:00 in each user's own timezone, Paper emails a recap of the meetings they recorded that week. There are **no new environment variables or secrets**: it runs on what the Worker, jobs and web already use.
+
+**What it needs**
+
+| Where | Variables | Why |
+| --- | --- | --- |
+| Worker | `PAPER_APP_URL`, `PAPER_INTERNAL_SECRET`, `PAPER_ENQUEUE_BASE_URL` | Meeting / settings / unsubscribe links point at `PAPER_APP_URL`; the unsubscribe token is an HMAC-SHA256 keyed by `PAPER_INTERNAL_SECRET`; batches are enqueued through the jobs sidecar. |
+| Jobs | `PAPER_API_BASE`, `PAPER_INTERNAL_SECRET`, `RESEND_API_KEY`, `EMAIL_FROM`, `REDIS_URL` | Claims and completes sends through the Worker, sends through Resend. Without `RESEND_API_KEY` the week is marked `skipped` (nothing is retried). |
+| Jobs (optional) | `OPENROUTER_API_KEY`, `OPENROUTER_SUMMARY_MODEL` → `OPENROUTER_TITLE_MODEL` → `openai/gpt-4o-mini` | The "Week in review" section: one call per user per week, same key and model settings as meeting summaries. Without a key, or if the call fails, the email goes out without that section. |
+| Web | `PAPER_API_BASE`, `PAPER_INTERNAL_SECRET` | Timezone capture, the settings toggle and the public unsubscribe endpoint call the Worker. |
+
+Turn **off open and click tracking** for the sending domain in Resend: the digest has no tracking pixel and its links should stay as written.
+
+**Schedule and window.** The existing `*/10 * * * *` cron (`scheduled()` in `apps/workers/src/index.ts`) runs `runWeeklyDigestTick`. A user is due when their local time is Saturday 18:00–18:59, so each user gets up to six chances in that hour (the first tick usually wins). The digest covers recordings where the user is the owner (`recordings.user_id`), `status = 'ready'`, and the recording time `COALESCE(started_at, created_at)` falls in the half-open interval **[previous Saturday 18:00, this Saturday 18:00)** in the user's timezone. Both ends are computed in local wall time, so the window is 167 or 169 hours long across a DST change and consecutive weeks never overlap or leave a gap. The week is identified by the local date of that Saturday (`week_key`, e.g. `2026-12-19`). If the user changed timezone since the last digest, the window starts where the last sent one ended, so no meeting is listed twice. The math lives in `packages/shared/src/digest/weekly-digest-schedule.ts`.
+
+**Timezone.** `user_preferences.timezone` holds an IANA name, captured from the browser (`Intl.DateTimeFormat().resolvedOptions().timeZone`) on dashboard load when it differs from the last value that browser saved (and at most daily otherwise). The web route and the Worker both validate it with `Intl` and store the canonical name. Users with no stored value get UTC.
+
+**Sending and idempotency.**
+
+1. The tick inserts one `weekly_digest_sends` row per (user, week) (primary key, `INSERT … ON CONFLICT DO NOTHING`) for due users who have at least one meeting in the window and have not opted out; up to 500 users per tick. Users with no meetings get no row and no email.
+2. It enqueues `weekly.digest.batch` events (200 recipients each) to `paper:queue:email`; jobs fans them out as one `weekly.digest.requested` per user.
+3. Jobs calls `POST /v1/internal/weekly-digest/claim`, which takes a 15-minute lease on the row (`queued` → `sending`) and returns the week's meetings and stored summaries. A second job for the same row gets `busy` (deferred) and a finished row gets `done`, so only one job ever sends.
+4. Jobs builds the email from the stored summaries (meeting gist, "Action items" and "Key decisions" sections), adds the AI week in review, sends it through Resend with `Idempotency-Key: weekly-digest-<user>-<week>`, and reports `sent` / `failed` / `released` to `/v1/internal/weekly-digest/complete`. The rendered email is cached in Redis for two days, so a retry sends the identical message and does not call the model again.
+5. Rows that stall (enqueue failed, jobs down, job lost) are re-enqueued by later ticks after an hour, at most three times, and marked `failed` 24 hours after the claim.
+
+If no tick runs during a user's 18:00 hour (Worker or cron outage), that week's digest is not sent. A recording still processing at send time is not included that week, and the next week's window does not reach back for it.
+
+**Opt-out.** `user_preferences.weekly_digest_enabled` (default on) is toggled in **Settings → Notifications**. Every digest carries a signed link `PAPER_APP_URL/unsubscribe/weekly-digest?u=<user>&t=<token>` (a confirmation page; a GET changes nothing because mail scanners prefetch links) plus `List-Unsubscribe: <PAPER_APP_URL/api/email/unsubscribe/weekly-digest?u=…&t=…>` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, so mail clients can unsubscribe with one POST. Neither needs a login. Rotating `PAPER_INTERNAL_SECRET` invalidates links in emails already sent; the settings toggle still works.
 
 ## Matching Rules
 

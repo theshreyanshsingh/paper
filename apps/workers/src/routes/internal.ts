@@ -7,6 +7,7 @@ import {
   recordingEmbeddingsPurgeSchema,
   recordingTranscriptionRequestedSchema,
   isAllowedDashboardChatModelId,
+  normalizeIanaTimeZone,
 } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import { ensureD1UserForWeb } from '../lib/ensure-d1-user';
@@ -39,10 +40,12 @@ import { isKnownMeetingLanguageId, meetingLanguageLabel } from '../lib/meeting-l
 import { translateRecordingLocale, type CanonicalSegment } from '../lib/openrouter-translate-recording';
 import type { PaperBindings } from '../types';
 import { agentInternalRoutes } from './agent-internal';
+import { weeklyDigestInternalRoutes } from './weekly-digest-internal';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
 
 app.route('/agent', agentInternalRoutes);
+app.route('/weekly-digest', weeklyDigestInternalRoutes);
 
 /** `waitUntil` when the runtime provides it (Hono's getter throws in tests); otherwise fire-and-forget. */
 function runInBackground(c: Context<{ Bindings: PaperBindings }>, p: Promise<unknown>): void {
@@ -2439,18 +2442,23 @@ app.post('/user/preferences-get', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const row = await c.env.DB.prepare(
-    'SELECT popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled FROM user_preferences WHERE user_id = ?1'
+    'SELECT popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled, timezone, weekly_digest_enabled FROM user_preferences WHERE user_id = ?1'
   )
     .bind(map.d1_user_id)
     .first<{
       popup_ai_model_id: string | null;
       dashboard_chat_model_id: string | null;
       participant_emails_enabled: number | null;
+      timezone: string | null;
+      weekly_digest_enabled: number | null;
     }>();
   return c.json({
     popupAiModelId: row?.popup_ai_model_id ?? null,
     dashboardChatModelId: row?.dashboard_chat_model_id ?? null,
     participantEmailsEnabled: row?.participant_emails_enabled !== 0,
+    /** IANA name captured from the browser; null = unknown (weekly digest is scheduled as UTC). */
+    timezone: row?.timezone ?? null,
+    weeklyDigestEnabled: row?.weekly_digest_enabled !== 0,
   });
 });
 
@@ -2459,11 +2467,16 @@ const userPrefsSetBody = z.object({
   popupAiModelId: z.string().max(256).nullable().optional(),
   dashboardChatModelId: z.string().max(128).nullable().optional(),
   participantEmailsEnabled: z.boolean().optional(),
+  weeklyDigestEnabled: z.boolean().optional(),
+  /** IANA timezone from the browser (`Intl`); validated + canonicalized below. */
+  timezone: z.string().max(64).optional(),
 }).refine(
   (b) =>
     b.popupAiModelId !== undefined ||
     b.dashboardChatModelId !== undefined ||
-    b.participantEmailsEnabled !== undefined,
+    b.participantEmailsEnabled !== undefined ||
+    b.weeklyDigestEnabled !== undefined ||
+    b.timezone !== undefined,
   {
     message: 'At least one preference field is required',
   }
@@ -2490,36 +2503,62 @@ app.post('/user/preferences-set', requireInternal, async (c) => {
       return c.json({ error: 'Invalid dashboardChatModelId' }, 400);
     }
   }
+  let timezone: string | undefined;
+  if (b.timezone !== undefined) {
+    const tz = normalizeIanaTimeZone(b.timezone);
+    if (!tz) {
+      return c.json({ error: 'Invalid timezone' }, 400);
+    }
+    timezone = tz;
+  }
   const map = await d1UserForWeb(c.env.DB, b.webUserId);
   if (!map) {
     return c.json({ error: 'User not linked' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
   const existing = await c.env.DB.prepare(
-    'SELECT popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled FROM user_preferences WHERE user_id = ?1'
+    'SELECT popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled, timezone, weekly_digest_enabled FROM user_preferences WHERE user_id = ?1'
   )
     .bind(map.d1_user_id)
     .first<{
       popup_ai_model_id: string | null;
       dashboard_chat_model_id: string | null;
       participant_emails_enabled: number | null;
+      timezone: string | null;
+      weekly_digest_enabled: number | null;
     }>();
   const popup = b.popupAiModelId !== undefined ? b.popupAiModelId : existing?.popup_ai_model_id ?? null;
   const dash =
     b.dashboardChatModelId !== undefined ? b.dashboardChatModelId : existing?.dashboard_chat_model_id ?? null;
   const participantEmailsFlag =
     b.participantEmailsEnabled !== undefined ? (b.participantEmailsEnabled ? 1 : 0) : (existing?.participant_emails_enabled ?? 1);
+  const weeklyDigestFlag =
+    b.weeklyDigestEnabled !== undefined ? (b.weeklyDigestEnabled ? 1 : 0) : (existing?.weekly_digest_enabled ?? 1);
+  const tz = timezone ?? existing?.timezone ?? null;
+  const unchanged =
+    existing != null &&
+    existing.popup_ai_model_id === popup &&
+    existing.dashboard_chat_model_id === dash &&
+    (existing.participant_emails_enabled ?? 1) === participantEmailsFlag &&
+    (existing.weekly_digest_enabled ?? 1) === weeklyDigestFlag &&
+    existing.timezone === tz;
+  if (unchanged) {
+    // e.g. the dashboard's timezone sync when the stored value already matches: no write.
+    return c.json({ ok: true, timezone: tz });
+  }
   await c.env.DB.prepare(
-    `INSERT INTO user_preferences (user_id, popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+    `INSERT INTO user_preferences (user_id, popup_ai_model_id, dashboard_chat_model_id, participant_emails_enabled, timezone, weekly_digest_enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
      ON CONFLICT(user_id) DO UPDATE SET
        popup_ai_model_id = excluded.popup_ai_model_id,
        dashboard_chat_model_id = excluded.dashboard_chat_model_id,
        participant_emails_enabled = excluded.participant_emails_enabled,
+       timezone = excluded.timezone,
+       weekly_digest_enabled = excluded.weekly_digest_enabled,
        updated_at = excluded.updated_at`
   )
-    .bind(map.d1_user_id, popup, dash, participantEmailsFlag, now)
+    .bind(map.d1_user_id, popup, dash, participantEmailsFlag, tz, weeklyDigestFlag, now)
     .run();
-  return c.json({ ok: true });
+  return c.json({ ok: true, timezone: tz });
 });
 
 const knowledgeListBody = workspaceTeamSnapshotBody;

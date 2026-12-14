@@ -163,6 +163,9 @@ export async function fetchUserPreferences(input: { webUserId: string }): Promis
   popupAiModelId: string | null;
   dashboardChatModelId: string | null;
   participantEmailsEnabled: boolean;
+  /** IANA timezone captured from the browser; null until the dashboard has saved one (digest uses UTC). */
+  timezone: string | null;
+  weeklyDigestEnabled: boolean;
 }> {
   return postInternal('/v1/internal/user/preferences-get', input);
 }
@@ -172,8 +175,18 @@ export async function saveUserPreferences(input: {
   popupAiModelId?: string | null;
   dashboardChatModelId?: string | null;
   participantEmailsEnabled?: boolean;
-}): Promise<{ ok: boolean }> {
+  weeklyDigestEnabled?: boolean;
+  timezone?: string;
+}): Promise<{ ok: boolean; timezone?: string | null }> {
   return postInternal('/v1/internal/user/preferences-set', input);
+}
+
+/** Public signed unsubscribe link (no session): the Worker verifies the HMAC token. */
+export async function unsubscribeWeeklyDigest(input: {
+  userId: string;
+  token: string;
+}): Promise<{ ok: true; data: { ok: true } } | { ok: false; status: number; body: unknown }> {
+  return postInternalResult<{ ok: true }>('/v1/internal/weekly-digest/unsubscribe', input);
 }
 
 export type KnowledgeDocumentRow = {

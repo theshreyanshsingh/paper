@@ -6,6 +6,7 @@ import { processRecordingTranscription } from './consumers/recording-stt';
 import { processRecordingPartTranscription } from './consumers/recording-part-stt';
 import { processEmailDelivery } from './consumers/email-delivery';
 import { processRecordingEmbeddingsPurge } from './consumers/recording-embeddings-purge';
+import { processWeeklyDigest, processWeeklyDigestBatch } from './consumers/weekly-digest';
 import { parseDomainEvent, type DomainEvent } from '@paper/shared';
 import { backoffMs, errMessage, internalFetch, isDeferError, isPermanentError, permanentError, retryAfterOf, sleep } from './lib/http';
 
@@ -77,6 +78,12 @@ async function dispatch(ev: DomainEvent, redis: Redis, attempt: number): Promise
       return;
     case 'email.delivery.requested':
       await processEmailDelivery(ev);
+      return;
+    case 'weekly.digest.batch':
+      await processWeeklyDigestBatch(ev, { redis });
+      return;
+    case 'weekly.digest.requested':
+      await processWeeklyDigest(ev, { redis });
       return;
     default:
       return;

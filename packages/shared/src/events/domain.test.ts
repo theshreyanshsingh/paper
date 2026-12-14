@@ -34,4 +34,24 @@ describe('parseDomainEvent', () => {
       expect(r.data.r2ObjectKey).toContain('part-00000');
     }
   });
+
+  it('accepts weekly digest events without a workspace id', () => {
+    const batch = parseDomainEvent({
+      type: 'weekly.digest.batch',
+      recipients: [{ userId: 'u1', weekKey: '2026-12-19' }],
+      idempotencyKey: 'weekly-digest-batch-1',
+    });
+    expect(batch.success).toBe(true);
+    const one = parseDomainEvent({
+      type: 'weekly.digest.requested',
+      userId: 'u1',
+      weekKey: '2026-12-19',
+      idempotencyKey: 'weekly-digest-u1-2026-12-19',
+    });
+    expect(one.success).toBe(true);
+    expect(
+      parseDomainEvent({ type: 'weekly.digest.requested', userId: 'u1', weekKey: 'next week', idempotencyKey: 'k' })
+        .success
+    ).toBe(false);
+  });
 });

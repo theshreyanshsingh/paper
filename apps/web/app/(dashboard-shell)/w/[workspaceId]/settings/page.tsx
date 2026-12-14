@@ -5,10 +5,17 @@ import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { WorkspaceSettingsClient } from './workspace-settings-client';
 
-type Props = { params: Promise<{ workspaceId: string }> };
+/** Sections reachable by `?section=` (validated here: the client module's exports are client-only). */
+const LINKABLE_SECTIONS = ['recording-privacy', 'ai', 'notifications'] as const;
 
-export default async function WorkspaceSettingsPage({ params }: Props) {
+type Props = {
+  params: Promise<{ workspaceId: string }>;
+  searchParams: Promise<{ section?: string | string[] }>;
+};
+
+export default async function WorkspaceSettingsPage({ params, searchParams }: Props) {
   const { workspaceId } = await params;
+  const { section } = await searchParams;
   const session = await auth();
   const email = session?.user?.email;
   if (!session?.user?.id || !email) {
@@ -22,6 +29,8 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
       popupAiModelId: null as string | null,
       dashboardChatModelId: null as string | null,
       participantEmailsEnabled: true,
+      timezone: null as string | null,
+      weeklyDigestEnabled: true,
     })),
     fetchKnowledgeDocuments({ webUserId: session.user.id, workspaceId }).catch((error) =>
       workerStatusFromError(error) === 403 ? null : { documents: [] }
@@ -50,6 +59,9 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
       initialDashboardModelId={prefs.dashboardChatModelId}
       initialKnowledgeDocs={knowledge.documents}
       initialParticipantEmailsEnabled={prefs.participantEmailsEnabled !== false}
+      initialWeeklyDigestEnabled={prefs.weeklyDigestEnabled !== false}
+      initialTimezone={prefs.timezone ?? null}
+      initialSection={LINKABLE_SECTIONS.find((s) => s === section)}
     />
   );
 }
