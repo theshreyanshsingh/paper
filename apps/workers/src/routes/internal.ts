@@ -991,6 +991,14 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     .all<{ language_id: string }>();
   const availableTranslationLocales = (variantLocaleRows.results ?? []).map((x) => x.language_id.trim());
 
+  // Moments the recorder marked while recording (extension 1.2.0+), on the transcript timeline.
+  const momentRows = await c.env.DB.prepare(
+    'SELECT id, offset_ms, label FROM recording_moments WHERE recording_id = ?1 ORDER BY offset_ms ASC, id ASC LIMIT 500'
+  )
+    .bind(r.id)
+    .all<{ id: string; offset_ms: number; label: string | null }>();
+  const moments = (momentRows.results ?? []).map((m) => ({ id: m.id, offsetMs: m.offset_ms, label: m.label }));
+
   const variantRow = await c.env.DB
     .prepare(
       `SELECT title, summary_markdown, segments_json FROM recording_language_variants WHERE recording_id = ?1 AND language_id = ?2`
@@ -1069,6 +1077,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     participantEmails,
     uiLanguageId: r.ui_language_id,
     availableTranslationLocales,
+    moments,
     transcriptSegments: displayRows.map((s) => ({
       id: s.id,
       sequence: s.sequence,

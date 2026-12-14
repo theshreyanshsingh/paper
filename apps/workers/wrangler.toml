@@ -14,7 +14,9 @@ custom_domain = true
 
 # Recording pipeline reconciler (src/lib/recording-reconcile.ts).
 [triggers]
-crons = ["*/10 * * * *"]
+# Every minute: recordings whose recorder went quiet are transcribed within minutes. The R2
+# cleanup and weekly digest still run every 10 minutes (see `scheduled` in src/index.ts).
+crons = ["* * * * *"]
 
 [observability]
 enabled = true
@@ -50,9 +52,9 @@ bucket_name = "paper"
 PAPER_VERSION = "0.0.0"
 # Local dev override: root `.env` / `.dev.vars` — production must be your real web origin (e.g. Vercel URL).
 PAPER_APP_URL = "https://paper.nearzero.dev"
-# OpenRouter attribution (HTTP-Referer + X-Title). Local `.dev.vars` overrides from repo-root `.env`.
-OPENROUTER_HTTP_REFERER = "https://superblocks.xyz"
-OPENROUTER_X_TITLE = "Superblocks"
+# OpenRouter attribution (OPENROUTER_HTTP_REFERER, OPENROUTER_X_TITLE) is set in the deployed Worker's
+# environment (`wrangler secret put` or `deploy --secrets-file`), and locally in the repo-root `.env`.
+# Keep it out of this file: a deploy deletes vars that are not listed here, but never secrets.
 # Override via `wrangler secret` / dashboard for deployed Worker; defaults for local-only agent runs:
 OPENROUTER_CHAT_MODEL = "moonshotai/kimi-k2.6"
 # Declared here so deploy does not wipe the dashboard-only copy (Worker POSTs `{base}/enqueue`).

@@ -29,6 +29,8 @@ const startBodySchema = z.object({
 });
 
 const MAX_CAPTURE_SEC = 7 * 24 * 60 * 60;
+/** Marked moments kept per recording. */
+const MAX_RECORDING_MOMENTS = 500;
 
 const finalizeBodySchema = z.object({
   expectedParts: z.number().int().min(0).max(100_000),
@@ -43,7 +45,50 @@ const finalizeBodySchema = z.object({
    * finalizes with whatever reached R2 (a transcript with a gap beats no transcript at all).
    */
   allowPartial: z.boolean().optional(),
+  /**
+   * Sent by the recorder page as it unloads (browser quit, extension reload or update): finalize
+   * now with the parts that already arrived, so transcription starts right away. Parts still queued
+   * in the extension arrive when it runs again; each re-runs the merge.
+   */
+  interrupted: z.boolean().optional(),
+  /** Moments marked while recording (extension 1.2.0+). Stored once per id, so resending is safe. */
+  moments: z
+    .array(
+      z.object({
+        id: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+        offsetMs: z.number().int().min(0).max(MAX_CAPTURE_SEC * 1000),
+        label: z.string().max(200).optional(),
+      })
+    )
+    .max(MAX_RECORDING_MOMENTS)
+    .optional(),
 });
+
+type FinalizeMoment = NonNullable<z.infer<typeof finalizeBodySchema>['moments']>[number];
+
+/** Store marked moments; ignores ids already stored and anything past the per-recording cap. */
+async function saveRecordingMoments(
+  db: NonNullable<PaperBindings['DB']>,
+  recordingId: string,
+  moments: FinalizeMoment[] | undefined,
+  now: number
+): Promise<void> {
+  if (!moments || moments.length === 0) return;
+  const have = await db
+    .prepare('SELECT COUNT(*) AS n FROM recording_moments WHERE recording_id = ?1')
+    .bind(recordingId)
+    .first<{ n: number }>();
+  const room = MAX_RECORDING_MOMENTS - (have?.n ?? 0);
+  if (room <= 0) return;
+  const stmt = db.prepare(
+    'INSERT INTO recording_moments (recording_id, id, offset_ms, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (recording_id, id) DO NOTHING'
+  );
+  const rows = moments.slice(0, room).map((m) => {
+    const label = m.label?.trim() ? m.label.trim().slice(0, 200) : null;
+    return stmt.bind(recordingId, m.id, m.offsetMs, label, now);
+  });
+  await db.batch(rows);
+}
 
 const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
 
@@ -66,7 +111,8 @@ async function requeueMergeAfterLatePart(
   env: PaperBindings,
   workspaceId: string,
   recordingId: string,
-  r2Prefix: string
+  r2Prefix: string,
+  reason = 'late'
 ): Promise<void> {
   const rec = await env.DB.prepare('SELECT uploaded_parts, started_at, ended_at FROM recordings WHERE id = ?1')
     .bind(recordingId)
@@ -79,7 +125,7 @@ async function requeueMergeAfterLatePart(
     workspaceId,
     recordingId,
     r2Prefix,
-    idempotencyKey: `rec-tx-${recordingId}-late-${rec.uploaded_parts}`,
+    idempotencyKey: `rec-tx-${recordingId}-${reason}-${rec.uploaded_parts}-${rec.ended_at ?? 0}`,
     occurredAt: new Date().toISOString(),
     expectedParts: rec.uploaded_parts,
     ...(wall != null ? { recordingWallClockSec: wall } : {}),
@@ -99,6 +145,51 @@ async function requeueMergeAfterLatePart(
   if (!q.ok) {
     console.warn('[recordings] late-part merge enqueue failed (reconciler will retry)', recordingId, q.error);
   }
+}
+
+function validCaptureRange(a: number | undefined, b: number | undefined, now: number): a is number {
+  return (
+    typeof a === 'number' &&
+    typeof b === 'number' &&
+    b >= a &&
+    b - a <= MAX_CAPTURE_SEC &&
+    a <= now + 120 &&
+    b <= now + 300
+  );
+}
+
+/**
+ * Finalize for a recording that was already finalized without the extension: by the reconciler
+ * after the recorder went quiet, or by an interrupted finalize as the browser quit. The real
+ * capture end and the late parts arrive now: widen the stored range and re-run the merge, so the
+ * late parts keep their times instead of being clamped to the guessed end.
+ */
+async function extendFinalizedRecording(
+  env: PaperBindings,
+  workspaceId: string,
+  rec: { id: string; r2_prefix: string; uploaded_parts: number; expected_parts: number | null; ended_at: number | null },
+  body: { captureStartedAtSec?: number; captureEndedAtSec?: number },
+  now: number
+): Promise<void> {
+  if (!env.DB) return;
+  const a = body.captureStartedAtSec;
+  const b = body.captureEndedAtSec;
+  const clientOk = validCaptureRange(a, b, now);
+  const endedAt = rec.ended_at ?? 0;
+  const extendsEnd = clientOk && (b as number) > endedAt + 1;
+  const moreParts = rec.uploaded_parts > (rec.expected_parts ?? 0);
+  if (!extendsEnd && !moreParts) return;
+  await env.DB.prepare(
+    `UPDATE recordings SET
+       ended_at = MAX(COALESCE(ended_at, 0), ?1),
+       started_at = COALESCE(started_at, ?2),
+       expected_parts = MAX(COALESCE(expected_parts, 0), uploaded_parts),
+       updated_at = ?3
+     WHERE id = ?4`
+  )
+    .bind(extendsEnd ? (b as number) : endedAt, clientOk ? a : null, now, rec.id)
+    .run();
+  await requeueMergeAfterLatePart(env, workspaceId, rec.id, rec.r2_prefix, 'refinalize');
 }
 
 async function participantEmailsAllowedForUser(
@@ -289,7 +380,8 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
     .run();
   await c.env.DB.prepare(
     `UPDATE recordings SET uploaded_parts = (SELECT COUNT(*) FROM recording_parts WHERE recording_id = ?1 AND upload_status = 'uploaded'),
-     updated_at = ?2
+     updated_at = ?2,
+     client_seen_at = CASE WHEN client_seen_at IS NULL THEN NULL ELSE ?2 END
      WHERE id = ?1`
   )
     .bind(rid, now)
@@ -306,7 +398,8 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
       ? { openRouterSttModel: c.env.OPENROUTER_STT_MODEL.trim().slice(0, 160) }
       : {}),
   });
-  if (partEv.success) {
+  // Once per part: a retried PUT (response lost) must not transcribe the same audio again.
+  if (partEv.success && !existed) {
     const q = await lpushDomainEvent(c.env, partEv.data);
     if (!q.ok && q.configured) {
       // Not fatal: the merge step transcribes any part that has no STT row yet.
@@ -532,10 +625,20 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
    * auto-finalized a recording whose extension went away. Parts that arrive after finalize
    * re-trigger the merge from the part upload route. A `failed` recording is re-driven.
    */
+  const nowSec = Math.floor(Date.now() / 1000);
+  await saveRecordingMoments(c.env.DB, rid, p.data.moments, nowSec);
   if (rec.status === 'processing' || rec.status === 'ready') {
+    if (!p.data.interrupted && rec.r2_prefix) {
+      await extendFinalizedRecording(c.env, workspaceId, { ...rec, r2_prefix: rec.r2_prefix }, p.data, nowSec);
+    }
     return c.json({ ok: true, alreadyFinalized: true });
   }
-  if (rec.uploaded_parts < p.data.expectedParts && !p.data.allowPartial) {
+  if (p.data.interrupted && rec.uploaded_parts < 1) {
+    // Nothing arrived yet: the parts are still queued in the extension and come when it runs again
+    // (or the reconciler settles the row once the recorder stays quiet).
+    return c.json({ ok: true, deferred: true });
+  }
+  if (rec.uploaded_parts < p.data.expectedParts && !p.data.allowPartial && !p.data.interrupted) {
     return c.json(
       {
         error: 'Upload incomplete',
@@ -556,7 +659,11 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
    * Never trust a client count beyond what could exist: with `allowPartial` the client may claim
    * parts that never arrived, and `expected_parts` drives R2 fallback reads in jobs.
    */
-  const claimed = p.data.allowPartial ? Math.min(p.data.expectedParts, rec.uploaded_parts + 50) : p.data.expectedParts;
+  const claimed = p.data.interrupted
+    ? rec.uploaded_parts
+    : p.data.allowPartial
+      ? Math.min(p.data.expectedParts, rec.uploaded_parts + 50)
+      : p.data.expectedParts;
   const expectedParts = Math.max(
     rec.uploaded_parts,
     Math.min(claimed, maxPartIndex(rec.created_at, now) + 1)
@@ -567,13 +674,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
    * `b > a` would reject sub‑second / same-second captures after client uses second precision.
    * `b` may be at or slightly after server `now` if the device clock is ahead; cap extreme skew.
    */
-  const clientOk =
-    typeof a === 'number' &&
-    typeof b === 'number' &&
-    b >= a &&
-    b - a <= MAX_CAPTURE_SEC &&
-    a <= now + 120 &&
-    b <= now + 300;
+  const clientOk = validCaptureRange(a, b, now) && typeof b === 'number';
   const wallClockSec: number | undefined = clientOk
     ? b - a
     : rec.started_at != null && now > rec.started_at
@@ -672,6 +773,31 @@ app.post('/workspaces/:ws/recordings/:rid/abort', requireExtensionAuth, async (c
     .bind('aborted', now, rid)
     .run();
   return c.json({ ok: true });
+});
+
+/**
+ * Recorder liveness (extension 1.2.0+): every 30 s while a recording is live, paused included.
+ * Lets the reconciler finalize a recording within minutes once its browser is gone.
+ */
+app.post('/workspaces/:ws/recordings/:rid/heartbeat', requireExtensionAuth, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ error: 'D1 not bound' }, 503);
+  }
+  const ext = c.get('ext');
+  const workspaceId = c.req.param('ws');
+  const rid = c.req.param('rid');
+  const row = await c.env.DB.prepare('SELECT user_id, status FROM recordings WHERE id = ?1 AND workspace_id = ?2')
+    .bind(rid, workspaceId)
+    .first<{ user_id: string; status: string }>();
+  if (!row || row.user_id !== ext.sub) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (row.status === 'uploading') {
+    await c.env.DB.prepare("UPDATE recordings SET client_seen_at = ?1 WHERE id = ?2 AND status = 'uploading'")
+      .bind(Math.floor(Date.now() / 1000), rid)
+      .run();
+  }
+  return c.json({ ok: true, status: row.status });
 });
 
 app.get('/workspaces/:ws/recordings/:rid/status', requireExtensionAuth, async (c) => {

@@ -49,18 +49,27 @@ app.onError((err, c) => {
   return c.json({ error: 'Internal error', ...(requestId ? { requestId } : {}) }, 500);
 });
 
+/** True on the 10-minute marks (minute 0, 10, ..., 50 UTC), where the slower jobs run. */
+export function isTenMinuteTick(scheduledTimeMs: number): boolean {
+  return new Date(scheduledTimeMs).getUTCMinutes() % 10 === 0;
+}
+
 export default {
   fetch: app.fetch,
   /**
-   * Cron (see `[triggers]` in wrangler.toml): re-drive recordings stuck in uploading/processing,
-   * drain the R2 delete outbox, and enqueue weekly digests (Saturday 18:00 local per user).
+   * Cron (see `[triggers]` in wrangler.toml), every minute: re-drive recordings stuck in
+   * uploading/processing. Every 10 minutes also drain the R2 delete outbox and enqueue weekly
+   * digests (Saturday 18:00 local per user).
    */
-  async scheduled(_controller: ScheduledController, env: PaperBindings, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: PaperBindings, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       reconcileRecordings(env).catch((e) => {
         console.error('[reconcile] failed', e);
       })
     );
+    if (!isTenMinuteTick(controller.scheduledTime)) {
+      return;
+    }
     ctx.waitUntil(
       processPendingR2Deletes(env).catch((e) => {
         console.error('[r2-cleanup] failed', e);

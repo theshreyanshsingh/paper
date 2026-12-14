@@ -118,8 +118,8 @@ The Worker also needs two bindings and a schedule, all declared in `wrangler.tom
 | `OPENROUTER_TITLE_MODEL` | var | No | `openai/gpt-4o-mini` | Model for conversation titles, and for follow-up suggestions unless the next one is set. |
 | `OPENROUTER_FOLLOWUPS_MODEL` | var | No | `OPENROUTER_TITLE_MODEL`, then `openai/gpt-4o-mini` | Model for suggested follow-up questions. |
 | `OPENROUTER_STT_MODEL` | var | No | `google/gemini-3.1-flash-lite` | Speech-to-text model; the Worker passes it along with transcription jobs. |
-| `OPENROUTER_HTTP_REFERER` | var | No | `OPENROUTER_APP_URL`, then `PAPER_APP_URL` | Site shown for your calls in OpenRouter's statistics. |
-| `OPENROUTER_X_TITLE` | var | No | `Paper` | App name shown for your calls in OpenRouter's statistics. |
+| `OPENROUTER_HTTP_REFERER` | secret | No | `OPENROUTER_APP_URL`, then `PAPER_APP_URL` | Site shown for your calls in OpenRouter's statistics. Keep it out of `wrangler.toml`: a deploy deletes vars that aren't listed there, but never secrets. |
+| `OPENROUTER_X_TITLE` | secret | No | `Paper` | App name shown for your calls in OpenRouter's statistics. Set like the referer. |
 | `OPENROUTER_APP_URL` | var | No | | Fallback for `OPENROUTER_HTTP_REFERER`. |
 | `TAVILY_API_KEY` | secret | No | | Lets Ask Paper search the web when someone turns on deep research. Without it, web search answers "not configured". |
 | `PAPER_VERSION` | var | No | | Version shown by `/healthz`. |
@@ -133,8 +133,6 @@ Example `[vars]` in `apps/workers/wrangler.toml`. These values are public, so th
 PAPER_VERSION = "1.1.0"
 PAPER_APP_URL = "https://paper.example.com"
 PAPER_ENQUEUE_BASE_URL = "https://jobs.paper.example.com"
-OPENROUTER_HTTP_REFERER = "https://paper.example.com"
-OPENROUTER_X_TITLE = "Paper"
 OPENROUTER_CHAT_MODEL = "moonshotai/kimi-k2.6"
 # Paper Cloud only, after PAPER_BYOK_ENCRYPTION_KEY and Stripe are set:
 # PAPER_BILLING_REQUIRED = "true"
@@ -152,6 +150,9 @@ npx wrangler secret put EMAIL_FROM
 openssl rand -base64 32 | npx wrangler secret put PAPER_BYOK_ENCRYPTION_KEY
 # Optional
 npx wrangler secret put TAVILY_API_KEY
+# Optional OpenRouter attribution (app name and site in OpenRouter's statistics)
+npx wrangler secret put OPENROUTER_X_TITLE
+npx wrangler secret put OPENROUTER_HTTP_REFERER
 ```
 
 `npx wrangler secret list` shows which secrets are set (names only). Secrets take effect at once; a change to `[vars]` needs `bun run deploy`.

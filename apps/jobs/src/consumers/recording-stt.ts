@@ -325,6 +325,13 @@ export function segmentsFromPartStt(
   const slice = RECORDING_TIMESLICE_MS;
   const sorted = [...parts].sort((a, b) => a.partIndex - b.partIndex);
   const out: SttSegment[] = [];
+  // The wall clock only trims times past the end of the last part. One shorter than where the last
+  // part starts is a guess (the recorder went quiet and came back later with more parts): ignore it
+  // instead of stamping every late part with the same time.
+  const lastStartMs = sorted.length > 0 ? sorted[sorted.length - 1]!.partIndex * slice : 0;
+  if (wallClockMs != null && wallClockMs < lastStartMs) {
+    wallClockMs = undefined;
+  }
   for (const p of sorted) {
     const startMs = p.partIndex * slice;
     const timed = parseTimedPartSttText(p.text);

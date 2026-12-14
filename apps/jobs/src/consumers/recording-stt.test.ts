@@ -17,6 +17,24 @@ describe('segmentsFromPartStt', () => {
     expect(segs.some((s) => s.text.includes('timed_segments_v1'))).toBe(false);
   });
 
+  it('ignores a guessed wall clock shorter than the parts, so late parts keep their times', () => {
+    const parts = [0, 1, 2, 3].map((i) => ({
+      partIndex: i,
+      text: serializeTimedPartStt([{ startSec: 2, endSec: 4, text: `part ${i}` }]),
+    }));
+    const segs = segmentsFromPartStt(parts, 30_000); // reconciler guessed 30 s; parts reach 64 s
+    expect(segs.map((s) => s.startMs)).toEqual([2_000, 22_000, 42_000, 62_000]);
+  });
+
+  it('still trims times past the real end of the last part', () => {
+    const segs = segmentsFromPartStt(
+      [{ partIndex: 1, text: serializeTimedPartStt([{ startSec: 5, endSec: 19, text: 'tail' }]) }],
+      30_000
+    );
+    expect(segs[0]!.startMs).toBe(25_000);
+    expect(segs[0]!.endMs).toBe(30_000);
+  });
+
   it('caps segment text at the Worker limit (64 000 chars)', () => {
     const huge = 'la '.repeat(30_000); // 90 000 chars, e.g. a model repetition loop
     const segs = segmentsFromPartStt(
