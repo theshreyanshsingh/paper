@@ -1,4 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+
+// These tests cover the graph, not vector search: with no OpenRouter key the search tool returns no
+// hits. Without this, a DATABASE_URL (CI's Postgres) makes it ask the Worker for the workspace key,
+// and CI has no Worker.
+vi.mock('../../lib/openrouter-key', () => ({ resolveOpenRouterCredential: async () => null }));
 import { runMeetingGraphOnce } from './create-graph';
 
 describe('createMeetingGraph', () => {
