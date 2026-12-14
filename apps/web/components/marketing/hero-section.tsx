@@ -42,7 +42,7 @@ export function HeroSection() {
           >
             New: recordings survive crashes and dropped Wi‑Fi <span aria-hidden>→</span>
           </a>
-          <h1 className="mt-6 font-sans text-balance text-4xl font-semibold leading-[1.06] tracking-tight text-neutral-900 sm:text-5xl md:text-6xl">
+          <h1 className="mt-6 font-sans text-balance text-3xl font-semibold leading-[1.08] tracking-tight text-neutral-900 sm:text-[2.5rem] md:text-[3.125rem]">
             Be in the meeting.{' '}
             <span className="whitespace-nowrap">
               Paper{' '}

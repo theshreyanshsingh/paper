@@ -93,7 +93,7 @@ export function PricingPlans() {
             <DoodleIcon name="folder" className={`${mktIconWiggle} h-10 w-10 shrink-0 text-neutral-900`} />
           </div>
           <p className="mt-6 flex items-baseline gap-2">
-            <span className="relative inline-block font-sans text-5xl font-semibold tracking-tight text-neutral-900">
+            <span className="relative inline-block font-sans text-[2.5rem] font-semibold tracking-tight text-neutral-900">
               Free
               <ScribbleUnderline className="scribble-in pointer-events-none absolute -bottom-2 left-0 h-3 w-full text-neutral-900" />
             </span>
@@ -126,7 +126,7 @@ export function PricingPlans() {
             <DoodleIcon name="saved" className={`${mktIconWiggle} h-10 w-10 shrink-0 text-neutral-900`} />
           </div>
           <p className="mt-6 flex items-baseline gap-2" aria-live="polite">
-            <span className="font-sans text-5xl font-semibold tracking-tight text-neutral-900">
+            <span className="font-sans text-[2.5rem] font-semibold tracking-tight text-neutral-900">
               ${yearly ? cloudYearlyPerMonth : cloudPrice.monthly}
             </span>
             <span className="font-sans text-sm text-neutral-600">per workspace / month</span>

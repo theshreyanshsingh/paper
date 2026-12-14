@@ -14,7 +14,7 @@ export const mktSerifTitle = 'font-sans font-semibold tracking-tight text-neutra
 
 /** Large two-tone section heading (second line muted), used across the landing page. */
 export const mktSectionTitle =
-  'font-sans text-3xl font-semibold leading-[1.1] tracking-tight text-neutral-900 sm:text-4xl md:text-[2.75rem]';
+  'font-sans text-2xl font-semibold leading-[1.15] tracking-tight text-neutral-900 sm:text-3xl md:text-[2.125rem]';
 
 /** Default marketing CTA: border button, no accent color. */
 export const mktButton =

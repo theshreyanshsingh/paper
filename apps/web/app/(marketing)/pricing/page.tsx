@@ -53,7 +53,7 @@ export default function PricingPage() {
       <section className={`${mktWide} pb-16 pt-14 sm:pt-20`}>
         <div className="mx-auto max-w-2xl text-center">
           <p className={mktKickerPill}>Pricing</p>
-          <h1 className="font-sans text-balance text-4xl font-semibold leading-[1.2] tracking-tight text-neutral-900 sm:text-5xl sm:leading-[1.06]">
+          <h1 className="font-sans text-balance text-3xl font-semibold leading-[1.2] tracking-tight text-neutral-900 sm:text-[2.5rem] sm:leading-[1.08]">
             One plan with{' '}
             <span className="relative mx-3 inline-block whitespace-nowrap">
               everything.

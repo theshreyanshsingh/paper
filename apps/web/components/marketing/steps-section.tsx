@@ -49,7 +49,7 @@ export function StepsSection() {
                     className={`${mktIconWiggle} h-12 w-12 text-neutral-900`}
                   />
                   <span
-                    className="font-sans text-4xl font-semibold leading-none text-neutral-200"
+                    className="font-sans text-3xl font-semibold leading-none text-neutral-200"
                     aria-hidden
                   >
                     {s.n}
