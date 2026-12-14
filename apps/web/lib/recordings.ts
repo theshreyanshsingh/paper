@@ -41,6 +41,11 @@ export type RecordingLookup = Omit<
   r2Prefix: string | null;
   /** False when the viewer is a workspace member but not the recorder (read-only). */
   canMutateRecording: boolean;
+  /**
+   * False when the recording was shared with the viewer from a workspace they aren't a member of
+   * (Ask Paper then asks about it from the viewer's own workspace). Absent from older Workers.
+   */
+  viewerIsWorkspaceMember?: boolean;
   recordedByName: string | null;
   recordedByEmail: string | null;
   /** Set when merge failed in the worker (ops/debug). */

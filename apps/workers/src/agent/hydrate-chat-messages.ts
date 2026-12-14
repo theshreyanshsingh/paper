@@ -3,6 +3,7 @@ import type { PaperBindings } from '../types';
 import { MAX_TOOL_OUTPUT_CHARS } from './context';
 import { fetchRecordingTranscriptForAgent } from './recording-queries';
 import { bytesToModelParts } from './attachment-text';
+import { loadThreadRecordingForViewer, recordingDisplayTitle } from './thread-recordings';
 import { mimeBase, AGENT_ATTACHMENT_MAX_BYTES } from './attachment-allowlist';
 import {
   HISTORY_ROW_LIMIT,
@@ -17,7 +18,8 @@ const MAX_ATTACHMENT_READ_BYTES = AGENT_ATTACHMENT_MAX_BYTES;
 /**
  * Context budget for replayed history. Meetings and file attachments are expanded in full only for
  * the newest user turns; older turns get one-line placeholders (the model can re-read a meeting
- * with the recording tools). Replayed tool output is capped in total, oldest dropped first.
+ * with the recording tools; meetings shared from another workspace are the exception, see
+ * `recordingBlocksForModel`). Replayed tool output is capped in total, oldest dropped first.
  */
 const FULL_CONTEXT_RECENT_USER_TURNS = 2;
 const MAX_REPLAYED_TOOL_OUTPUT_CHARS = 96_000;
@@ -29,28 +31,12 @@ function utcDay(sec: number | null | undefined): string | null {
 }
 
 /** Short stand-in for a meeting attached in an older turn (title + how to re-read it). */
-async function recordingPlaceholderForModel(
-  db: PaperBindings['DB'],
-  workspaceId: string,
-  recordingIds: string[]
-): Promise<string> {
-  const lines: string[] = [];
-  for (const rid of recordingIds) {
-    const id = rid.trim();
-    if (!id) continue;
-    const row = await db
-      .prepare(`SELECT title, started_at, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-      .bind(id, workspaceId)
-      .first<{ title: string | null; started_at: number | null; created_at: number | null }>();
-    const title = typeof row?.title === 'string' && row.title.trim() ? row.title.trim() : 'Untitled meeting';
-    const day = utcDay(row?.started_at ?? row?.created_at);
-    lines.push(
-      `--- Attached Paper meeting: "${title}"${day ? ` (${day})` : ''} ---\n` +
-        `[Transcript omitted from this older message to save context. Unless a later message includes it, ` +
-        `re-read it with paper_list_recordings_for_date${day ? ` (date "${day}")` : ''} and paper_get_recording_transcript.]`
-    );
-  }
-  return lines.join('\n\n');
+function recordingPlaceholderBlock(title: string, day: string | null): string {
+  return (
+    `--- Attached Paper meeting: "${title}"${day ? ` (${day})` : ''} ---\n` +
+    `[Transcript omitted from this older message to save context. Unless a later message includes it, ` +
+    `re-read it with paper_list_recordings_for_date${day ? ` (date "${day}")` : ''} and paper_get_recording_transcript.]`
+  );
 }
 
 /** Replace the oldest replayed tool outputs once their total exceeds the budget. */
@@ -67,25 +53,38 @@ function capReplayedToolOutput(messages: Array<Record<string, unknown>>): void {
   }
 }
 
-async function recordingContextPrefixForModel(
+/**
+ * Meeting blocks prepended to a user turn that attached recordings. Recent turns get the transcript
+ * (and stored summary); older turns get a placeholder the model can follow with the recording tools.
+ * A meeting shared with the user from another workspace is always given in full: those tools only
+ * see the thread's own workspace, so the attaching message is the model's only way to read it.
+ */
+async function recordingBlocksForModel(
   db: PaperBindings['DB'],
-  workspaceId: string,
+  threadWorkspaceId: string,
   viewerD1UserId: string,
-  recordingIds: string[]
+  recordingIds: string[],
+  fullContext: boolean
 ): Promise<string> {
   const blocks: string[] = [];
   for (const rid of recordingIds) {
     const id = rid.trim();
     if (!id) continue;
-    const titleRow = await db
-      .prepare(`SELECT title FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-      .bind(id, workspaceId)
-      .first<{ title: string | null }>();
-    const title =
-      typeof titleRow?.title === 'string' && titleRow.title.trim()
-        ? titleRow.title.trim()
-        : 'Untitled meeting';
-    const tr = await fetchRecordingTranscriptForAgent(db, workspaceId, viewerD1UserId, id);
+    const rec = await loadThreadRecordingForViewer(db, viewerD1UserId, id);
+    if (!rec) {
+      blocks.push(
+        `--- Attached Paper meeting (no longer available) ---\n` +
+          `[This meeting was deleted or is no longer shared with the user.]`
+      );
+      continue;
+    }
+    const title = recordingDisplayTitle(rec, 'Untitled meeting');
+    const sharedFromOtherWorkspace = rec.workspaceId !== threadWorkspaceId;
+    if (!fullContext && !sharedFromOtherWorkspace) {
+      blocks.push(recordingPlaceholderBlock(title, utcDay(rec.startedAt ?? rec.createdAt)));
+      continue;
+    }
+    const tr = await fetchRecordingTranscriptForAgent(db, rec.workspaceId, viewerD1UserId, id);
     const body = tr.ok
       ? tr.text.length > MAX_TOOL_OUTPUT_CHARS
         ? `${tr.text.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n…[truncated]`
@@ -109,6 +108,7 @@ async function recordingContextPrefixForModel(
 export async function buildThreadMeetingScopeSupplement(
   db: PaperBindings['DB'],
   workspaceId: string,
+  viewerD1UserId: string,
   threadId: string
 ): Promise<string> {
   const rows = await db
@@ -136,23 +136,26 @@ export async function buildThreadMeetingScopeSupplement(
   if (idSet.size === 0) return '';
 
   const titles: string[] = [];
+  const sharedTitles: string[] = [];
   for (const id of idSet) {
-    const row = await db
-      .prepare(`SELECT title FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-      .bind(id, workspaceId)
-      .first<{ title: string | null }>();
-    const t =
-      typeof row?.title === 'string' && row.title.trim() ? row.title.trim() : 'Untitled meeting';
+    const rec = await loadThreadRecordingForViewer(db, viewerD1UserId, id);
+    if (!rec) continue;
+    const t = recordingDisplayTitle(rec, 'Untitled meeting');
     titles.push(t);
+    if (rec.workspaceId !== workspaceId) sharedTitles.push(t);
   }
   if (!titles.length) return '';
 
   const list = titles.map((t) => `«${t}»`).join('; ');
+  const sharedNote = sharedTitles.length
+    ? `Meetings shared with the user from another workspace (${sharedTitles.map((t) => `«${t}»`).join('; ')}) are always given in full in the user message that attached them; the recording tools cannot list or read them. `
+    : '';
   return (
     `## Thread-scoped meetings (keep in mind)\n` +
     `Earlier user turns in this conversation contain blocks starting \`--- Attached Paper meeting:\` for: ${list}. ` +
     `For meetings attached in the most recent user turns, the transcript and any stored notes are in those **user** messages—re-read them before asking for clarification. ` +
     `Older turns carry a short placeholder with the meeting's UTC date instead; to re-read such a meeting, call paper_list_recordings_for_date with that date, then paper_get_recording_transcript. ` +
+    sharedNote +
     `Do **not** ask users for UTC dates or calendar days just to locate these meetings.`
   );
 }
@@ -189,12 +192,10 @@ export async function loadOpenAiMessagesForModel(
       const recordingIds = Array.isArray(rawRec)
         ? (rawRec as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
         : [];
-      let prefix = '';
-      if (recordingIds.length > 0) {
-        prefix = fullContext
-          ? await recordingContextPrefixForModel(db, workspaceId, viewerD1UserId, recordingIds)
-          : await recordingPlaceholderForModel(db, workspaceId, recordingIds);
-      }
+      const prefix =
+        recordingIds.length > 0
+          ? await recordingBlocksForModel(db, workspaceId, viewerD1UserId, recordingIds, fullContext)
+          : '';
       const combinedText = [prefix, text].filter((s) => s.trim().length > 0).join('\n\n');
 
       const rawAtt = j.attachments;

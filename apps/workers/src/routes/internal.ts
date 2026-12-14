@@ -34,6 +34,7 @@ import {
 import { chainLazyReadableByteStreams } from '../lib/r2-stream-chain';
 import { isStreamSentinelKey } from '../lib/recording-merge';
 import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
+import { isWorkspaceMember } from '../agent/thread-recordings';
 import { isKnownMeetingLanguageId, meetingLanguageLabel } from '../lib/meeting-language-labels';
 import { translateRecordingLocale, type CanonicalSegment } from '../lib/openrouter-translate-recording';
 import type { PaperBindings } from '../types';
@@ -938,6 +939,11 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     return c.json({ error: 'Not found' }, 404);
   }
   const canMutateRecording = r.user_id === map.d1_user_id;
+  /**
+   * False when the recording was shared with the viewer from a workspace they aren't in. Ask Paper
+   * then asks about it from a thread in the viewer's own workspace (see agent `checkRecordingAttachable`).
+   */
+  const viewerIsWorkspaceMember = await isWorkspaceMember(c.env.DB, b.workspaceId, map.d1_user_id);
   const participantRows = await c.env.DB.prepare(
     `SELECT email FROM recording_participant_invites WHERE recording_id = ?1 ORDER BY created_at ASC`
   )
@@ -1027,6 +1033,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     mergeError: r.merge_error,
     updatedAt: r.updated_at,
     canMutateRecording,
+    viewerIsWorkspaceMember,
     recordedByName: r.owner_name,
     recordedByEmail: r.owner_email,
     participantEmails,

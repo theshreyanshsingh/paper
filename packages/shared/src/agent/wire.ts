@@ -127,7 +127,8 @@ export type AgentSeedBranchTurn = z.infer<typeof agentSeedBranchTurnSchema>;
 
 export const agentListThreadsQuerySchema = z.object({
   webUserId: z.string().min(1),
-  workspaceId: z.string().min(1),
+  /** Only this workspace's threads; omit to list across every workspace the user is a member of. */
+  workspaceId: z.string().min(1).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 

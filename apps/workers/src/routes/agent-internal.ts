@@ -39,30 +39,38 @@ import { resolveOpenRouterChatModel } from '../agent/chat-model';
 import { fetchStreamEventsSince } from '../agent/recovery/replay';
 import { AGENT_ATTACHMENT_MAX_BYTES, isAllowedAgentAttachment, mimeBase } from '../agent/attachment-allowlist';
 import { putR2Object, hasWritableR2Storage } from '../lib/r2-put';
-import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
+import { checkRecordingAttachable } from '../agent/thread-recordings';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
+
+async function resolveWebUser(
+  db: D1Database,
+  webUserId: string
+): Promise<{ ok: true; d1UserId: string } | { ok: false; msg: string }> {
+  const mapped = await db
+    .prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
+    .bind(webUserId)
+    .first<{ d1_user_id: string }>();
+  return mapped ? { ok: true, d1UserId: mapped.d1_user_id } : { ok: false, msg: 'Unknown web user' };
+}
 
 async function resolveWebUserWorkspace(
   db: D1Database,
   webUserId: string,
   workspaceId: string
 ): Promise<{ ok: true; d1UserId: string } | { ok: false; msg: string }> {
-  const mapped = await db
-    .prepare('SELECT d1_user_id FROM web_user_map WHERE web_user_id = ?1')
-    .bind(webUserId)
-    .first<{ d1_user_id: string }>();
-  if (!mapped) {
-    return { ok: false, msg: 'Unknown web user' };
+  const mapped = await resolveWebUser(db, webUserId);
+  if (!mapped.ok) {
+    return mapped;
   }
   const mem = await db
     .prepare('SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 LIMIT 1')
-    .bind(workspaceId, mapped.d1_user_id)
+    .bind(workspaceId, mapped.d1UserId)
     .first<{ ok: number }>();
   if (!mem) {
     return { ok: false, msg: 'Not a workspace member' };
   }
-  return { ok: true, d1UserId: mapped.d1_user_id };
+  return { ok: true, d1UserId: mapped.d1UserId };
 }
 
 function sseJsonLine(threadId: string, seq: number, event: AgentWirePayload): string {
@@ -206,35 +214,48 @@ app.post('/threads', requireInternal, async (c) => {
   });
 });
 
+/**
+ * The user's own top-level threads, newest first, each with the `workspaceId` it lives in. Without
+ * `workspaceId` this spans every workspace the user is still a member of; with it, just that one.
+ */
 app.get('/threads', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
   }
   const p = agentListThreadsQuerySchema.safeParse({
     webUserId: c.req.query('webUserId'),
-    workspaceId: c.req.query('workspaceId'),
+    workspaceId: c.req.query('workspaceId') || undefined,
     limit: c.req.query('limit'),
   });
   if (!p.success) {
     return c.json({ error: p.error.flatten() }, 400);
   }
   const b = p.data;
-  const resolved = await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId);
+  const resolved = b.workspaceId
+    ? await resolveWebUserWorkspace(c.env.DB, b.webUserId, b.workspaceId)
+    : await resolveWebUser(c.env.DB, b.webUserId);
   if (!resolved.ok) {
     return c.json({ error: resolved.msg }, 403);
   }
   const lim = b.limit ?? 50;
+  /** Threads in a workspace the user has left stay hidden: every thread route checks membership. */
   const rows = await c.env.DB
     .prepare(
-      `SELECT id, title, status, continuation_revision, created_at, updated_at
-       FROM agent_threads
-       WHERE workspace_id = ?1 AND created_by_user_id = ?2 AND parent_thread_id IS NULL
-       ORDER BY updated_at DESC
+      `SELECT t.id, t.workspace_id AS workspaceId, t.title, t.status, t.continuation_revision,
+              t.created_at, t.updated_at
+       FROM agent_threads t
+       WHERE t.created_by_user_id = ?1 AND t.parent_thread_id IS NULL
+         AND (?2 IS NULL OR t.workspace_id = ?2)
+         AND EXISTS (
+           SELECT 1 FROM workspace_members m WHERE m.workspace_id = t.workspace_id AND m.user_id = ?1
+         )
+       ORDER BY t.updated_at DESC
        LIMIT ?3`
     )
-    .bind(b.workspaceId, resolved.d1UserId, lim)
+    .bind(resolved.d1UserId, b.workspaceId ?? null, lim)
     .all<{
       id: string;
+      workspaceId: string;
       title: string | null;
       status: string;
       continuation_revision: number;
@@ -304,24 +325,9 @@ app.post('/threads/seed-branch', requireInternal, async (c) => {
       if (t.role === 'user') {
         const recordingIds =
           t.recordings?.map((r) => r.id.trim()).filter((id) => id.length > 0) ?? [];
-        if (recordingIds.length) {
-          for (const rid of recordingIds) {
-            const rec = await c.env.DB
-              .prepare(`SELECT user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-              .bind(rid, b.workspaceId)
-              .first<{ user_id: string }>();
-            if (!rec) {
-              throw new Error('Recording not found');
-            }
-            const accessOk = await viewerCanAccessWorkspaceRecording(
-              c.env.DB,
-              b.workspaceId,
-              rid,
-              rec.user_id,
-              resolved.d1UserId
-            );
-            if (!accessOk) throw new Error('Recording not accessible');
-          }
+        for (const rid of recordingIds) {
+          const attach = await checkRecordingAttachable(c.env.DB, b.workspaceId, resolved.d1UserId, rid);
+          if (!attach.ok) throw new Error(attach.error);
         }
         await insertUserMessage(
           c.env.DB,
@@ -581,25 +587,13 @@ app.post('/threads/:tid/messages', requireInternal, async (c) => {
       }
     }
   }
-  if (b.recordingIds?.length && c.env.DB) {
-    for (const rid of b.recordingIds) {
-      const id = rid.trim();
-      const rec = await c.env.DB
-        .prepare(`SELECT user_id FROM recordings WHERE id = ?1 AND workspace_id = ?2`)
-        .bind(id, b.workspaceId)
-        .first<{ user_id: string }>();
-      if (!rec) {
-        return c.json({ error: 'Recording not found' }, 400);
-      }
-      const ok = await viewerCanAccessWorkspaceRecording(
-        c.env.DB,
-        b.workspaceId,
-        id,
-        rec.user_id,
-        resolved.d1UserId
-      );
-      if (!ok) return c.json({ error: 'Recording not accessible' }, 403);
-    }
+  /**
+   * A recording from the thread's workspace, or (narrowly) one shared with the viewer from a
+   * workspace they aren't in, attached to a thread in their own workspace. See `decideRecordingAttach`.
+   */
+  for (const rid of b.recordingIds ?? []) {
+    const attach = await checkRecordingAttachable(c.env.DB, b.workspaceId, resolved.d1UserId, rid.trim());
+    if (!attach.ok) return c.json({ error: attach.error }, attach.status);
   }
   return pipeAgentTurnToSse(c, {
     workspaceId: b.workspaceId,
@@ -615,7 +609,10 @@ app.post('/threads/:tid/messages', requireInternal, async (c) => {
   });
 });
 
-/** Persisted user + assistant turns for dashboard transcript replay. */
+/**
+ * Persisted user + assistant turns for dashboard transcript replay, plus the thread's run `status`
+ * (`running` while an answer is still being generated) so the dashboard can poll an open thread.
+ */
 app.get('/threads/:tid/messages', requireInternal, async (c) => {
   if (!c.env.DB) {
     return c.json({ error: 'D1 not bound' }, 503);
@@ -634,13 +631,13 @@ app.get('/threads/:tid/messages', requireInternal, async (c) => {
   if (!row) {
     return c.json({ error: 'Thread not found' }, 404);
   }
-  const turns = await loadUiChatTurns(c.env.DB, threadId, workspaceId, resolved.d1UserId);
+  const turns = await loadUiChatTurns(c.env.DB, threadId, resolved.d1UserId);
   const byAnchor = await loadBranchChildThreadsByAnchor(c.env.DB, threadId);
   const messages = turns.map((t) => {
     const ids = t.role === 'assistant' ? byAnchor.get(t.id) : undefined;
     return ids?.length ? { ...t, branchedIntoThreadIds: ids } : t;
   });
-  return c.json({ messages });
+  return c.json({ messages, status: row.status });
 });
 
 app.patch('/threads/:tid', requireInternal, async (c) => {

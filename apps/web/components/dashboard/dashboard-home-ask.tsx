@@ -27,6 +27,7 @@ import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAgentThreads } from '@/components/dashboard/agent-threads-context';
+import { dashboardThreadHref } from '@/components/dashboard/agent-thread-href';
 import { AgentChatMarkdown } from '@/components/dashboard/agent-chat-markdown';
 import { AgentChatSourcesRow } from '@/components/dashboard/agent-sources-row';
 import {
@@ -62,16 +63,6 @@ const THREAD_RUNNING_POLL_MS = 3000;
 const THREAD_RUNNING_POLL_MAX_MS = 10 * 60 * 1000;
 const THREAD_BUSY_MESSAGE =
   'Paper is still answering in this conversation. Wait for that reply to finish, then send again.';
-
-/**
- * Dashboard URL for a thread. `ws` carries the thread's own workspace when it isn't the personal
- * one (e.g. a chat about a team recording), so reloads and follow-ups keep using it.
- */
-function dashboardThreadHref(threadId: string, workspaceId?: string | null): string {
-  const q = new URLSearchParams({ thread: threadId });
-  if (workspaceId) q.set('ws', workspaceId);
-  return `/dashboard?${q.toString()}`;
-}
 
 function withWorkspaceQuery(path: string, workspaceId?: string | null): string {
   return workspaceId ? `${path}?workspaceId=${encodeURIComponent(workspaceId)}` : path;
@@ -1818,9 +1809,15 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [pendingRecording, setPendingRecording] = useState<{
+    /** The recording's own workspace. */
     workspaceId: string;
     recordingId: string;
     title: string;
+    /**
+     * Workspace a chat about it lives in: the recording's, or null (the personal workspace) when it
+     * was shared with the user from a workspace they aren't a member of.
+     */
+    threadWorkspaceId: string | null;
   } | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
   /** Index 0 for SSR + hydration (no mismatch); a random line is picked once mounted. */
@@ -1873,7 +1870,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
 
   const attachA = useToolbarIcon();
   const sendA = useAnimation();
-  const { workspaceId: threadsWorkspaceId, refreshThreads, patchThreadTitle } = useAgentThreads();
+  const { homeWorkspaceId, refreshThreads, patchThreadTitle } = useAgentThreads();
 
   /** Stop updating from an in-flight stream once the chat unmounts (the Worker keeps answering). */
   useEffect(() => () => abandonAgentConversation(), [abandonAgentConversation]);
@@ -2207,10 +2204,15 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
           typeof raw === 'object' &&
           !('error' in raw && (raw as { error?: unknown }).error)
         ) {
-          const j = raw as { title?: string | null };
+          const j = raw as { title?: string | null; viewerIsWorkspaceMember?: boolean };
           const title =
             typeof j.title === 'string' && j.title.trim() ? j.title.trim() : 'Recording';
-          setPendingRecording({ workspaceId: ws, recordingId: rid, title });
+          setPendingRecording({
+            workspaceId: ws,
+            recordingId: rid,
+            title,
+            threadWorkspaceId: j.viewerIsWorkspaceMember === false ? null : ws,
+          });
         }
       } catch {
         /* ignore */
@@ -2532,11 +2534,11 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
       }
     }
 
-    // A thread lives in one workspace; a recording from another can only start a new chat.
+    // A thread lives in one workspace; a recording whose chats live in another can only start a new chat.
     if (
       threadId &&
       pendingRecording &&
-      pendingRecording.workspaceId !== (threadWorkspaceId ?? threadsWorkspaceId)
+      (pendingRecording.threadWorkspaceId ?? homeWorkspaceId) !== (threadWorkspaceId ?? homeWorkspaceId)
     ) {
       setAgentError('This recording is from another workspace. Start a new chat to ask about it.');
       return;
@@ -2575,9 +2577,11 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         pendingRecording != null ? [pendingRecording.recordingId] : undefined;
       /**
        * The thread's workspace: an attached (team) recording's for a new chat, else the workspace the
-       * thread already lives in. Undefined = the personal workspace (route default).
+       * thread already lives in. Undefined = the personal workspace (route default), which is also
+       * where a recording shared from a workspace the user isn't in is asked about.
        */
-      const workspaceIdForBody = pendingRecording?.workspaceId ?? threadWorkspaceId ?? undefined;
+      const workspaceIdForBody =
+        (pendingRecording ? pendingRecording.threadWorkspaceId : threadWorkspaceId) ?? undefined;
 
       setConversationActive(true);
       setAgentError(null);
@@ -2733,7 +2737,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
           if (kind === 'thread_title') {
             const title = typeof ev.title === 'string' ? ev.title.trim() : '';
             const tid = typeof parsed.threadId === 'string' ? parsed.threadId.trim() : '';
-            if (title && tid) patchThreadTitle(tid, title);
+            if (title && tid) patchThreadTitle(tid, title, workspaceIdForBody);
           }
 
           if (kind === 'assistant_delta') {
@@ -2816,7 +2820,7 @@ export function DashboardHomeAsk({ greetingName }: { greetingName: string | null
         void refreshThreads();
       }, 2800);
     }
-  }, [agentBusy, attachments, deepResearch, draft, historyLoading, patchThreadTitle, pendingRecording, refreshThreads, router, threadId, threadRunning, threadWorkspaceId, threadsWorkspaceId]);
+  }, [agentBusy, attachments, deepResearch, draft, historyLoading, patchThreadTitle, pendingRecording, refreshThreads, router, threadId, threadRunning, threadWorkspaceId, homeWorkspaceId]);
 
   const handleComposerKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
