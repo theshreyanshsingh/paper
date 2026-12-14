@@ -1,3 +1,5 @@
+import type { Source } from '@/lib/compare';
+
 /**
  * Blog articles. Plain data rendered by `app/(marketing)/blog/[slug]`. Claims about other products
  * must match `lib/compare.ts` (same sources, same check date); claims about Paper must match what
@@ -21,6 +23,8 @@ export type BlogPost = {
   body: BlogBlock[];
   /** Compare pages to link at the end (`lib/compare.ts` slugs). */
   related?: string[];
+  /** Pages the article's facts about other products come from, checked on `date`. */
+  sources?: Source[];
 };
 
 export const blogPosts: BlogPost[] = [
@@ -35,7 +39,7 @@ export const blogPosts: BlogPost[] = [
     body: [
       {
         kind: 'p',
-        text: 'Most AI note-takers work by sending a bot into your meeting. It shows up in the participant list, everyone sees it, and somebody usually asks who invited it. If you only want notes from a call you are already in, you can record the tab you are using instead.',
+        text: 'Many AI note-takers send a bot into your meeting. It shows up in the participant list, and somebody usually asks who invited it. If you only want notes from a call you are already in, you can record the tab you are using instead.',
       },
       { kind: 'h2', text: 'What you need' },
       {
@@ -260,6 +264,225 @@ export const blogPosts: BlogPost[] = [
         kind: 'note',
         text: 'This article is a plain-language summary, not legal advice. The license text on GitHub is what counts.',
       },
+    ],
+  },
+  {
+    slug: 'otter-ai-alternatives',
+    title: 'Otter.ai alternatives: how the popular note-takers compare',
+    description:
+      'Looking for an Otter.ai alternative? How Fireflies, Fathom, Granola and Paper record, what they cost, and who each one suits.',
+    date: '2026-12-15',
+    readMinutes: 6,
+    related: ['otter', 'fireflies', 'fathom', 'granola'],
+    body: [
+      {
+        kind: 'p',
+        text: 'Otter.ai is one of the best-known AI note-takers. Its Pro plan is $8.33 per user a month billed yearly, and it can record with a bot, a desktop app or a Chrome extension. If you are looking elsewhere, it is usually for one of three reasons: the price grows with every person, you would rather not have a bot in the call, or you want more control over your data.',
+      },
+      { kind: 'h2', text: 'What to compare' },
+      {
+        kind: 'list',
+        items: [
+          'How it records: a bot that joins the call, a desktop app, or a browser extension.',
+          'What it keeps: some tools save the recording, some only keep the transcript.',
+          'How you pay: per person, or one price for the team.',
+          'Who runs it: a hosted service only, or software you can host yourself.',
+        ],
+      },
+      { kind: 'h2', text: 'Fireflies.ai' },
+      {
+        kind: 'p',
+        text: 'Fireflies records with a bot on Zoom, Meet and Teams, with a desktop app, or with a Chrome extension for Google Meet. Video needs the bot. Pro is $10 per seat a month billed yearly, and it has a free plan. It suits teams that want a bot to attend for them and compliance paperwork such as SOC 2 Type II.',
+      },
+      { kind: 'h2', text: 'Fathom' },
+      {
+        kind: 'p',
+        text: 'Fathom’s free plan includes unlimited recordings and transcripts. It records with a bot, or without one through a Mac desktop app that is still in beta. Team is $15 per user a month billed yearly, with a two-user minimum. It suits people who want a strong free plan and video clips.',
+      },
+      { kind: 'h2', text: 'Granola' },
+      {
+        kind: 'p',
+        text: 'Granola is a desktop app that transcribes your computer’s audio in real time, with no bot. It keeps no audio or video. Business is $14 per user a month. It suits people who take calls in desktop apps and like writing notes during the call.',
+      },
+      { kind: 'h2', text: 'Paper' },
+      {
+        kind: 'p',
+        text: 'Paper records Meet, Teams and Zoom from your Chrome tab, so no bot joins the call, and keeps the audio, or video and audio, for replay. Paper Cloud is $12 a month per workspace, for everyone in it, and AI runs on your own OpenRouter key at OpenRouter’s price. Paper is open source under AGPL-3.0, so you can also run it yourself for free.',
+      },
+      {
+        kind: 'note',
+        text: 'Paper has no hosted free plan, and for one person paying yearly, Otter Pro costs less than Paper Cloud before AI usage. Paper pays off once a team shares it.',
+      },
+    ],
+    sources: [
+      { label: 'Otter.ai pricing', url: 'https://otter.ai/pricing' },
+      {
+        label: 'Fireflies pricing guide (Fireflies blog)',
+        url: 'https://fireflies.ai/blog/fireflies-pricing-which-plan-is-right-for-you',
+      },
+      {
+        label: 'How Fireflies joins and records your meetings',
+        url: 'https://guide.fireflies.ai/articles/9554534786-how-fireflies-joins-and-records-your-meetings-faqs',
+      },
+      { label: 'Fathom pricing', url: 'https://www.fathom.ai/pricing' },
+      { label: 'Fathom bot-free capture', url: 'https://www.fathom.ai/features/bot-free-capture' },
+      { label: 'Granola pricing', url: 'https://www.granola.ai/pricing' },
+      { label: 'Granola help: transcription', url: 'https://docs.granola.ai/help-center/taking-notes/transcription' },
+    ],
+  },
+  {
+    slug: 'fireflies-ai-alternatives',
+    title: 'Fireflies.ai alternatives for teams that pay per seat',
+    description:
+      'Fireflies charges per seat and meters AI with credits. How Otter, Fathom, Read.ai, tl;dv and Paper handle pricing and recording instead.',
+    date: '2026-12-15',
+    readMinutes: 5,
+    related: ['fireflies', 'otter', 'fathom', 'read-ai', 'tldv'],
+    body: [
+      {
+        kind: 'p',
+        text: 'On Fireflies, every teammate in the workspace counts as a seat, and AI features use credits. Pro is $10 per seat a month billed yearly; Business is $19. For a growing team, that is the part of the bill people most often want to change.',
+      },
+      { kind: 'h2', text: 'Per-seat options' },
+      {
+        kind: 'list',
+        items: [
+          'Otter.ai Pro: $8.33 per user a month billed yearly, with a monthly AI Chat allowance.',
+          'Fathom Team: $15 per user a month billed yearly, at least two users.',
+          'Read.ai Pro: $15 per user a month billed yearly; audio and video playback comes with Enterprise.',
+          'tl;dv Pro: €18 per seat a month billed yearly.',
+        ],
+      },
+      {
+        kind: 'p',
+        text: 'All of them also have a free plan, and all of them can record with a bot or with a desktop app.',
+      },
+      { kind: 'h2', text: 'A flat price instead' },
+      {
+        kind: 'p',
+        text: 'Paper Cloud is $12 a month per workspace, whether five people use it or fifty. AI is not metered in credits: it runs on your own OpenRouter key, and OpenRouter bills you for what you use. Paper records Meet, Teams and Zoom from a Chrome tab, with no bot, and keeps the recording for replay.',
+      },
+      { kind: 'h2', text: 'When to stay with Fireflies' },
+      {
+        kind: 'p',
+        text: 'If you need SOC 2 Type II, ISO 42001 or a HIPAA BAA today, record phone calls, or want a bot to attend meetings for you, Fireflies covers that and Paper does not.',
+      },
+    ],
+    sources: [
+      {
+        label: 'Fireflies pricing guide (Fireflies blog)',
+        url: 'https://fireflies.ai/blog/fireflies-pricing-which-plan-is-right-for-you',
+      },
+      { label: 'Fireflies pricing page (seat counting)', url: 'https://fireflies.ai/pricing' },
+      { label: 'Fireflies trust center', url: 'https://trust.fireflies.ai/' },
+      { label: 'Otter.ai pricing', url: 'https://otter.ai/pricing' },
+      { label: 'Fathom pricing', url: 'https://www.fathom.ai/pricing' },
+      { label: 'Read.ai plans and pricing', url: 'https://www.read.ai/plans-pricing' },
+      { label: 'tl;dv pricing', url: 'https://tldv.io/pricing/' },
+    ],
+  },
+  {
+    slug: 'ai-note-taker-cost-for-a-team',
+    title: 'What AI meeting notes cost for a team of five',
+    description:
+      'Five people, billed yearly: what Otter, Fireflies, Fathom, Granola, Read.ai, tl;dv and Paper Cloud cost each month.',
+    date: '2026-12-15',
+    readMinutes: 4,
+    related: ['otter', 'fireflies', 'granola', 'read-ai'],
+    body: [
+      {
+        kind: 'p',
+        text: 'Most AI note-takers charge per person, so the price on the page is only the start. Here is what a team of five pays each month on each product’s cheapest paid plan, billed yearly where the product offers it.',
+      },
+      {
+        kind: 'list',
+        items: [
+          'Otter.ai Pro: 5 × $8.33 = $41.65',
+          'Fireflies.ai Pro: 5 × $10 = $50',
+          'Granola Business (billed monthly): 5 × $14 = $70',
+          'Fathom Team: 5 × $15 = $75',
+          'Read.ai Pro: 5 × $15 = $75',
+          'tl;dv Pro: 5 × €18 = €90',
+          'Paper Cloud: $10, for the whole workspace, plus OpenRouter usage',
+        ],
+      },
+      { kind: 'h2', text: 'What the numbers leave out' },
+      {
+        kind: 'list',
+        items: [
+          'Plans include different things: minutes, AI allowances, video, integrations. Compare the features you need, not just the price.',
+          'Paper Cloud does not include AI. You pay OpenRouter for what you use, and the amount depends on how many hours you record and which models run.',
+          'For one person, Otter Pro and Fireflies Pro cost less than or about the same as Paper Cloud. The gap opens as the team grows.',
+          'Every product here except Paper has a free hosted plan. Paper is free if you host it yourself.',
+        ],
+      },
+      {
+        kind: 'note',
+        text: 'Prices are each product’s own, checked on the date of this article. They change, so check the pricing pages before you buy.',
+      },
+    ],
+    sources: [
+      { label: 'Otter.ai pricing', url: 'https://otter.ai/pricing' },
+      {
+        label: 'Fireflies pricing guide (Fireflies blog)',
+        url: 'https://fireflies.ai/blog/fireflies-pricing-which-plan-is-right-for-you',
+      },
+      { label: 'Granola pricing', url: 'https://www.granola.ai/pricing' },
+      { label: 'Fathom pricing', url: 'https://www.fathom.ai/pricing' },
+      { label: 'Read.ai plans and pricing', url: 'https://www.read.ai/plans-pricing' },
+      { label: 'tl;dv pricing', url: 'https://tldv.io/pricing/' },
+    ],
+  },
+  {
+    slug: 'how-ai-note-takers-record',
+    title: 'Bot, desktop app or browser tab: how AI note-takers record your calls',
+    description:
+      'Otter, Fireflies, Fathom and Granola each record differently. What each method captures, what it keeps, and what it means for the people on the call.',
+    date: '2026-12-15',
+    readMinutes: 5,
+    related: ['otter', 'fireflies', 'fathom', 'granola'],
+    body: [
+      {
+        kind: 'p',
+        text: 'AI note-takers get the audio of a meeting in one of three ways: a bot that joins the call, a desktop app that listens to your computer, or a browser extension that records the meeting tab. Most products now offer more than one.',
+      },
+      { kind: 'h2', text: 'A bot in the call' },
+      {
+        kind: 'p',
+        text: 'Otter, Fireflies and Fathom can all send a bot to Zoom, Meet and Teams. It appears as a participant, and it can attend without you. With Fireflies, video recording is only possible through the bot.',
+      },
+      { kind: 'h2', text: 'A desktop app' },
+      {
+        kind: 'p',
+        text: 'Granola only works this way: it transcribes your computer’s audio in real time and keeps no audio or video. Otter and Fireflies also have desktop apps. Fireflies’ desktop mode saves no audio or video either. Fathom’s is in beta on Mac.',
+      },
+      { kind: 'h2', text: 'A browser tab' },
+      {
+        kind: 'p',
+        text: 'Otter’s Chrome extension records Meet and Teams, and Fireflies’ records Google Meet. Paper only works this way: it records Meet, Teams or Zoom from your Chrome tab, audio or video and audio, and keeps the recording for replay.',
+      },
+      { kind: 'h2', text: 'Whatever the method, tell people' },
+      {
+        kind: 'p',
+        text: 'A bot announces itself by showing up in the participant list. A desktop app or a browser tab does not, so it is on you to tell people you are recording. Fathom can post a chat message to do it for you. Paper does not post one, so say it at the start of the call, and only record where you are allowed to.',
+      },
+    ],
+    sources: [
+      { label: 'Otter.ai home page (Notetaker, desktop app)', url: 'https://otter.ai/' },
+      {
+        label: 'Otter.ai Chrome extension listing',
+        url: 'https://chromewebstore.google.com/detail/otterai-record-transcribe/bnmojkbbkkonlmlfgejehefjldooiedp',
+      },
+      {
+        label: 'How Fireflies joins and records your meetings',
+        url: 'https://guide.fireflies.ai/articles/9554534786-how-fireflies-joins-and-records-your-meetings-faqs',
+      },
+      {
+        label: 'Recording without a bot on the Fireflies desktop app',
+        url: 'https://guide.fireflies.ai/articles/6666374717-how-to-record-meetings-without-a-bot-on-the-fireflies-desktop-app',
+      },
+      { label: 'Fathom bot-free capture', url: 'https://www.fathom.ai/features/bot-free-capture' },
+      { label: 'Granola help: transcription', url: 'https://docs.granola.ai/help-center/taking-notes/transcription' },
     ],
   },
 ];

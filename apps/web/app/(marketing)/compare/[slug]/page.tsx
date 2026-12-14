@@ -27,7 +27,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const c = getCompetitor((await params).slug);
   if (!c) return {};
   const title = `Paper vs ${c.name}`;
-  const description = `${title}: how they record, what they cost and who each one suits. A ${c.name} alternative with no bot in the call, open source, priced per workspace.`;
+  const description = `${title}: how each records, what it costs and who it suits. Paper is an open-source ${c.name} alternative, priced per workspace.`;
   const url = new URL(`/compare/${c.slug}`, siteUrl);
   return {
     title,
@@ -65,7 +65,21 @@ export default async function ComparePage({ params }: Props) {
 
       <MotionSection>
         <div className={`${mktWide} pb-16`}>
-          <div className={`${mktCard} mx-auto max-w-4xl overflow-x-auto`}>
+          {/* Phones: one card per question, both answers stacked. */}
+          <dl className={`${mktCard} mx-auto max-w-4xl divide-y divide-neutral-100 sm:hidden`}>
+            {rowOrder.map((key) => (
+              <div key={key} className="p-4">
+                <dt className="font-sans text-xs font-medium text-neutral-500">{compareRowLabels[key]}</dt>
+                <dd className="mt-2 font-sans text-sm">
+                  <span className="block font-semibold text-neutral-900">Paper</span>
+                  <span className="block font-medium text-neutral-900">{paperRow[key]}</span>
+                  <span className="mt-2 block font-semibold text-neutral-500">{c.name}</span>
+                  <span className="block text-neutral-600">{c.row[key]}</span>
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <div className={`${mktCard} mx-auto hidden max-w-4xl overflow-x-auto sm:block`}>
             <table className="w-full min-w-[36rem] border-collapse text-left font-sans text-sm">
               <thead>
                 <tr className="border-b border-neutral-200">

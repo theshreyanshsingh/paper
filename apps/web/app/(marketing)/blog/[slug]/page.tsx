@@ -83,6 +83,25 @@ export default async function BlogPostPage({ params }: Props) {
         })}
       </article>
 
+      {post.sources?.length ? (
+        <div className="mt-12 border-t border-neutral-200 pt-6">
+          <h2 className="font-sans text-xs font-semibold text-neutral-700">Sources</h2>
+          <p className="mt-1 font-sans text-xs leading-relaxed text-neutral-500">
+            Facts about other products come from their own pages, checked on {formatCheckedOn(post.date)}. Prices and
+            features change. Product names are trademarks of their owners; Paper is not affiliated with them.
+          </p>
+          <ul className="mt-3 space-y-1">
+            {post.sources.map((s) => (
+              <li key={s.url} className="font-sans text-xs text-neutral-500">
+                <a href={s.url} target="_blank" rel="noopener noreferrer nofollow" className="underline underline-offset-2 hover:text-neutral-800">
+                  {s.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       {related.length ? (
         <div className="mt-12">
           <h2 className="font-sans text-sm font-semibold text-neutral-900">Side-by-side comparisons</h2>
