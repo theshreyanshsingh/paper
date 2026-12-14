@@ -7,10 +7,12 @@
  * one's `stop` event, after its encoder had flushed: every boundary dropped that flush time (tens
  * of ms, more for video) of audio.
  *
- * Starting and stopping in the same task is as close as MediaRecorder gets to a seamless cut: in
- * Chrome both calls attach / detach the recorders' track sinks synchronously, so at worst one audio
- * buffer (~10 ms) lands in both parts. It is never dropped. If the next recorder cannot start, the
- * current one keeps recording and the cut is retried.
+ * Even a same-task handover loses a little: when a recorder stops, Chrome's Opus encoder drops the
+ * last partial frame (up to 60 ms), so each standalone part decodes ~40 ms short. With `overlapMs`
+ * set, the previous recorder keeps running that long after the next one started, so every moment
+ * is in at least one part; the price is up to `overlapMs` of audio heard twice at each boundary
+ * (once every `partMs`). With `overlapMs` 0 the previous recorder stops in the same task. If the
+ * next recorder cannot start, the current one keeps recording and the cut is retried.
  *
  * Parts are handed to `onPart` strictly in capture order, even when an older recorder's `stop`
  * event fires after a newer one's.
@@ -42,6 +44,11 @@ export type SegmenterOptions = {
   onFatal: (error: unknown) => void;
   /** Mime type for a part whose chunks carry none. */
   mimeType?: string;
+  /**
+   * How long the previous recorder keeps running after the next one started, so the audio its
+   * encoder drops when it stops is still in the next part. 0 (default) stops it in the same task.
+   */
+  overlapMs?: number;
   /** A stopped recorder that never fires `stop` hands over the data it delivered after this long. */
   stopTimeoutMs?: number;
   /** Wait before retrying a cut whose next recorder failed to start. */
@@ -87,6 +94,7 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
   const log = opts.log ?? ((message: string, extra?: unknown) => console.warn(`paper segmenter: ${message}`, extra ?? ''));
   const stopTimeoutMs = opts.stopTimeoutMs ?? 10_000;
   const retryMs = opts.retryMs ?? 1_000;
+  const overlapMs = Math.max(0, opts.overlapMs ?? 0);
 
   let current: Segment | null = null;
   let stopping = false;
@@ -96,6 +104,8 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
   /** Hands parts to `onPart` in the order their recorders were started. Never rejects. */
   let chain: Promise<void> = Promise.resolve();
   const restarts: number[] = [];
+  /** The previous part's recorder while it still overlaps the current one. */
+  let overlapping: { seg: Segment; timer: TimerId } | null = null;
 
   const clearCut = (): void => {
     if (cutTimer != null) {
@@ -182,10 +192,21 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
     }
   };
 
-  /** Part boundary: next recorder first, then stop the previous one (same task, no gap). */
+  /** End the overlap now: stop the previous part's recorder if it is still running. */
+  function finishOverlap(): void {
+    if (!overlapping) return;
+    const { seg, timer } = overlapping;
+    overlapping = null;
+    clearT(timer);
+    requestStop(seg);
+  }
+
+  /** Part boundary: next recorder first, then stop the previous one after `overlapMs` (no gap). */
   function cut(): void {
     cutTimer = null;
     if (stopping || fatal || !current) return;
+    // Only possible when overlapMs >= partMs: never keep more than two recorders running.
+    finishOverlap();
     const prev = current;
     let next: Segment;
     try {
@@ -196,7 +217,11 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
       return;
     }
     current = next;
-    requestStop(prev);
+    if (overlapMs > 0) {
+      overlapping = { seg: prev, timer: setT(finishOverlap, overlapMs) };
+    } else {
+      requestStop(prev);
+    }
     scheduleCut(opts.partMs);
   }
 
@@ -225,6 +250,7 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
     fatal = true;
     stopping = true;
     clearCut();
+    finishOverlap();
     opts.onFatal(error);
   }
 
@@ -237,6 +263,8 @@ export function createSegmenter(opts: SegmenterOptions): Segmenter {
       scheduleCut(opts.partMs);
     },
     stop: () => {
+      // A previous part still overlapping stops now too, so the capture can be released right after.
+      finishOverlap();
       if (!stopping || current) {
         stopping = true;
         clearCut();

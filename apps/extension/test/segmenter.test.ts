@@ -121,6 +121,77 @@ describe('createSegmenter', () => {
     expect(parts.length).toBe(4);
   });
 
+  test('with overlapMs, the previous part keeps recording that long: nothing lost, only the overlap heard twice', async () => {
+    const clock = manualTimers();
+    const recorders: FakeRecorder[] = [];
+    const parts: Blob[] = [];
+    const seg = createSegmenter({
+      partMs: 100,
+      overlapMs: 8,
+      timers: clock.timers,
+      createRecorder: () => {
+        const r = new FakeRecorder(recorders.length);
+        recorders.push(r);
+        return r;
+      },
+      onPart: (b) => parts.push(b),
+      onFatal: () => {
+        throw new Error('unexpected fatal');
+      },
+      log: () => undefined,
+    });
+    seg.start();
+    const hear = (t: number) => {
+      // Never more than two recorders at once.
+      expect(recorders.filter((r) => r.state === 'recording').length).toBeLessThanOrEqual(2);
+      for (const r of recorders) if (r.state === 'recording') r.heard.push(t);
+      for (const r of recorders) if (r.stopPending && t % 7 === 0) r.flush();
+    };
+    clock.advance(350, hear);
+    const done = seg.stop();
+    for (const r of recorders) r.flush();
+    await done;
+
+    const heardParts = await partsOf(parts);
+    expect(heardParts.length).toBe(4);
+    // Every tick is in some part, in order.
+    expect([...new Set(heardParts.flat())]).toEqual(Array.from({ length: 350 }, (_, i) => i + 1));
+    // Each part runs on 8 ticks past the next part's start, and no further.
+    for (let i = 0; i < heardParts.length - 1; i++) {
+      const tail = heardParts[i]!.filter((t) => heardParts[i + 1]!.includes(t));
+      expect(tail.length).toBe(8);
+    }
+  });
+
+  test('stop() during the overlap stops both recorders at once', async () => {
+    const clock = manualTimers();
+    const recorders: FakeRecorder[] = [];
+    const parts: Blob[] = [];
+    const seg = createSegmenter({
+      partMs: 100,
+      overlapMs: 50,
+      timers: clock.timers,
+      createRecorder: () => {
+        const r = new FakeRecorder(recorders.length);
+        recorders.push(r);
+        return r;
+      },
+      onPart: (b) => parts.push(b),
+      onFatal: () => undefined,
+      log: () => undefined,
+    });
+    seg.start();
+    clock.advance(120, (t) => {
+      for (const r of recorders) if (r.state === 'recording') r.heard.push(t);
+    });
+    expect(recorders.map((r) => r.state)).toEqual(['recording', 'recording']);
+    const done = seg.stop();
+    expect(recorders.map((r) => r.state)).toEqual(['inactive', 'inactive']);
+    for (const r of recorders) r.flush();
+    await done;
+    expect(parts.length).toBe(2);
+  });
+
   test('hands parts over in capture order even when an older recorder stops last', async () => {
     const clock = manualTimers();
     const recorders: FakeRecorder[] = [];

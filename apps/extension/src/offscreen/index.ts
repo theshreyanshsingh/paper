@@ -4,6 +4,12 @@ import { configureUploader, isDraining, kickDrain, pendingPartsFor, resumeAll, u
 import { createSegmenter, type Segmenter } from './segmenter';
 
 const CHUNK_MS = 20_000;
+/**
+ * Each part's recorder keeps running this long into the next part: Chrome's Opus encoder drops up
+ * to 60 ms when a recorder stops, so this keeps every moment in at least one part (a few words may
+ * be heard twice at a boundary, none are lost).
+ */
+const PART_OVERLAP_MS = 80;
 
 /** Device mic: match `app/mic-grant/embed.ts` (same gUM + primer key). */
 const MIC_GUM: MediaStreamConstraints = {
@@ -574,6 +580,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
 
   const segmenter = createSegmenter({
     partMs: CHUNK_MS,
+    overlapMs: PART_OVERLAP_MS,
     mimeType,
     createRecorder: () => new MediaRecorder(media, mimeType ? { mimeType } : undefined),
     onPart: enqueuePart,
