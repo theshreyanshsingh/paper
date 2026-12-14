@@ -383,7 +383,17 @@ export async function pendingPartsFor(recordingId: string): Promise<number> {
  * re-creation). A recording still marked `recording` that is not `liveRecordingId` lost its
  * MediaRecorder: finalize it with what was captured.
  */
-export async function resumeAll(liveRecordingId: string | null, createdBefore = Date.now()): Promise<number> {
+export function resumeAll(liveRecordingId: string | null, createdBefore = Date.now()): Promise<number> {
+  // One pass at a time (the page load and the service worker both ask on startup): a second pass
+  // then sees the recording already `stopped` and never rewrites its recovered end time.
+  const run = resumeChain.then(() => resumeAllNow(liveRecordingId, createdBefore));
+  resumeChain = run.catch(() => undefined);
+  return run;
+}
+
+let resumeChain: Promise<unknown> = Promise.resolve();
+
+async function resumeAllNow(liveRecordingId: string | null, createdBefore: number): Promise<number> {
   const orphans = await deleteOrphanParts().catch(() => 0);
   if (orphans > 0) hooks.log(`removed ${orphans} queued part(s) whose recording no longer exists`);
   const recs = await listRecordings();

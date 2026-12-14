@@ -106,6 +106,10 @@ type RecordingHandle = {
   partsProduced: () => number;
   /** The Worker confirmed finalize: nothing is owed if the page unloads now. */
   finalizeDone: boolean;
+  /** When Stop (or the end of the source) ended the capture; null while recording. */
+  mediaEndedAtMs: number | null;
+  /** The Worker no longer knows the recording (deleted): stop sending heartbeats for it. */
+  heartbeatGone: boolean;
 };
 
 /** Position in the recorded audio (pauses excluded): the timeline of the transcript. */
@@ -119,29 +123,49 @@ function recordingApiUrl(h: RecordingHandle, suffix: string): string {
 }
 
 let heartbeatTimer: number | null = null;
+/**
+ * After Stop the heartbeat goes on while the last parts upload, so the Worker waits for this
+ * recorder's own finalize instead of finishing early with what it has. Not forever: if uploading
+ * is stuck this long, the Worker's reconciler takes over a few minutes later.
+ */
+const POST_STOP_HEARTBEAT_MS = 30 * 60_000;
 
 async function sendHeartbeat(h: RecordingHandle): Promise<void> {
   // The uploader keeps the newest token in the queue row (it refreshes it after a 401).
   const row = await getRecording(h.recordingId).catch(() => undefined);
   if (row?.accessToken) h.accessToken = row.accessToken;
   try {
-    await fetch(recordingApiUrl(h, '/heartbeat'), {
+    const res = await fetch(recordingApiUrl(h, '/heartbeat'), {
       method: 'POST',
       headers: { Authorization: `Bearer ${h.accessToken}` },
       signal: AbortSignal.timeout(10_000),
     });
+    const body = res.ok ? ((await res.json().catch(() => null)) as { status?: unknown } | null) : null;
+    if (res.status === 404 || res.status === 410 || body?.status === 'aborted') {
+      h.heartbeatGone = true;
+      updateHeartbeat();
+    }
   } catch {
     // Offline: the parts queue up locally; the next beat or part tells the Worker we're back.
   }
 }
 
+/** The recording the heartbeat speaks for: the live one, else a stopped one still uploading. */
+function heartbeatTarget(now = Date.now()): RecordingHandle | null {
+  if (current) return current;
+  const h = lastEnded;
+  if (!h || h.finalizeDone || h.heartbeatGone || h.mediaEndedAtMs == null) return null;
+  return now - h.mediaEndedAtMs < POST_STOP_HEARTBEAT_MS ? h : null;
+}
+
 function updateHeartbeat(): void {
-  if (current && heartbeatTimer == null) {
+  if (heartbeatTarget() && heartbeatTimer == null) {
     heartbeatTimer = window.setInterval(() => {
-      if (current) void sendHeartbeat(current);
+      const h = heartbeatTarget();
+      if (h) void sendHeartbeat(h);
       else updateHeartbeat();
     }, HEARTBEAT_MS);
-  } else if (!current && heartbeatTimer != null) {
+  } else if (!heartbeatTarget() && heartbeatTimer != null) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
@@ -160,7 +184,8 @@ function sendUnloadFinalize(h: RecordingHandle): void {
     expectedParts: h.partsProduced(),
     interrupted: true,
     captureStartedAtSec: startSec,
-    captureEndedAtSec: Math.max(startSec, Math.floor(Date.now() / 1000)),
+    // A stopped recording ended at its Stop, not now (the later finalize can only move it later).
+    captureEndedAtSec: Math.max(startSec, Math.floor((h.mediaEndedAtMs ?? Date.now()) / 1000)),
     ...(h.moments.length > 0 ? { moments: h.moments.slice(0, MAX_UNLOAD_MOMENTS) } : {}),
   };
   try {
@@ -625,6 +650,8 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     moments: [],
     partsProduced: () => partIndex.n,
     finalizeDone: false,
+    mediaEndedAtMs: null,
+    heartbeatGone: false,
   };
 
   // Persist the recording before any media flows, so a crash at any point is recoverable.
@@ -705,6 +732,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     }
     handle.stopping = true;
     const mediaEndedAtMs = Date.now();
+    handle.mediaEndedAtMs = mediaEndedAtMs;
     const flushed = handle.segmenter ? handle.segmenter.stop() : Promise.resolve();
     detachCurrent(handle);
     handle.finished = (async (): Promise<StopResult> => {
@@ -725,12 +753,15 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
         .sendMessage({ type: 'PAPER_OFFSCREEN_RECORDING_ENDED', recordingId: handle.recordingId, discarded: !row })
         .catch(() => undefined);
       if (!row) {
+        handle.heartbeatGone = true;
+        updateHeartbeat();
         updateKeepalive();
         return { finalized: false, pendingParts: 0, discarded: true };
       }
       kickDrain(handle.recordingId);
       void waitForFinalized(handle.recordingId, MAX_FINALIZE_WATCH_MS).then((ok) => {
         if (ok) handle.finalizeDone = true;
+        updateHeartbeat();
       });
       const finalized = await waitForFinalized(handle.recordingId, STOP_WAIT_MS);
       const pendingParts = finalized ? 0 : await pendingPartsFor(handle.recordingId);

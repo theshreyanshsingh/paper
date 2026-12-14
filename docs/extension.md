@@ -71,9 +71,13 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
   loses at most about 5 seconds.
 - As the recorder page unloads (browser quit, extension reload or update), it asks the Worker to
   finish the recording with the parts that already arrived, so transcription starts right away.
-- The recorder sends a heartbeat every 30 seconds, paused or not. If it goes quiet (crash, laptop
-  asleep), the Worker's every-minute cron finishes the recording about 3 minutes later. Older
-  extensions without the heartbeat keep the 2-hour rule.
+- The recorder sends a heartbeat every 30 seconds, paused or not, and after Stop until the last
+  parts are uploaded (at most 30 minutes). If it goes quiet (crash, laptop asleep), the Worker's
+  every-minute cron finishes the recording about 3 minutes later. Older extensions without the
+  heartbeat keep the 2-hour rule.
+- If the recorder was only offline or asleep and comes back (a heartbeat or a part arrives), the
+  Worker reopens the recording: the rest uploads as usual and the recorder's own Stop transcribes
+  everything once. A merge still running for the early finish publishes nothing.
 - Parts still queued locally upload when Chrome runs again; each one re-runs the merge, and the
   final finalize corrects the end time, so the transcript ends up complete.
 
