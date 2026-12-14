@@ -1,8 +1,44 @@
+<div align="center">
+
 # Paper
 
-**Paper** is a monorepo for a browser meeting assistant: Chrome capture for Meet / Teams / Zoom (web), transcripts, workspaces, and an AI copilot. App data flows through Cloudflare Workers (**D1**, **R2**); web auth and embeddings use **Postgres + pgvector**; background work uses **Redis** queues.
+**Be in the meeting. Paper takes the notes.**
 
-The codebase is Apache-2.0 licensed — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Paper records Google Meet, Microsoft Teams, and Zoom calls from your Chrome tab. When the call ends, you get the recording, a full transcript, and a summary with the action items and key decisions. No bot joins your call.
+
+[Website](https://paper.nearzero.dev) · [Pricing](https://paper.nearzero.dev/pricing) · [Chrome extension](https://chromewebstore.google.com/detail/paper/dgdceeledcbapfbkedodikhdbnbepkik) · [Self-hosting guide](docs/self-hosting.md)
+
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-black)](LICENSE)
+
+<img src="docs/images/readme-hero.png" alt="Paper recording a Google Meet call from the Chrome tab, and the meeting notes it writes after the call" width="900" />
+
+</div>
+
+## What Paper does
+
+- **Records from your own Chrome tab.** Google Meet, Microsoft Teams, and Zoom on the web. Nobody new joins the call.
+- **Doesn't lose the recording.** It is saved on your computer as you record, and the upload resumes after a crash or a dropped connection.
+- **Writes the notes.** A full transcript and a summary with a general summary, main topics, action items, and key decisions. Translate the summary and transcript into other languages.
+- **Answers questions.** Ask Paper about any call, from the meeting itself or from your workspace.
+- **Works for teams.** Shared workspaces, and sharing a meeting summary with attendees by email.
+- **Sends a weekly recap.** Every Saturday evening, an email with your week's meetings, open action items, and decisions.
+
+## Paper Cloud or self-hosted
+
+Paper is open source. Every feature is in this repository.
+
+| | Self-hosted | Paper Cloud |
+| --- | --- | --- |
+| Price | Free | $12 per workspace a month, or $120 a year |
+| Features | All of them | All of them |
+| AI | Your OpenRouter key | Your OpenRouter key, set in workspace settings |
+| Hosting and updates | You run them | We run them |
+
+On Paper Cloud you pay OpenRouter directly for the AI you use, and Paper adds nothing on top. See [pricing](https://paper.nearzero.dev/pricing).
+
+## How it is built
+
+A Bun + Turbo monorepo. App data flows through a Cloudflare Worker (**D1**, **R2**); web auth and embeddings use **Postgres + pgvector**; background work (transcription, summaries, email) runs in a jobs service on **Redis** queues. AI calls go through [OpenRouter](https://openrouter.ai), email through [Resend](https://resend.com), and optional billing through [Stripe](https://stripe.com).
 
 **Package manager:** [Bun](https://bun.sh) 1.3+ (`bun install`, `bun run build`). Lockfile: `bun.lock`.
 
@@ -95,6 +131,10 @@ For deeper detail (OAuth redirect URLs, R2 S3 keys, mail), use **[`docs/self-hos
 - `docs/rag/vectors.md` — Retrieval and pgvector.
 - `docs/agents/meeting-copilot.md` — Agent bootstrap and barge-in.
 
+## Contributing
+
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first, and report security issues privately as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Paper is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You can use, change, and self-host it freely. If you run a modified version of Paper for other people over a network, you must make your source code available to them under the same license. See [NOTICE](NOTICE) for details, including the earlier Apache-2.0 releases.

@@ -21,6 +21,7 @@ const footerColumns = [
     links: [
       { label: 'Features', href: '/#features' },
       { label: 'How it works', href: '/#how-it-works' },
+      { label: 'Pricing', href: '/pricing' },
       { label: 'Privacy & security', href: '/#privacy' },
       { label: 'FAQ', href: '/#faq' },
     ],
@@ -29,6 +30,7 @@ const footerColumns = [
     title: 'Resources',
     links: [
       { label: 'Docs', href: '/docs' },
+      { label: 'GitHub', href: 'https://github.com/theshreyanshsingh/paper' },
       { label: 'Blog', href: '/blog' },
       { label: 'llms.txt', href: '/llms.txt' },
     ],
@@ -69,6 +71,9 @@ export default async function MarketingLayout({ children }: { children: React.Re
               </Link>
               <Link className={navItem} href="/#how-it-works">
                 How it works
+              </Link>
+              <Link className={navItem} href="/pricing">
+                Pricing
               </Link>
               <Link className={navItem} href="/#privacy">
                 Privacy
@@ -116,7 +121,7 @@ export default async function MarketingLayout({ children }: { children: React.Re
                 <ul className="mt-3 space-y-2">
                   {col.links.map((l) => (
                     <li key={l.href}>
-                      {l.href.endsWith('.txt') ? (
+                      {l.href.endsWith('.txt') || l.href.startsWith('https://') ? (
                         <a className="font-sans text-sm text-neutral-600 transition hover:text-neutral-900" href={l.href}>
                           {l.label}
                         </a>

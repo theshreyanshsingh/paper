@@ -8,6 +8,7 @@ import { mktPaperBg } from '@/lib/marketing';
 const links = [
   { label: 'Features', href: '/#features' },
   { label: 'How it works', href: '/#how-it-works' },
+  { label: 'Pricing', href: '/pricing' },
   { label: 'Privacy', href: '/#privacy' },
   { label: 'FAQ', href: '/#faq' },
 ] as const;

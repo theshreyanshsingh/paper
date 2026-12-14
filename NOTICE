@@ -1,12 +1,23 @@
 Paper
-Copyright 2026 Paper contributors
+Copyright (C) 2026 Shreyansh Singh
 
-This product includes software developed as part of the Paper open source project.
+Paper is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License, version 3 only (AGPL-3.0-only), as published by the
+Free Software Foundation. See the LICENSE file.
 
-Third-party services (configure with your own API keys when self-hosting) may include:
-- Resend (email API) - https://resend.com
-- LLM and embedding providers (e.g. OpenAI, Anthropic) - see vendor terms
-- Speech-to-text providers - see vendor terms
-- Cloudflare (D1, R2, Workers, Queues) - see https://www.cloudflare.com
+Paper is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
 
-See package licenses in node_modules and dependency SBOM in CI where published.
+Earlier releases of Paper, up to and including 1.1.1, were published under the Apache
+License 2.0. Copies obtained under those terms keep them. Everything after 1.1.1 is
+AGPL-3.0-only.
+
+Third-party services you configure with your own keys when self-hosting include:
+- Cloudflare (Workers, D1, R2) - https://www.cloudflare.com
+- OpenRouter (AI models) - https://openrouter.ai
+- Resend (email) - https://resend.com
+- Stripe (billing, optional) - https://stripe.com
+Each is governed by its own terms.
+
+Third-party packages keep their own licenses; see each package in node_modules.

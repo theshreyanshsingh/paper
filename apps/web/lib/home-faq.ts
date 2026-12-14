@@ -48,8 +48,8 @@ export const homeFaqEntries = [
     a: 'When a summary is ready, Paper emails you a link to it. If you add attendees’ email addresses in the Paper panel before you record, they get a link to the summary and transcript too.',
   },
   {
-    q: 'How does billing work if I subscribe?',
-    a: 'Public pricing appears on our pricing page whenever billing is live. For cancellations, refunds, or invoice questions, email support through the contact channel listed with your workspace.',
+    q: 'How much does Paper cost?',
+    a: 'Self-hosting is free: Paper is open source under AGPL-3.0. Paper Cloud is $12 per workspace a month, or $120 a year, with every feature, and AI runs on your own OpenRouter key. Details are on the pricing page.',
   },
 ] as const;
 

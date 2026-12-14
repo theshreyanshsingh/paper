@@ -58,11 +58,11 @@ export function HeroSection() {
             items.{' '}
             <Sketch
               as="span"
-              className="relative mx-1.5 inline-block whitespace-nowrap font-medium text-neutral-900"
+              className="relative mx-3 inline-block whitespace-nowrap font-medium text-neutral-900"
               delayMs={1100}
             >
               No bot joins your call.
-              <CircleScribble className="pointer-events-none absolute -left-2.5 -top-1.5 h-[calc(100%+0.75rem)] w-[calc(100%+1.25rem)] text-neutral-500" />
+              <CircleScribble className="pointer-events-none absolute -left-4 -top-2 h-[calc(100%+1rem)] w-[calc(100%+2rem)] text-neutral-500" />
             </Sketch>
           </p>
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">

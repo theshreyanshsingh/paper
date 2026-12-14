@@ -1,6 +1,6 @@
 # Contributing to Paper
 
-Thank you for your interest in contributing. Paper is Apache-2.0 licensed; by contributing, you agree your contributions are licensed under the same terms.
+Thank you for your interest in contributing. Paper is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only). By contributing, you agree that your contributions are licensed under the same terms.
 
 ## Development setup
 
