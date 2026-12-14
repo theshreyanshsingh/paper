@@ -22,6 +22,23 @@ export function captureErrorCode(e: unknown): string | undefined {
   const code = e instanceof Error ? (e as Error & { code?: unknown }).code : undefined;
   return typeof code === 'string' ? code : undefined;
 }
+
+/**
+ * A non-2xx API body as a start error: the Worker's `{ error, code }` JSON (e.g. the Paper Cloud
+ * `billing_required` message, which names the billing page) instead of raw JSON in the panel.
+ */
+function apiStartError(text: string, status: number): Error & { code?: string } {
+  try {
+    const j = JSON.parse(text) as { error?: unknown; code?: unknown } | null;
+    if (j && typeof j.error === 'string' && j.error.trim()) {
+      return captureStartError(j.error, typeof j.code === 'string' ? j.code : undefined);
+    }
+  } catch {
+    /* not JSON */
+  }
+  return captureStartError(text || `Start recording failed (${status})`);
+}
+
 type OffscreenStatus =
   | { ok: true; recording: boolean; recordingId: string | null; startedAt: number | null; uploading: boolean }
   | undefined;
@@ -332,7 +349,7 @@ export async function startCaptureWithMode(
   if (!startRes.ok) {
     const t = await startRes.text();
     console.error('paper bg: recordings/start non-2xx', startRes.status, t);
-    throw new Error(t || `Start recording failed (${startRes.status})`);
+    throw apiStartError(t, startRes.status);
   }
   const started = (await startRes.json()) as {
     recordingId: string;

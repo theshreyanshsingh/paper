@@ -17,7 +17,7 @@ import {
   readRecordingTipsEnabled,
   writeRecordingTipsEnabled,
 } from '@/lib/dashboard-chat-preferences';
-import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { memo, type ReactNode, useCallback, useEffect, useId, useMemo, useState } from 'react';
 
 const sectionTitleClass = 'text-base font-semibold leading-tight tracking-tight text-neutral-900 sm:text-lg';
 
@@ -27,7 +27,8 @@ export type SettingsSectionId =
   | 'live-meeting'
   | 'integrations'
   | 'rules'
-  | 'knowledge-base';
+  | 'knowledge-base'
+  | 'billing';
 
 type NavDef = { id: SettingsSectionId; label: string };
 
@@ -36,6 +37,9 @@ const NAV: NavDef[] = [
   { id: 'ai', label: 'AI settings' },
 ];
 
+/** Shown only when the server passes a billing panel (Paper Cloud billing enabled). */
+const BILLING_NAV: NavDef = { id: 'billing', label: 'Billing' };
+
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -43,16 +47,17 @@ function formatBytes(n: number): string {
 }
 
 const SettingsSectionTabs = memo(function SettingsSectionTabs(props: {
+  items: NavDef[];
   active: SettingsSectionId;
   onSelect: (id: SettingsSectionId) => void;
 }) {
-  const { active, onSelect } = props;
+  const { items, active, onSelect } = props;
   return (
     <nav
       className="mb-6 flex flex-wrap items-center justify-start gap-1 sm:gap-1.5"
       aria-label="Settings sections"
     >
-      {NAV.map((item) => (
+      {items.map((item) => (
         <button
           key={item.id}
           type="button"
@@ -439,6 +444,7 @@ const SettingsMain = memo(function SettingsMain(props: {
   initialDashboardModelId: string | null;
   initialKnowledgeDocs: KnowledgeDocumentRow[];
   initialParticipantEmailsEnabled: boolean;
+  billingPanel?: ReactNode;
 }) {
   const {
     section,
@@ -447,6 +453,7 @@ const SettingsMain = memo(function SettingsMain(props: {
     initialDashboardModelId,
     initialKnowledgeDocs,
     initialParticipantEmailsEnabled,
+    billingPanel,
   } = props;
 
   switch (section) {
@@ -497,6 +504,8 @@ const SettingsMain = memo(function SettingsMain(props: {
       );
     case 'knowledge-base':
       return <KnowledgePanel workspaceId={workspaceId} initialDocs={initialKnowledgeDocs} />;
+    case 'billing':
+      return billingPanel ?? null;
     default:
       return null;
   }
@@ -508,6 +517,10 @@ export function WorkspaceSettingsClient(props: {
   initialDashboardModelId: string | null;
   initialKnowledgeDocs: KnowledgeDocumentRow[];
   initialParticipantEmailsEnabled: boolean;
+  /** Section to open first (`?section=`), if it is one of the tabs. */
+  initialSection?: string;
+  /** Settings → Billing content; the tab exists only when this is set. */
+  billingPanel?: ReactNode;
 }) {
   const {
     workspaceId,
@@ -515,8 +528,13 @@ export function WorkspaceSettingsClient(props: {
     initialDashboardModelId,
     initialKnowledgeDocs,
     initialParticipantEmailsEnabled,
+    initialSection,
+    billingPanel,
   } = props;
-  const [section, setSection] = useState<SettingsSectionId>('ai');
+  const nav = useMemo(() => (billingPanel ? [...NAV, BILLING_NAV] : NAV), [billingPanel]);
+  const [section, setSection] = useState<SettingsSectionId>(
+    () => nav.find((item) => item.id === initialSection)?.id ?? 'ai'
+  );
 
   const mainProps = useMemo(
     () => ({
@@ -526,13 +544,22 @@ export function WorkspaceSettingsClient(props: {
       initialDashboardModelId,
       initialKnowledgeDocs,
       initialParticipantEmailsEnabled,
+      billingPanel,
     }),
-    [section, workspaceId, initialPopupModelId, initialDashboardModelId, initialKnowledgeDocs, initialParticipantEmailsEnabled]
+    [
+      section,
+      workspaceId,
+      initialPopupModelId,
+      initialDashboardModelId,
+      initialKnowledgeDocs,
+      initialParticipantEmailsEnabled,
+      billingPanel,
+    ]
   );
 
   return (
     <div className="mx-auto flex h-full min-h-0 w-full max-w-3xl flex-col bg-white px-4 pb-8 pt-5 sm:px-6 sm:pt-6 lg:px-8">
-      {NAV.length > 1 ? <SettingsSectionTabs active={section} onSelect={setSection} /> : null}
+      {nav.length > 1 ? <SettingsSectionTabs items={nav} active={section} onSelect={setSection} /> : null}
       <div className="paper-scrollbar-hidden min-h-0 flex-1 overflow-y-auto">
         <SettingsMain {...mainProps} />
       </div>

@@ -6,10 +6,11 @@ import { safeCallbackUrl } from '@/lib/safe-callback-url';
 export default async function LoginPage({
   searchParams,
 }: {
-  searchParams: Promise<{ callbackUrl?: string }>;
+  searchParams: Promise<{ callbackUrl?: string; next?: string }>;
 }) {
   const sp = await searchParams;
-  const callbackUrl = safeCallbackUrl(sp.callbackUrl, '/dashboard');
+  // `next` is accepted as an alias (marketing links use `/login?next=/billing`).
+  const callbackUrl = safeCallbackUrl(sp.callbackUrl ?? sp.next, '/dashboard');
   const session = await auth();
   if (session?.user?.id) {
     return <LoginRedirect callbackUrl={callbackUrl} />;

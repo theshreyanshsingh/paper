@@ -1,14 +1,21 @@
 import { auth } from '@/auth';
+import { isBillingEnabled } from '@/lib/billing/config';
 import { workerStatusFromError } from '@/lib/worker-error-response';
 import { fetchKnowledgeDocuments, fetchUserPreferences } from '@/lib/workspace-api';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
+import { WorkspaceBillingSection } from './workspace-billing-section';
 import { WorkspaceSettingsClient } from './workspace-settings-client';
 
-type Props = { params: Promise<{ workspaceId: string }> };
+type Props = {
+  params: Promise<{ workspaceId: string }>;
+  /** `?section=<id>` opens that settings section (e.g. `billing`). */
+  searchParams: Promise<{ section?: string | string[] }>;
+};
 
-export default async function WorkspaceSettingsPage({ params }: Props) {
+export default async function WorkspaceSettingsPage({ params, searchParams }: Props) {
   const { workspaceId } = await params;
+  const { section } = await searchParams;
   const session = await auth();
   const email = session?.user?.email;
   if (!session?.user?.id || !email) {
@@ -50,6 +57,12 @@ export default async function WorkspaceSettingsPage({ params }: Props) {
       initialDashboardModelId={prefs.dashboardChatModelId}
       initialKnowledgeDocs={knowledge.documents}
       initialParticipantEmailsEnabled={prefs.participantEmailsEnabled !== false}
+      initialSection={typeof section === 'string' ? section : undefined}
+      billingPanel={
+        isBillingEnabled() ? (
+          <WorkspaceBillingSection workspaceId={workspaceId} webUserId={session.user.id} />
+        ) : undefined
+      }
     />
   );
 }

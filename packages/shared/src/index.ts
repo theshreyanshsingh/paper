@@ -14,3 +14,4 @@ export * from './email/paper-email';
 export * from './agent/wire';
 export * from './agent/attachments';
 export * from './agent/chat-models';
+export * from './billing/workspace-billing';
