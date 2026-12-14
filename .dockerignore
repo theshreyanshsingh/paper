@@ -1,0 +1,17 @@
+# Keep the build context small and free of host builds and secrets.
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/.wrangler
+**/release
+**/*.pem
+**/.env
+**/.env.*
+!**/.env.example
+**/.dev.vars
+.git
+.github
+.claude
+.vscode
+coverage
