@@ -82,7 +82,7 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
     if (r.uploaded_parts < 1 || !r.r2_prefix) {
       // A part that arrives later (extension back online) revives it: see the part upload route.
       await env.DB.prepare(
-        "UPDATE recordings SET status = 'failed', merge_error = ?1, ended_at = COALESCE(ended_at, ?4), updated_at = ?2 WHERE id = ?3 AND status = 'uploading' AND uploaded_parts < 1"
+        "UPDATE recordings SET status = 'failed', merge_error = ?1, ended_at = COALESCE(ended_at, ?4), updated_at = ?2, auto_finalized_at = ?2 WHERE id = ?3 AND status = 'uploading' AND uploaded_parts < 1"
       )
         .bind('No audio reached Paper before the recorder stopped.', now, r.id, lastSeen)
         .run();
@@ -90,7 +90,7 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
     }
     // `uploaded_parts = ?4`: a part that landed since the SELECT bumps it, and the row waits a tick.
     const claimed = await env.DB.prepare(
-      "UPDATE recordings SET status = 'processing', expected_parts = ?1, ended_at = COALESCE(ended_at, ?5), updated_at = ?2, processing_since = ?2, stt_attempts = 0, merge_error = NULL WHERE id = ?3 AND status = 'uploading' AND uploaded_parts = ?4"
+      "UPDATE recordings SET status = 'processing', expected_parts = ?1, ended_at = COALESCE(ended_at, ?5), updated_at = ?2, processing_since = ?2, stt_attempts = 0, merge_error = NULL, auto_finalized_at = ?2 WHERE id = ?3 AND status = 'uploading' AND uploaded_parts = ?4"
     )
       .bind(r.uploaded_parts, now, r.id, r.uploaded_parts, lastSeen)
       .run();

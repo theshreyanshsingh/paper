@@ -21,7 +21,8 @@ beforeAll(async () => {
   ({ db, dispose } = await createMigratedD1());
   env = {
     DB: db,
-    AUDIO_BUCKET: {} as R2Bucket,
+    // Part uploads only need `put` to succeed.
+    AUDIO_BUCKET: { put: async () => null } as unknown as R2Bucket,
     PAPER_INTERNAL_SECRET: 'test-internal-secret',
     PAPER_EXTENSION_JWT_SECRET: EXT_SECRET,
     PAPER_APP_URL: 'https://paper.example',
@@ -42,7 +43,7 @@ async function run(sql: string, ...binds: unknown[]): Promise<void> {
 const nowSec = (): number => Math.floor(Date.now() / 1000);
 
 beforeEach(async () => {
-  for (const t of ['recording_moments', 'recordings', 'workspace_members', 'workspaces', 'organizations', 'users']) {
+  for (const t of ['recording_moments', 'recording_parts', 'recordings', 'workspace_members', 'workspaces', 'organizations', 'users']) {
     await run(`DELETE FROM ${t}`);
   }
   for (const id of ['u_rec', 'u_other']) {
@@ -112,6 +113,26 @@ async function insertRecording(
     opts.updatedAt ?? now,
     opts.clientSeenAt === undefined ? null : opts.clientSeenAt
   );
+}
+
+async function putPart(id: string, part: number): Promise<Response> {
+  return recordingsRoutes.request(
+    `/workspaces/ws_a/recordings/${id}/parts/${part}`,
+    {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${await token('u_rec')}`, 'Content-Type': 'video/webm' },
+      body: new Uint8Array([26, 69, 223, 163, 1, 2, 3]),
+    },
+    env
+  );
+}
+
+async function autoFinalizedAt(id: string): Promise<number | null> {
+  const row = await db
+    .prepare('SELECT auto_finalized_at FROM recordings WHERE id = ?1')
+    .bind(id)
+    .first<{ auto_finalized_at: number | null }>();
+  return row?.auto_finalized_at ?? null;
 }
 
 async function rec(id: string): Promise<Rec> {
@@ -280,5 +301,111 @@ describe('cron cadence', () => {
     expect(isTenMinuteTick(Date.UTC(2026, 0, 1, 12, 30))).toBe(true);
     expect(isTenMinuteTick(Date.UTC(2026, 0, 1, 12, 31))).toBe(false);
     expect(isTenMinuteTick(Date.UTC(2026, 0, 1, 12, 9))).toBe(false);
+  });
+});
+
+describe('a recorder that comes back after an early finish', () => {
+  it('reopens a recording the reconciler finished while the recorder was offline, on its next heartbeat', async () => {
+    const now = nowSec();
+    await insertRecording('rb1', { uploadedParts: 4, updatedAt: now - 400, clientSeenAt: now - 400 });
+    await reconcileRecordings(env);
+    expect((await rec('rb1')).status).toBe('processing');
+    expect(await autoFinalizedAt('rb1')).toBeGreaterThanOrEqual(now);
+
+    const res = await post('/workspaces/ws_a/recordings/rb1/heartbeat', {});
+    expect(await res.json()).toEqual({ ok: true, status: 'uploading', reopened: true });
+    const r = await rec('rb1');
+    expect(r.status).toBe('uploading');
+    expect(r.ended_at).toBeNull();
+    expect(r.client_seen_at).toBeGreaterThanOrEqual(now);
+    expect(await autoFinalizedAt('rb1')).toBeNull();
+  });
+
+  it('reopens instead of re-merging when a part arrives, and the merge for the early finish is ignored', async () => {
+    const now = nowSec();
+    await insertRecording('rb2', { uploadedParts: 2, updatedAt: now - 400, clientSeenAt: now - 400 });
+    await reconcileRecordings(env);
+    expect((await rec('rb2')).status).toBe('processing');
+
+    expect((await putPart('rb2', 7)).status).toBe(200);
+    expect((await rec('rb2')).status).toBe('uploading');
+  });
+
+  it('reopens after the unload beacon when the restarted browser uploads the rest, then finalizes normally', async () => {
+    const now = nowSec();
+    await insertRecording('rb3', { uploadedParts: 2, clientSeenAt: now });
+    await post('/workspaces/ws_a/recordings/rb3/finalize', {
+      expectedParts: 3,
+      interrupted: true,
+      captureStartedAtSec: now - 60,
+      captureEndedAtSec: now,
+    });
+    expect((await rec('rb3')).status).toBe('ready');
+    expect(await autoFinalizedAt('rb3')).not.toBeNull();
+
+    expect((await putPart('rb3', 2)).status).toBe(200);
+    expect((await rec('rb3')).status).toBe('uploading');
+
+    const done = await post('/workspaces/ws_a/recordings/rb3/finalize', {
+      expectedParts: 1,
+      captureStartedAtSec: now - 60,
+      captureEndedAtSec: now + 5,
+    });
+    expect(done.status).toBe(200);
+    const r = await rec('rb3');
+    expect(r.status).toBe('ready');
+    expect(r.ended_at).toBe(now + 5);
+    expect(await autoFinalizedAt('rb3')).toBeNull();
+  });
+
+  it('stays finished once the recorder itself finalized', async () => {
+    const now = nowSec();
+    await insertRecording('rb4', { uploadedParts: 3, updatedAt: now - 400, clientSeenAt: now - 400 });
+    await reconcileRecordings(env);
+    await post('/workspaces/ws_a/recordings/rb4/finalize', {
+      expectedParts: 3,
+      captureStartedAtSec: now - 500,
+      captureEndedAtSec: now - 400,
+    });
+    expect(await autoFinalizedAt('rb4')).toBeNull();
+    const res = await post('/workspaces/ws_a/recordings/rb4/heartbeat', {});
+    expect(await res.json()).toEqual({ ok: true, status: 'processing' });
+  });
+
+  it('keeps re-merging late parts for older extensions (no heartbeat)', async () => {
+    const now = nowSec();
+    await insertRecording('rb5', { uploadedParts: 2, updatedAt: now - 3 * 3600 });
+    await reconcileRecordings(env);
+    await run(`UPDATE recordings SET status = 'ready' WHERE id = 'rb5'`);
+    expect((await putPart('rb5', 5)).status).toBe(200);
+    expect((await rec('rb5')).status).toBe('processing');
+  });
+
+  it('never publishes a merge over a reopened recording', async () => {
+    const { internalRoutes } = await import('./internal');
+    await insertRecording('rb6', { uploadedParts: 2, clientSeenAt: nowSec() });
+    const res = await internalRoutes.request(
+      '/recording/complete-stt',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Paper-Internal': 'test-internal-secret' },
+        body: JSON.stringify({ recordingId: 'rb6', transcriptMarkdown: '## Partial' }),
+      },
+      env
+    );
+    expect(await res.json()).toEqual({ ok: true, superseded: true });
+    expect((await rec('rb6')).status).toBe('uploading');
+  });
+});
+
+describe('marked moments near the cap', () => {
+  it('fills the room left with new moments when a resend repeats the stored ones', async () => {
+    const now = nowSec();
+    await insertRecording('rm1', { status: 'ready', uploadedParts: 1, expectedParts: 1, startedAt: now - 60, endedAt: now });
+    const moments = Array.from({ length: 350 }, (_, i) => ({ id: `moment-${String(i).padStart(4, '0')}`, offsetMs: i * 1000 }));
+    await post('/workspaces/ws_a/recordings/rm1/finalize', { expectedParts: 1, interrupted: true, moments: moments.slice(0, 200) });
+    await post('/workspaces/ws_a/recordings/rm1/finalize', { expectedParts: 1, moments });
+    const n = await db.prepare('SELECT COUNT(*) AS n FROM recording_moments WHERE recording_id = ?1').bind('rm1').first<{ n: number }>();
+    expect(n?.n).toBe(350);
   });
 });

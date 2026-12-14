@@ -102,7 +102,11 @@ type CompleteSttPayload = {
   aiSummaryError?: OpenRouterKeyFailureCode;
 };
 
-async function postCompleteStt(payload: CompleteSttPayload): Promise<void> {
+/**
+ * `superseded`: the Worker ignored the update because the recording moved on (Regenerate, or the
+ * recorder came back after an early finish and the recording is uploading again).
+ */
+async function postCompleteStt(payload: CompleteSttPayload): Promise<{ superseded: boolean }> {
   const at = payload.at ?? Math.floor(Date.now() / 1000);
   const body: Record<string, unknown> = { recordingId: payload.recordingId, at };
   if (payload.suggestedTitle && payload.suggestedTitle.trim().length > 0) {
@@ -117,7 +121,9 @@ async function postCompleteStt(payload: CompleteSttPayload): Promise<void> {
   if (payload.aiSummaryError != null) {
     body.aiSummaryError = payload.aiSummaryError;
   }
-  await internalFetchOk('/v1/internal/recording/complete-stt', { method: 'POST', body });
+  const res = await internalFetchOk('/v1/internal/recording/complete-stt', { method: 'POST', body });
+  const json = (await res.json().catch(() => null)) as { superseded?: unknown } | null;
+  return { superseded: json?.superseded === true };
 }
 
 async function resolveBrowserSpeechPayload(base: string, recordingId: string): Promise<string | null> {
@@ -453,8 +459,9 @@ export async function processRecordingTranscription(
       console.log('[recording-stt] skip: already merged after this request', ev.recordingId);
       return;
     }
-    await runMerge(ev, ctx, base, lock);
-    if (!lock.lost) {
+    const outcome = await runMerge(ev, ctx, base, lock);
+    // A superseded merge published nothing: it must not make a later request look already merged.
+    if (!lock.lost && outcome === 'published') {
       await ctx.redis.set(lastStartKey, String(startedAt), 'EX', 30 * 24 * 3600).catch(() => undefined);
     }
   } finally {
@@ -471,7 +478,7 @@ async function runMerge(
   ctx: { redis: Redis; attempt?: number },
   base: string,
   lock: MergeLock
-): Promise<void> {
+): Promise<'published' | 'superseded'> {
   const { secret } = internalApiConfig();
 
   console.log('[recording-stt] start', ev.recordingId);
@@ -682,10 +689,16 @@ async function runMerge(
    * additive and safe.
    */
   assertLockHeld(lock);
-  await postCompleteStt({
+  const phase1 = await postCompleteStt({
     recordingId: ev.recordingId,
     transcriptMarkdown,
   });
+  if (phase1.superseded) {
+    // Reopened (the recorder is back) or replaced: its next finalize runs a new merge. No summary
+    // or emails for this one.
+    console.log('[recording-stt] phase 1 superseded; stopping this merge', ev.recordingId);
+    return 'superseded';
+  }
   console.log('[recording-stt] phase 1 ready (transcript visible)', ev.recordingId);
 
   /** Phase 2 — wait for LLM, push title + summary as a follow-up update. */
@@ -700,7 +713,10 @@ async function runMerge(
       : {}),
     ...(summaryKeyFailure ? { aiSummaryError: summaryKeyFailure } : {}),
   }).then(
-    () => true,
+    (r) => {
+      if (r.superseded) console.log('[recording-stt] phase 2 superseded; no emails', ev.recordingId);
+      return !r.superseded;
+    },
     (e: unknown) => {
       console.warn('[recording-stt] phase 2 complete-stt failed', ev.recordingId, errMessage(e));
       return false;
@@ -732,4 +748,5 @@ async function runMerge(
       )
       .catch((e) => console.warn('[recording-stt] participant-notify request failed', e));
   }
+  return 'published';
 }

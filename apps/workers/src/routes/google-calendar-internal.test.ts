@@ -503,6 +503,8 @@ describe('recording start', () => {
     await connect();
     google.events = eventsResponse([inProgressEvent()]);
     const { recordingId } = await startRecording({ sourceUrl: MEET });
+    // Finalized (as the recorder's Stop does): complete-stt never publishes over `uploading`.
+    await run(`UPDATE recordings SET status = 'processing' WHERE id = ?1`, recordingId);
     const done = await call('/recording/complete-stt', {
       recordingId,
       transcriptMarkdown: '## Transcript',
@@ -514,6 +516,7 @@ describe('recording start', () => {
     // Without a calendar match the AI title still fills an empty title, as before.
     await run(`DELETE FROM google_calendar_connections`);
     const plain = await startRecording({ sourceUrl: MEET });
+    await run(`UPDATE recordings SET status = 'processing' WHERE id = ?1`, plain.recordingId);
     await call('/recording/complete-stt', {
       recordingId: plain.recordingId,
       transcriptMarkdown: '## Transcript',

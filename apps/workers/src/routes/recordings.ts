@@ -75,16 +75,21 @@ async function saveRecordingMoments(
   now: number
 ): Promise<void> {
   if (!moments || moments.length === 0) return;
-  const have = await db
-    .prepare('SELECT COUNT(*) AS n FROM recording_moments WHERE recording_id = ?1')
+  const stored = await db
+    .prepare('SELECT id FROM recording_moments WHERE recording_id = ?1')
     .bind(recordingId)
-    .first<{ n: number }>();
-  const room = MAX_RECORDING_MOMENTS - (have?.n ?? 0);
+    .all<{ id: string }>();
+  const have = new Set((stored.results ?? []).map((r) => r.id));
+  const room = MAX_RECORDING_MOMENTS - have.size;
   if (room <= 0) return;
+  // A resend repeats the moments already stored: take the room left from the new ones.
+  const seen = new Set<string>();
+  const fresh = moments.filter((m) => !have.has(m.id) && !seen.has(m.id) && seen.add(m.id));
+  if (fresh.length === 0) return;
   const stmt = db.prepare(
     'INSERT INTO recording_moments (recording_id, id, offset_ms, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (recording_id, id) DO NOTHING'
   );
-  const rows = moments.slice(0, room).map((m) => {
+  const rows = fresh.slice(0, room).map((m) => {
     const label = m.label?.trim() ? m.label.trim().slice(0, 200) : null;
     return stmt.bind(recordingId, m.id, m.offsetMs, label, now);
   });
@@ -106,6 +111,28 @@ const MAX_LIVE_TAB_STT_BYTES = 6 * 1024 * 1024;
 function maxPartIndex(createdAtSec: number | null, nowSec: number): number {
   if (createdAtSec == null) return 100_000;
   return Math.min(100_000, Math.floor(Math.max(0, nowSec - createdAtSec) / 5) + 60);
+}
+
+/**
+ * The recording was finished without its recorder's Stop (the reconciler saw it go quiet, or its
+ * unload beacon) but the recorder is back: a heartbeat or a part arrived. Reopen it, so the rest of
+ * the meeting uploads normally and its own finalize merges once, instead of a full re-merge per
+ * part. A merge still running for the early finish is ignored when it reports (complete-stt
+ * phase 1 never publishes over `uploading`). Only 1.2.0+ recorders (with a heartbeat) qualify.
+ */
+async function reopenAutoFinalizedRecording(db: NonNullable<PaperBindings['DB']>, recordingId: string, now: number): Promise<boolean> {
+  const r = await db
+    .prepare(
+      `UPDATE recordings SET status = 'uploading', auto_finalized_at = NULL, ended_at = NULL, processing_since = NULL,
+         stt_attempts = 0, merge_error = NULL, client_seen_at = ?2, updated_at = ?2
+       WHERE id = ?1 AND auto_finalized_at IS NOT NULL AND client_seen_at IS NOT NULL
+         AND status IN ('processing', 'ready', 'failed')`
+    )
+    .bind(recordingId, now)
+    .run();
+  const reopened = (r.meta?.changes ?? 0) > 0;
+  if (reopened) console.log('[recordings] recorder came back; reopened', recordingId);
+  return reopened;
 }
 
 async function requeueMergeAfterLatePart(
@@ -420,10 +447,14 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
       console.warn('[recordings] part STT enqueue failed', rid, part, q.error);
     }
   }
-  if (!existed && (row.status === 'processing' || row.status === 'ready' || row.status === 'failed')) {
-    // Late part (extension flushed its offline queue after finalize): re-run the merge so the
-    // transcript includes it. The merge is idempotent (segments are replaced).
-    await requeueMergeAfterLatePart(c.env, workspaceId, rid, row.r2_prefix);
+  if (row.status === 'processing' || row.status === 'ready' || row.status === 'failed') {
+    if (await reopenAutoFinalizedRecording(c.env.DB, rid, now)) {
+      // The recorder is back: its own finalize merges everything once.
+    } else if (!existed) {
+      // Late part (extension flushed its offline queue after finalize): re-run the merge so the
+      // transcript includes it. The merge is idempotent (segments are replaced).
+      await requeueMergeAfterLatePart(c.env, workspaceId, rid, row.r2_prefix);
+    }
   }
   return c.json({ ok: true, r2Key: key, partIndex: part, sizeBytes: size, checksum });
 });
@@ -643,6 +674,8 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   await saveRecordingMoments(c.env.DB, rid, p.data.moments, nowSec);
   if (rec.status === 'processing' || rec.status === 'ready') {
     if (!p.data.interrupted && rec.r2_prefix) {
+      // The recorder's own finalize: it is done, so a late heartbeat must not reopen the row.
+      await c.env.DB.prepare('UPDATE recordings SET auto_finalized_at = NULL WHERE id = ?1').bind(rid).run();
       await extendFinalizedRecording(c.env, workspaceId, { ...rec, r2_prefix: rec.r2_prefix }, p.data, nowSec);
     }
     return c.json({ ok: true, alreadyFinalized: true });
@@ -701,7 +734,9 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     workspaceId,
     recordingId: rid,
     r2Prefix: rec.r2_prefix,
-    idempotencyKey: `rec-tx-${rid}`,
+    // Unique per finalize: a recording reopened after an early finish is finalized again, and jobs
+    // drop a repeated key for a few minutes. A retry of the same finalize still collapses.
+    idempotencyKey: `rec-tx-${rid}-${expectedParts}-${endAtSec}`,
     occurredAt: new Date().toISOString(),
     expectedParts,
     ...(wallClockSec != null ? { recordingWallClockSec: wallClockSec } : {}),
@@ -721,12 +756,15 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     }
   };
 
+  /** Unload beacon: the recorder may come back with more (see `reopenAutoFinalizedRecording`). */
+  const autoFinalizedAt = p.data.interrupted ? now : null;
+
   // No enqueue bridge (`PAPER_ENQUEUE_BASE_URL`): parts are already in R2 — still complete the row as successful (no 503 / no `failed`).
   if (!q.configured) {
     await c.env.DB.prepare(
-      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5 WHERE id = ?6'
+      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, auto_finalized_at = ?7 WHERE id = ?6'
     )
-      .bind('ready', expectedParts, startAtSec, endAtSec, now, rid)
+      .bind('ready', expectedParts, startAtSec, endAtSec, now, rid, autoFinalizedAt)
       .run();
     afterFinalizeDb();
     return c.json({
@@ -746,9 +784,9 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     // transcript forever); the scheduled reconciler re-drives STT once jobs is reachable again.
     console.error('[recordings/finalize] enqueue failed', { recordingId: rid, error: q.error });
     await c.env.DB.prepare(
-      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, processing_since = ?5, stt_attempts = 0, merge_error = ?7 WHERE id = ?6'
+      'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, processing_since = ?5, stt_attempts = 0, merge_error = ?7, auto_finalized_at = ?8 WHERE id = ?6'
     )
-      .bind('processing', expectedParts, startAtSec, endAtSec, now, rid, 'Transcription queue unreachable; will retry.')
+      .bind('processing', expectedParts, startAtSec, endAtSec, now, rid, 'Transcription queue unreachable; will retry.', autoFinalizedAt)
       .run();
     afterFinalizeDb();
     return c.json({
@@ -761,9 +799,9 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   }
 
   await c.env.DB.prepare(
-    'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, processing_since = ?5, stt_attempts = 0, merge_error = NULL WHERE id = ?6'
+    'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, processing_since = ?5, stt_attempts = 0, merge_error = NULL, auto_finalized_at = ?7 WHERE id = ?6'
   )
-    .bind('processing', expectedParts, startAtSec, endAtSec, now, rid)
+    .bind('processing', expectedParts, startAtSec, endAtSec, now, rid, autoFinalizedAt)
     .run();
   afterFinalizeDb();
   return c.json({ ok: true, enqueue: q });
@@ -806,10 +844,17 @@ app.post('/workspaces/:ws/recordings/:rid/heartbeat', requireExtensionAuth, asyn
   if (!row || row.user_id !== ext.sub) {
     return c.json({ error: 'Not found' }, 404);
   }
+  const now = Math.floor(Date.now() / 1000);
   if (row.status === 'uploading') {
     await c.env.DB.prepare("UPDATE recordings SET client_seen_at = ?1 WHERE id = ?2 AND status = 'uploading'")
-      .bind(Math.floor(Date.now() / 1000), rid)
+      .bind(now, rid)
       .run();
+  } else if (
+    (row.status === 'processing' || row.status === 'ready' || row.status === 'failed') &&
+    (await reopenAutoFinalizedRecording(c.env.DB, rid, now))
+  ) {
+    // Finished early while the recorder was offline or asleep; it is still recording.
+    return c.json({ ok: true, status: 'uploading', reopened: true });
   }
   return c.json({ ok: true, status: row.status });
 });

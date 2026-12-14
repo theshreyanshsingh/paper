@@ -376,11 +376,17 @@ app.post('/recording/complete-stt', requireInternal, async (c) => {
       .first<{ ai_summary_markdown: string | null }>();
     const nextAi =
       p.data.aiSummaryMarkdown !== undefined ? p.data.aiSummaryMarkdown : cur?.ai_summary_markdown ?? null;
-    await c.env.DB.prepare(
-      `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = ?6 WHERE id = ?5`
+    // Never over `uploading`: the recording was reopened (its recorder came back after an early
+    // finish), so this merge is out of date and the recorder's own finalize runs a new one.
+    const r = await c.env.DB.prepare(
+      `UPDATE recordings SET status = ?1, updated_at = ?2, transcript_markdown = ?3, ai_summary_markdown = ?4, merge_error = ?6
+       WHERE id = ?5 AND status <> 'uploading'`
     )
       .bind('ready', at, p.data.transcriptMarkdown, nextAi, p.data.recordingId, summaryError)
       .run();
+    if ((r.meta?.changes ?? 0) === 0) {
+      return c.json({ ok: true, superseded: true });
+    }
   } else {
     /**
      * Phase 2 (no transcript in the body): title and AI summary for the transcript phase 1 published.
