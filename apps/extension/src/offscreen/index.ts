@@ -1,6 +1,7 @@
 import type { RecordingMode } from '@paper/shared';
-import { deletePart, mutateRecording, putPart as queuePart, putRecording } from '../lib/upload-queue';
+import { deletePart, deleteRecording, mutateRecording, putPart as queuePart, putRecording } from '../lib/upload-queue';
 import { configureUploader, isDraining, kickDrain, pendingPartsFor, resumeAll, uploadBlobDirect, waitForFinalized } from './uploader';
+import { createSegmenter, type Segmenter } from './segmenter';
 
 const CHUNK_MS = 20_000;
 
@@ -56,8 +57,8 @@ async function getMicrophone(): Promise<MediaStream> {
 type RecordingHandle = {
   media: MediaStream;
   releaseCapture: () => void;
-  recorder: MediaRecorder | null;
-  segmentTimer: number | null;
+  /** Cuts the capture into standalone 20 s WebM parts (see `segmenter.ts`). */
+  segmenter: Segmenter | null;
   stopping: boolean;
   /** Set once capture ended; resolves after finalize (or after STOP_WAIT_MS with uploads continuing). */
   finished: Promise<StopResult> | null;
@@ -69,16 +70,8 @@ type RecordingHandle = {
   recordingId: string;
   /** `Date.now()` right after capture starts (ms since epoch) — for accurate server `started_at` on finalize. */
   mediaStartedAtMs: number;
-  finishRecording?: (mediaEndedAtMs: number) => Promise<StopResult>;
-  /**
-   * True between any `rec.stop()` (segment rollover or source ended) and its `onstop`. During that
-   * gap the recorder is already `inactive` but the last segment has not been queued yet — Stop must
-   * wait for `onstop` (which sees `stopping` and finishes) instead of finishing immediately.
-   */
-  awaitingOnstop: boolean;
-  /** Settles like `finished` once `finishRecording` was called (by onstop or directly). */
-  finishedSignal: Promise<StopResult>;
-  signalFinished: (p: Promise<StopResult>) => void;
+  /** Stop capture now (idempotent); resolves like `finished`. */
+  finishRecording?: () => Promise<StopResult>;
 };
 
 let current: RecordingHandle | null = null;
@@ -86,8 +79,8 @@ let current: RecordingHandle | null = null;
 let lastEnded: RecordingHandle | null = null;
 const documentLoadedAt = Date.now();
 
-function stopActiveMedia(h: RecordingHandle): void {
-  h.releaseCapture();
+/** `h` is no longer the live recording (its capture is released separately, see `finishRecording`). */
+function detachCurrent(h: RecordingHandle): void {
   if (current === h) {
     current = null;
     lastEnded = h;
@@ -442,8 +435,9 @@ function pickMime(mode: RecordingMode): string | undefined {
 async function startRecording(m: StartRecordingMessage): Promise<void> {
   if (current) {
     // A previous capture is still attached (e.g. service worker restarted and lost track of it).
-    // Finish it properly so its parts are uploaded and finalized instead of being discarded.
-    await stopRecorderAndWaitForR2().catch(() => undefined);
+    // Stop it so its parts are queued and finalized, but do not wait for its upload: the new stream
+    // id expires within seconds, so it has to be consumed right away.
+    void stopRecorderAndWaitForR2().catch(() => undefined);
   }
   const includeMicrophone = m.includeMicrophone !== false;
   const {
@@ -464,8 +458,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   const handle: RecordingHandle = {
     media,
     releaseCapture,
-    recorder: null,
-    segmentTimer: null,
+    segmenter: null,
     stopping: false,
     finished: null,
     writeChain: Promise.resolve(),
@@ -474,40 +467,27 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     workspaceId: m.workspaceId,
     recordingId: m.recordingId,
     mediaStartedAtMs: Date.now(),
-    awaitingOnstop: false,
-    finishedSignal: Promise.resolve({ finalized: true, pendingParts: 0 }),
-    signalFinished: () => undefined,
   };
-  handle.finishedSignal = new Promise<StopResult>((resolve) => {
-    // Resolving with a promise adopts its outcome.
-    handle.signalFinished = (p) => resolve(p);
-  });
 
   // Persist the recording before any media flows, so a crash at any point is recoverable.
-  await putRecording({
-    recordingId: handle.recordingId,
-    apiBase: handle.apiBase,
-    accessToken: handle.accessToken,
-    workspaceId: handle.workspaceId,
-    partsProduced: 0,
-    phase: 'recording',
-    captureStartSec: Math.floor(handle.mediaStartedAtMs / 1000),
-    captureEndSec: null,
-    droppedParts: 0,
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  });
-  current = handle;
-  lastEnded = null;
-  updateKeepalive();
-  kickDrain(handle.recordingId);
-
-  const clearSegmentTimer = (): void => {
-    if (handle.segmentTimer != null) {
-      clearTimeout(handle.segmentTimer);
-      handle.segmentTimer = null;
-    }
-  };
+  try {
+    await putRecording({
+      recordingId: handle.recordingId,
+      apiBase: handle.apiBase,
+      accessToken: handle.accessToken,
+      workspaceId: handle.workspaceId,
+      partsProduced: 0,
+      phase: 'recording',
+      captureStartSec: Math.floor(handle.mediaStartedAtMs / 1000),
+      captureEndSec: null,
+      droppedParts: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+  } catch (error) {
+    releaseCapture();
+    throw error;
+  }
 
   /** Write the part to IndexedDB (durable), then let the drain loop upload it. */
   const enqueuePart = (blob: Blob): void => {
@@ -542,13 +522,24 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
     });
   };
 
-  const finishRecording = (mediaEndedAtMs: number): Promise<StopResult> => {
+  /**
+   * End the capture (Stop, track ended, recorder failed). Synchronously stops the live recorder;
+   * once its last part is handed over, releases the tab / mic, waits for the part to be queued,
+   * marks the recording stopped and waits (bounded) for the upload to finalize. Idempotent.
+   */
+  const finishRecording = (): Promise<StopResult> => {
     if (handle.finished) {
       return handle.finished;
     }
-    clearSegmentTimer();
-    stopActiveMedia(handle);
+    handle.stopping = true;
+    const mediaEndedAtMs = Date.now();
+    const flushed = handle.segmenter ? handle.segmenter.stop() : Promise.resolve();
+    detachCurrent(handle);
     handle.finished = (async (): Promise<StopResult> => {
+      // The recorder is already stopped; release the capture only after its encoder delivered the
+      // last part (the segmenter gives up waiting after 10 s), as before.
+      await flushed;
+      handle.releaseCapture();
       await handle.writeChain;
       const startSec = Math.floor(handle.mediaStartedAtMs / 1000);
       const row = await mutateRecording(handle.recordingId, (r) => ({
@@ -577,60 +568,34 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
       updateKeepalive();
       return { finalized, pendingParts };
     })();
-    handle.signalFinished(handle.finished);
     return handle.finished;
   };
+  handle.finishRecording = finishRecording;
 
-  const startSegmentRecorder = (): void => {
-    if (handle.stopping || current !== handle) {
-      return;
-    }
-    let rec: MediaRecorder;
-    try {
-      rec = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
-    } catch (e) {
-      console.error('paper: could not create MediaRecorder; finishing recording', e);
-      handle.stopping = true;
-      void finishRecording(Date.now());
-      return;
-    }
-    handle.recorder = rec;
-    const chunks: Blob[] = [];
-    rec.ondataavailable = (e) => {
-      if (e.data.size > 0) {
-        chunks.push(e.data);
-      }
-    };
-    rec.onerror = (ev) => {
-      console.error('paper: MediaRecorder error', (ev as ErrorEvent).message);
-    };
-    rec.onstop = () => {
-      handle.awaitingOnstop = false;
-      clearSegmentTimer();
-      if (chunks.length > 0) {
-        enqueuePart(new Blob(chunks, { type: chunks[0]?.type || mimeType || 'video/webm' }));
-      }
-      if (handle.stopping || current !== handle) {
-        void finishRecording(Date.now());
-        return;
-      }
-      startSegmentRecorder();
-    };
-    try {
-      rec.start();
-    } catch (e) {
-      console.error('paper: MediaRecorder.start failed; finishing recording', e);
-      handle.stopping = true;
-      void finishRecording(Date.now());
-      return;
-    }
-    handle.segmentTimer = window.setTimeout(() => {
-      if (rec.state !== 'inactive') {
-        handle.awaitingOnstop = true;
-        rec.stop();
-      }
-    }, CHUNK_MS);
-  };
+  const segmenter = createSegmenter({
+    partMs: CHUNK_MS,
+    mimeType,
+    createRecorder: () => new MediaRecorder(media, mimeType ? { mimeType } : undefined),
+    onPart: enqueuePart,
+    onFatal: (error) => {
+      console.error('paper: MediaRecorder cannot continue; finishing recording', error);
+      void finishRecording();
+    },
+    log: (message, extra) => console.warn(`paper: ${message}`, extra ?? ''),
+  });
+  try {
+    segmenter.start();
+  } catch (error) {
+    // Nothing was recorded: drop the local row; the worker aborts the server row on this error.
+    releaseCapture();
+    await deleteRecording(handle.recordingId).catch(() => undefined);
+    throw error instanceof Error ? error : new Error(String(error));
+  }
+  handle.segmenter = segmenter;
+  current = handle;
+  lastEnded = null;
+  updateKeepalive();
+  kickDrain(handle.recordingId);
 
   const onSourceEnded = (track: MediaStreamTrack): void => {
     if (handle.stopping) {
@@ -640,18 +605,7 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
       '[paper] capture track ended (finishing recording)',
       JSON.stringify({ kind: track.kind, label: track.label, recordingId: m.recordingId })
     );
-    handle.stopping = true;
-    clearSegmentTimer();
-    if (handle.recorder && handle.recorder.state !== 'inactive') {
-      // A Stop arriving before this recorder's onstop must wait for it (last segment).
-      handle.awaitingOnstop = true;
-      handle.recorder.stop();
-      // Finish even if onstop never fires (recorder died with its track).
-      void waitForFinishOrForce(handle);
-    } else if (!handle.awaitingOnstop) {
-      void finishRecording(Date.now());
-    }
-    // else: the pending onstop sees `stopping` and finishes after queuing the last segment.
+    void finishRecording();
   };
   // Watch both the recorded tracks and the raw source tracks: when tab/system audio is mixed with
   // the mic through an AudioContext, the recorded track never ends even if the tab is closed.
@@ -659,27 +613,10 @@ async function startRecording(m: StartRecordingMessage): Promise<void> {
   watched.forEach((track) => {
     track.addEventListener('ended', () => onSourceEnded(track));
   });
-
-  handle.finishRecording = finishRecording;
-  startSegmentRecorder();
-}
-
-function waitForFinishOrForce(h: RecordingHandle): Promise<StopResult> {
-  return Promise.race([
-    h.finishedSignal,
-    new Promise<StopResult>((resolve) => {
-      setTimeout(() => {
-        if (!h.finished) {
-          console.warn('paper: MediaRecorder onstop did not fire; finishing recording');
-        }
-        resolve(h.finished ?? h.finishRecording!(Date.now()));
-      }, 10_000);
-    }),
-  ]);
 }
 
 /**
- * Stops the MediaRecorder, waits (bounded) for queued parts to upload and `/finalize` to succeed.
+ * Stops the capture, waits (bounded) for queued parts to upload and `/finalize` to succeed.
  * If the network is slow/down, returns `{ finalized: false }` and uploads continue in the
  * background (and after browser restarts) from the IndexedDB queue — nothing is lost.
  */
@@ -693,33 +630,7 @@ async function stopRecorderAndWaitForR2(): Promise<StopResult> {
     }
     return { finalized: true, pendingParts: 0 };
   }
-  if (h.finished) {
-    return h.finished;
-  }
-  h.stopping = true;
-  if (h.segmentTimer != null) {
-    clearTimeout(h.segmentTimer);
-    h.segmentTimer = null;
-  }
-  const rec = h.recorder;
-  if (!rec || rec.state === 'inactive') {
-    if (h.awaitingOnstop) {
-      // A rec.stop() (rollover or source ended) is pending: its onstop queues the last segment,
-      // sees `stopping`, and calls finishRecording. Wait for that rather than finishing without it.
-      return waitForFinishOrForce(h);
-    }
-    return h.finishRecording!(Date.now());
-  }
-  try {
-    rec.requestData();
-  } catch (e) {
-    console.warn('paper: MediaRecorder.requestData', e);
-  }
-  h.awaitingOnstop = true;
-  rec.stop();
-  // onstop queues the final segment, sees `stopping`, and calls finishRecording. Guard against a
-  // recorder that never fires onstop (track died mid-stop): finish anyway after 10 s.
-  return waitForFinishOrForce(h);
+  return h.finishRecording!();
 }
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {

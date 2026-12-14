@@ -75,11 +75,11 @@ Core logic:
 Responsibilities:
 
 - discover likely meeting tabs
-- start capture for either:
-  - tab capture via `chrome.tabCapture.getMediaStreamId`
-  - desktop/window/tab picker via `chrome.desktopCapture.chooseDesktopMedia`
+- start tab capture via `chrome.tabCapture.getMediaStreamId` (needs the activeTab grant from the toolbar-icon click on that tab)
 - call Worker `POST /recordings/start`
 - create the offscreen document
+- take the tab capture stream id only after both, immediately before sending it to the offscreen recorder: the id expires seconds after it is issued, and an unconsumed id blocks the tab ("active stream") until it navigates. If tab capture fails, the server row is aborted.
+- refuse a second start while one is in progress (`already_starting`) or a recording runs (`already_recording`)
 - send start and stop commands to the offscreen recorder
 - keep in-memory active recording state in the background worker
 
@@ -94,18 +94,13 @@ Entry:
 Responsibilities:
 
 - turn the stream id into a real `MediaStream`
-- create a `MediaRecorder`
-- emit chunks every 4 seconds
-- upload each chunk directly to the Worker
-- pause the recorder when too many uploads are in flight
+- cut the capture into standalone 20-second WebM parts (`src/offscreen/segmenter.ts`): each part comes from its own `MediaRecorder`, so each starts with a WebM header. At a boundary the next recorder is started before the previous one is stopped, in the same task, so no audio is dropped between parts (at most one ~10 ms audio buffer can land in both).
+- write each part to IndexedDB first (`src/lib/upload-queue.ts`), then upload it from there (`src/offscreen/uploader.ts`); uploads survive service-worker and browser restarts
 - finalize the recording when recording stops
 
 Important current behavior:
 
-- max in-flight uploads: 3
-- upload retries: 3 attempts
-- each chunk is hashed with SHA-256 before upload
-- stop triggers Worker `POST /finalize`
+- stop releases the tab and mic at once, waits for the last part to be queued, then waits up to 45 s for uploads and `POST /finalize`; anything left keeps uploading in the background
 
 ### 4. In-page UI
 
@@ -257,8 +252,8 @@ This is the current extension-to-backend path.
 3. Extension calls Worker:
    - `POST /v1/workspaces/:ws/recordings/start`
 4. Worker creates a D1 `recordings` row with status `uploading`
-5. Offscreen recorder starts and emits 4-second WebM chunks
-6. Each chunk is uploaded to:
+5. Offscreen recorder starts and emits standalone 20-second WebM parts (queued in IndexedDB)
+6. Each part is uploaded to:
    - `PUT /v1/workspaces/:ws/recordings/:rid/parts/:part`
 7. Worker stores bytes in R2 and part metadata in D1 `recording_parts`
 8. **Per part (when enqueue is configured):** Worker LPUSHes `recording.part.transcription.queued` (via `PAPER_ENQUEUE_BASE_URL` → jobs `/enqueue` → Redis). Jobs download **that part only** from R2, OpenRouter STT, and UPSERT `recording_part_stt` (`GET`/`POST` `/v1/internal/recording/:recordingId/part-stt`).
@@ -440,22 +435,9 @@ Owns:
 
 These are the places where the code is less complete than the architecture might suggest.
 
-### 1. The content-script adapters are not currently active
+### 1. No meeting-site content scripts
 
-Files:
-
-- `apps/extension/src/content/index.ts`
-- `apps/extension/src/adapters/google-meet.ts`
-- `apps/extension/src/adapters/teams-web.ts`
-- `apps/extension/src/adapters/zoom-web.ts`
-
-Current status:
-
-- no `content_scripts` entry in `manifest.json`
-- no content script entry in the main Vite build inputs
-- adapter code looks like placeholder UI, not integrated workflow
-
-So today, the extension works through toolbar click plus injected in-page panel, not site-native meeting DOM integrations.
+The extension has no `content_scripts`: it works through the toolbar click plus the injected in-page panel, not site-native meeting DOM integrations. The old placeholder adapters (`src/content/index.ts`, `src/adapters/*`) were never built or registered and were removed in 1.1.2. Wiring them in would need host permissions for every meeting site at install time and fragile DOM heuristics, and a false "call ended" would stop a recording early. Recording already stops on its own when the recorded tab is closed or leaves the meeting site.
 
 ### 2. The recording flow is separate from the meeting transcript flow
 

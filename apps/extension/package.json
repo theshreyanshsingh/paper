@@ -1,6 +1,6 @@
 {
   "name": "@paper/extension",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,7 @@
     "build": "vite build && vite build -c vite.inpage.config.ts && node ./scripts/verify-manifest.mjs",
     "lint": "eslint src",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node -e \"process.exit(0)\""
+    "test": "bun test ./test"
   },
   "dependencies": {
     "@paper/shared": "workspace:*"

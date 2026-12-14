@@ -236,6 +236,34 @@ export async function listMeetingCandidates(): Promise<MeetingCandidate[]> {
     .slice(0, 5);
 }
 
+/**
+ * The tab to record: the tab the user picked, else the tab whose panel asked (the one the user is
+ * looking at), else the active tab of the focused window.
+ */
+export async function resolveCaptureTab(
+  requestedTabId: number | undefined,
+  senderTabId: number | undefined
+): Promise<chrome.tabs.Tab & { id: number }> {
+  let tabId = requestedTabId ?? senderTabId;
+  if (typeof tabId !== 'number') {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    tabId = activeTab?.id;
+  }
+  if (typeof tabId !== 'number') {
+    throw new Error('Could not find an active tab to record. Switch to the tab you want to record and try again.');
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab || tab.id !== tabId) {
+    throw new Error('The tab to record is gone. Switch to your meeting tab and try again.');
+  }
+  return tab as chrome.tabs.Tab & { id: number };
+}
+
+/**
+ * A `tabCapture` stream id is single-use and expires a few seconds after it is issued; an id that
+ * is never consumed also leaves the tab "with an active stream" until it navigates. So it is only
+ * requested right before the offscreen recorder consumes it (see `startCaptureWithMode`).
+ */
 export function getTabStreamId(tabId: number): Promise<string> {
   return new Promise((resolve, reject) => {
     chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
@@ -261,29 +289,51 @@ async function abortRecording(apiBase: string, accessToken: string, workspaceId:
   }).catch(() => undefined);
 }
 
+/** Set while a start is in progress, so two Record clicks (or two panels) cannot start two recordings. */
+let startInFlight = false;
+
+/** True while `startCaptureWithMode` runs (tests / state reporting). */
+export function isCaptureStarting(): boolean {
+  return startInFlight;
+}
+
 export async function startCaptureWithMode(
   mode: RecordingMode,
-  preObtained: { streamId: string; pickedKind: 'tab' | 'desktop'; pickedTabInfo?: chrome.tabs.Tab },
+  tab: chrome.tabs.Tab & { id: number },
   includeMicrophone: boolean,
   displayTitle?: string,
   participantEmails?: string[]
 ): Promise<void> {
-  // Never silently stop a recording running in another tab to start this one (that also left the
-  // new stream id to expire while the old recording finalized). The panel offers Stop instead.
+  // Checked and set before the first await: a second start while this one runs is refused.
+  if (startInFlight) {
+    throw captureStartError('Paper is already starting a recording.', PAPER_CAPTURE_ERROR.ALREADY_STARTING);
+  }
+  startInFlight = true;
+  try {
+    await startCaptureOnce(mode, tab, includeMicrophone, displayTitle, participantEmails);
+  } finally {
+    startInFlight = false;
+  }
+}
+
+async function startCaptureOnce(
+  mode: RecordingMode,
+  tab: chrome.tabs.Tab & { id: number },
+  includeMicrophone: boolean,
+  displayTitle?: string,
+  participantEmails?: string[]
+): Promise<void> {
+  // Never silently stop a recording running in another tab to start this one. The panel offers Stop instead.
   await syncCaptureStateWithOffscreen().catch(() => undefined);
   if (state === 'capturing') {
     throw captureStartError(ALREADY_RECORDING_MESSAGE, PAPER_CAPTURE_ERROR.ALREADY_RECORDING);
   }
-  const { streamId, pickedKind, pickedTabInfo } = preObtained;
-  console.log('paper bg: startCaptureWithMode begin', {
-    mode,
-    pickedKind,
-    targetTitle: pickedTabInfo?.title,
-  });
+  const pickedKind = 'tab' as const;
+  console.log('paper bg: startCaptureWithMode begin', { mode, tabId: tab.id, targetTitle: tab.title });
 
   const session = await getSession();
   if (!session) {
-    throw new Error('Sign in with “Sign in in browser” first.');
+    throw new Error('Sign in to Paper first.');
   }
   const apiBase = (await getApiBaseUrl()).replace(/\/$/, '');
   const workspaceId = session.workspaceId?.trim() || (await getWorkspaceId());
@@ -313,13 +363,13 @@ export async function startCaptureWithMode(
         },
         body: JSON.stringify({
           captureMode: mode === 'video' ? 'video' : 'audio',
-          sourceType: pickedKind === 'tab' ? 'tab' : 'screen',
+          sourceType: 'tab',
           title: (() => {
             const t = displayTitle?.trim() ?? '';
             return t.length > 0 ? t : null;
           })(),
-          sourceTabTitle: pickedTabInfo?.title?.trim() ?? null,
-          sourceUrl: pickedTabInfo?.url ?? null,
+          sourceTabTitle: tab.title?.trim() ?? null,
+          sourceUrl: tab.url ?? null,
           ...(normalizedParticipants.length > 0 ? { participantEmails: normalizedParticipants } : {}),
         }),
       }
@@ -327,7 +377,7 @@ export async function startCaptureWithMode(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('paper bg: recordings/start fetch failed', message);
-    throw new Error(`Could not reach the Paper API at ${apiBase}. Is the worker running? (${message})`);
+    throw new Error(`Could not reach the Paper API at ${apiBase}. (${message})`);
   }
   if (!startRes.ok) {
     const t = await startRes.text();
@@ -342,20 +392,30 @@ export async function startCaptureWithMode(
     throw new Error('Invalid start response');
   }
   console.log('paper bg: recording row created', { recordingId: started.recordingId });
-  await ensureOffscreenDocument();
-  console.log('paper bg: offscreen document ready');
-  const response = (await chrome.runtime.sendMessage({
-    target: 'paper-offscreen',
-    type: 'PAPER_OFFSCREEN_START_RECORDING',
-    streamId,
-    sourceKind: pickedKind,
-    mode,
-    includeMicrophone,
-    apiBase,
-    accessToken: session.accessToken,
-    workspaceId,
-    recordingId: started.recordingId,
-  })) as OffscreenResponse | undefined;
+  let response: OffscreenResponse;
+  try {
+    await ensureOffscreenDocument();
+    console.log('paper bg: offscreen document ready');
+    // Requested only now, right before the recorder consumes it: the id expires seconds after it is
+    // issued, and the server round trip and offscreen startup above can take longer than that.
+    const streamId = await getTabStreamId(tab.id);
+    response = (await chrome.runtime.sendMessage({
+      target: 'paper-offscreen',
+      type: 'PAPER_OFFSCREEN_START_RECORDING',
+      streamId,
+      sourceKind: pickedKind,
+      mode,
+      includeMicrophone,
+      apiBase,
+      accessToken: session.accessToken,
+      workspaceId,
+      recordingId: started.recordingId,
+    })) as OffscreenResponse;
+  } catch (error) {
+    // No capture started: the server row would otherwise sit in "recording" forever.
+    await abortRecording(apiBase, session.accessToken, workspaceId, started.recordingId);
+    throw error;
+  }
   console.log('paper bg: offscreen start response', response);
   if (!response?.ok) {
     await abortRecording(apiBase, session.accessToken, workspaceId, started.recordingId);
@@ -364,8 +424,8 @@ export async function startCaptureWithMode(
       response && !response.ok ? response.code : undefined
     );
   }
-  capturedSourceTabId = typeof pickedTabInfo?.id === 'number' ? pickedTabInfo.id : null;
-  capturedSourceHost = hostOf(pickedTabInfo?.url);
+  capturedSourceTabId = tab.id;
+  capturedSourceHost = hostOf(tab.url);
   active = {
     recordingId: started.recordingId,
     recordingPageUrl: started.recordingPageUrl,

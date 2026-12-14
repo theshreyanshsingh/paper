@@ -28,5 +28,6 @@ export const PAPER_CAPTURE_SIGNAL_KEY = 'paperCaptureSignal' as const;
 export const PAPER_CAPTURE_ERROR = {
   MIC_DENIED: 'mic_denied',
   ALREADY_RECORDING: 'already_recording',
+  /** Another start (double click, or a panel in another tab) is still in progress. */
+  ALREADY_STARTING: 'already_starting',
 } as const;
-
