@@ -30,6 +30,8 @@ import {
 } from '@/lib/stt-model-options';
 import { RecordingAttendeesModal } from './recording-attendees-modal';
 import { RecordingPlaybackBar, type RecordingPlaybackBarHandle } from './recording-playback-bar';
+import { RecordingMomentsList } from './recording-moments-list';
+import { momentsBySegment } from '@/lib/recording-moments';
 import { RecordingReprocessModal } from './recording-reprocess-modal';
 
 type Row = {
@@ -67,6 +69,8 @@ type Row = {
   uiLanguageId?: string;
   /** Locales with a saved translation (`recording_language_variants`). */
   availableTranslationLocales?: string[];
+  /** Moments marked while recording (extension 1.2.0+). */
+  moments?: Array<{ id: string; offsetMs: number; label: string | null }>;
   transcriptSegments: Array<{
     id: string;
     sequence: number;
@@ -1175,6 +1179,7 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
               : 'recording-tab-transcript'
           }
         >
+          {!summaryEditing ? <RecordingMomentsList moments={row.moments} segments={row.transcriptSegments} /> : null}
           {summaryEditing ? (
             <>
               <div
@@ -1319,14 +1324,25 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
               </div>
             ) : (
               <ul className="m-0 min-h-[min(120px,28vh)] list-none space-y-3.5 p-0">
-                {row.transcriptSegments.map((s) => (
-                  <li key={s.id} className="text-xs leading-relaxed text-neutral-800">
-                    <span className="mr-2 inline-block min-w-[8.5rem] align-top font-mono text-[11px] tabular-nums text-neutral-500">
-                      [{formatTranscriptRange(s.startMs, s.endMs)}]
-                    </span>
-                    <span className="align-top">{s.text.replace(/\n+/g, ' ').trim()}</span>
-                  </li>
-                ))}
+                {(() => {
+                  const marked = momentsBySegment(row.moments, row.transcriptSegments);
+                  return row.transcriptSegments.map((s) => (
+                    <li
+                      key={s.id}
+                      className={`text-xs leading-relaxed text-neutral-800${
+                        marked.has(s.id) ? ' -mx-1.5 rounded-md bg-amber-50 px-1.5 py-1' : ''
+                      }`}
+                    >
+                      <span className="mr-2 inline-block min-w-[8.5rem] align-top font-mono text-[11px] tabular-nums text-neutral-500">
+                        [{formatTranscriptRange(s.startMs, s.endMs)}]
+                      </span>
+                      {marked.has(s.id) ? (
+                        <span className="mr-1.5 align-top text-[11px] font-semibold text-amber-800">Marked</span>
+                      ) : null}
+                      <span className="align-top">{s.text.replace(/\n+/g, ' ').trim()}</span>
+                    </li>
+                  ));
+                })()}
               </ul>
             )
           ) : (

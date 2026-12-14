@@ -64,6 +64,8 @@ export type RecordingLookup = Omit<
   uiLanguageId?: string;
   /** Locales with a saved translated snapshot (`recording_language_variants`). */
   availableTranslationLocales?: string[];
+  /** Moments marked while recording (extension 1.2.0+): position on the transcript timeline. */
+  moments?: Array<{ id: string; offsetMs: number; label: string | null }>;
   transcriptSegments: Array<{
     id: string;
     sequence: number;
