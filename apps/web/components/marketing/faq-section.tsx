@@ -31,9 +31,9 @@ export function FaqSection() {
           {homeFaqEntries.map((f) => (
             <details
               key={f.q}
-              className="paper-faq group rounded-xl border border-neutral-200 bg-white px-4 py-3 open:border-neutral-300"
+              className="paper-faq group rounded-xl border border-neutral-200 bg-white px-4 py-1 open:border-neutral-300 open:pb-3"
             >
-              <summary className="flex cursor-pointer list-none items-start justify-between gap-4 pr-0 text-left [&::-webkit-details-marker]:hidden">
+              <summary className="flex min-h-11 cursor-pointer list-none items-center py-2 justify-between gap-4 pr-0 text-left [&::-webkit-details-marker]:hidden">
                 <span className="min-w-0 font-sans text-sm font-medium leading-snug text-neutral-900">
                   {f.q}
                 </span>

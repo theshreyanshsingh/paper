@@ -322,8 +322,10 @@ app.post('/recording/mark-failed', requireInternal, async (c) => {
   const r = await c.env.DB.prepare(
     "UPDATE recordings SET status = 'failed', merge_error = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('processing', 'uploading')"
   )
-    .bind((p.data.error ?? 'Transcription failed').slice(0, 1_000), now, p.data.recordingId)
+    // `merge_error` is shown to users: store a fixed message and keep the technical detail in logs.
+    .bind('Transcription failed after several attempts. Use Regenerate to try again.', now, p.data.recordingId)
     .run();
+  if (p.data.error) console.warn('[internal/mark-failed]', p.data.recordingId, p.data.error.slice(0, 1_000));
   return c.json({ ok: true, updated: (r.meta?.changes ?? 0) > 0 });
 });
 

@@ -8,7 +8,7 @@ type Props = { className?: string };
 const T = { fontFamily: 'inherit' } as const;
 
 /** Browser window with a meeting on the left and the Paper panel recording + transcribing on the right. */
-export function HeroGraphic({ className }: Props) {
+export function HeroGraphic({ className, variant = 'full' }: Props & { variant?: 'full' | 'panel' }) {
   const tiles = [
     { x: 40, y: 104, name: 'Maya' },
     { x: 330, y: 104, name: 'Daniel' },
@@ -23,7 +23,14 @@ export function HeroGraphic({ className }: Props) {
     { t: '02:05', w: [230, 90] },
   ];
   return (
-    <svg viewBox="0 0 1000 580" className={className} role="img" aria-label="Paper recording a meeting in Chrome and writing the transcript" style={T}>
+    <svg
+      // On phones only the Paper panel is shown (cropped viewBox) so the text stays legible.
+      viewBox={variant === 'panel' ? '614 78 372 488' : '0 0 1000 580'}
+      className={className}
+      role="img"
+      aria-label="Paper recording a meeting in Chrome and writing the transcript"
+      style={T}
+    >
       {/* window */}
       <rect x="1" y="1" width="998" height="578" rx="22" className="fill-white stroke-neutral-200" strokeWidth="2" />
       <path d="M1 23a22 22 0 0 1 22-22h954a22 22 0 0 1 22 22v41H1z" className="fill-neutral-50" />

@@ -162,20 +162,7 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
   color: transparent;
 }
 
-/* Mascot blink (marketing). Disabled for users who prefer reduced motion. */
-@keyframes paper-blink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  95% { transform: scaleY(0.1); }
-}
-.paper-blink {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: paper-blink 4.8s infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .paper-blink { animation: none; }
-}
-
+/* Floating feature tiles (marketing hero). */
 @keyframes paper-float {
   0%, 100% { transform: translateY(0); }
   50% { transform: translateY(-8px); }
@@ -184,4 +171,9 @@ html.landing-scrollbar-hidden::-webkit-scrollbar {
 .paper-float-slow { animation: paper-float 7s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) {
   .paper-float, .paper-float-slow { animation: none; }
+}
+
+/* Marketing anchors (#features, #faq, …) land below the sticky 4rem header. */
+section[id] {
+  scroll-margin-top: 4rem;
 }

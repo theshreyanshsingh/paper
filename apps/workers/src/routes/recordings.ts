@@ -44,6 +44,19 @@ const finalizeBodySchema = z.object({
 
 const app = new Hono<{ Bindings: PaperBindings; Variables: ExtAuthVariables }>();
 
+/** Largest single part upload accepted (bytes). */
+const MAX_PART_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Upper bound on part indexes for a recording created at `createdAtSec`. The extension cuts a part
+ * every 20 s; allow 4x that rate plus slack (track restarts make short parts). This stops a client
+ * from uploading tiny parts at arbitrary indexes, each of which would queue STT and a full re-merge.
+ */
+function maxPartIndex(createdAtSec: number | null, nowSec: number): number {
+  if (createdAtSec == null) return 100_000;
+  return Math.min(100_000, Math.floor(Math.max(0, nowSec - createdAtSec) / 5) + 60);
+}
+
 async function requeueMergeAfterLatePart(
   env: PaperBindings,
   workspaceId: string,
@@ -190,12 +203,27 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
     return c.json({ error: 'Invalid part' }, 400);
   }
   const row = await c.env.DB.prepare(
-    'SELECT id, user_id, r2_prefix, workspace_id, status FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, r2_prefix, workspace_id, status, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(rid, workspaceId)
-    .first<{ id: string; user_id: string; r2_prefix: string | null; workspace_id: string; status: string }>();
+    .first<{
+      id: string;
+      user_id: string;
+      r2_prefix: string | null;
+      workspace_id: string;
+      status: string;
+      created_at: number | null;
+    }>();
   if (!row || row.user_id !== ext.sub) {
     return c.json({ error: 'Not found' }, 404);
+  }
+  if (part > maxPartIndex(row.created_at, Math.floor(Date.now() / 1000))) {
+    return c.json({ error: 'Invalid part' }, 400);
+  }
+  const declaredLen = Number(c.req.header('content-length') ?? '');
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_PART_BYTES) {
+    // Reject before buffering the body (the isolate has ~128 MB).
+    return c.json({ error: 'Part too large' }, 413);
   }
   if (row.status === 'aborted') {
     // 410 tells the extension's upload queue to drop this recording instead of retrying forever.
@@ -214,7 +242,7 @@ app.put('/workspaces/:ws/recordings/:rid/parts/:part', requireExtensionAuth, asy
   if (size < 1) {
     return c.json({ error: 'Empty body' }, 400);
   }
-  if (size > 50 * 1024 * 1024) {
+  if (size > MAX_PART_BYTES) {
     return c.json({ error: 'Part too large' }, 413);
   }
   const checksum = c.req.header('x-paper-part-sha256') ?? c.req.header('X-Paper-Part-Sha256') ?? null;
@@ -440,7 +468,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     return c.json({ error: p.error.flatten() }, 400);
   }
   const rec = await c.env.DB.prepare(
-    'SELECT id, user_id, r2_prefix, uploaded_parts, expected_parts, status, started_at, ended_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
+    'SELECT id, user_id, r2_prefix, uploaded_parts, expected_parts, status, started_at, ended_at, created_at FROM recordings WHERE id = ?1 AND workspace_id = ?2'
   )
     .bind(rid, workspaceId)
     .first<{
@@ -452,6 +480,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
       status: string;
       started_at: number | null;
       ended_at: number | null;
+      created_at: number | null;
     }>();
   if (!rec || rec.user_id !== ext.sub) {
     return c.json({ error: 'Not found' }, 404);
@@ -483,8 +512,16 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
   if (rec.uploaded_parts < p.data.expectedParts) {
     console.warn('[recordings/finalize] partial upload', { recordingId: rid, uploaded: rec.uploaded_parts, expected: p.data.expectedParts });
   }
-  const expectedParts = Math.max(p.data.expectedParts, rec.uploaded_parts);
   const now = Math.floor(Date.now() / 1000);
+  /**
+   * Never trust a client count beyond what could exist: with `allowPartial` the client may claim
+   * parts that never arrived, and `expected_parts` drives R2 fallback reads in jobs.
+   */
+  const claimed = p.data.allowPartial ? Math.min(p.data.expectedParts, rec.uploaded_parts + 50) : p.data.expectedParts;
+  const expectedParts = Math.max(
+    rec.uploaded_parts,
+    Math.min(claimed, maxPartIndex(rec.created_at, now) + 1)
+  );
   const a = p.data.captureStartedAtSec;
   const b = p.data.captureEndedAtSec;
   /**
@@ -557,7 +594,7 @@ app.post('/workspaces/:ws/recordings/:rid/finalize', requireExtensionAuth, async
     await c.env.DB.prepare(
       'UPDATE recordings SET status = ?1, expected_parts = ?2, started_at = ?3, ended_at = ?4, updated_at = ?5, merge_error = ?7 WHERE id = ?6'
     )
-      .bind('processing', expectedParts, startAtSec, endAtSec, now, rid, `enqueue failed: ${(q.error ?? '').slice(0, 300)}`)
+      .bind('processing', expectedParts, startAtSec, endAtSec, now, rid, 'Transcription queue unreachable; will retry.')
       .run();
     afterFinalizeDb();
     return c.json({

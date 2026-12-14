@@ -6,6 +6,24 @@ import { PAPER_EXTENSION_BRIDGE, type PaperExtensionTokenResponse } from '@paper
 import { ExtensionConnectShell } from './extension-connect-shell';
 
 type Props = { state: string; extId: string };
+
+/** Chrome Web Store ID of the Paper extension. */
+const STORE_EXTENSION_ID = 'dgdceeledcbapfbkedodikhdbnbepkik';
+
+/**
+ * The page mints a 7-day session token and hands it to the extension named in `?extId=`.
+ * In production only Paper's own extension IDs may receive it, so another installed extension
+ * can't open this URL with its own ID and collect the token. Extra IDs (e.g. a beta listing):
+ * `NEXT_PUBLIC_PAPER_EXTENSION_IDS=id1,id2`. Dev builds allow any ID (unpacked IDs vary).
+ */
+function isAllowedExtensionId(id: string): boolean {
+  if (process.env.NODE_ENV !== 'production') return true;
+  const extra = (process.env.NEXT_PUBLIC_PAPER_EXTENSION_IDS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return id === STORE_EXTENSION_ID || extra.includes(id);
+}
 type ExtensionBridgeAck = { ok: true } | { ok: false; error?: string };
 
 function isBridgeAck(value: unknown): value is ExtensionBridgeAck {
@@ -61,6 +79,10 @@ export function ExtensionConnectClient({ state, extId }: Props) {
     };
 
     void (async () => {
+      if (!isAllowedExtensionId(extId)) {
+        finish('error', 'This sign-in link is not from the Paper extension. Open Paper from the Chrome toolbar and try again.');
+        return;
+      }
       try {
         const r = await fetch('/api/extension/token', { method: 'POST' });
         if (!r.ok) {

@@ -38,8 +38,7 @@ export function workerErrorResponse(
   if (code === 404) {
     return NextResponse.json({ ...extra, error: 'Not found' }, { status: 404 });
   }
-  return NextResponse.json(
-    { ...extra, error: error instanceof Error && error.message ? error.message : fallbackMessage },
-    { status: 502 }
-  );
+  // Don't echo upstream error text (it can contain internal URLs and Worker details); log it.
+  console.error('[worker]', fallbackMessage, error instanceof Error ? error.message : error);
+  return NextResponse.json({ ...extra, error: fallbackMessage }, { status: 502 });
 }

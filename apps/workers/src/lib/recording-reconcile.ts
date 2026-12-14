@@ -7,6 +7,11 @@ const STALE_UPLOADING_SEC = 2 * 60 * 60;
 /** `processing` without progress for this long ⇒ the STT job was lost or keeps failing. */
 const STALE_PROCESSING_SEC = 30 * 60;
 const MAX_STT_REDRIVES = 3;
+/**
+ * While the jobs service is unreachable a re-drive does not count as an attempt (the job never
+ * ran), so recordings wait out an outage instead of failing. Give up only after this long.
+ */
+const MAX_QUEUE_OUTAGE_SEC = 7 * 24 * 60 * 60;
 const BATCH = 25;
 
 type Row = {
@@ -45,7 +50,8 @@ async function enqueueMerge(env: PaperBindings, r: Row, parts: number, now: numb
  * 1. `uploading` with no new part for 2h: the extension died. Finalize with the parts we have
  *    (or fail the row if nothing was uploaded).
  * 2. `processing` with no progress for 30 min: the STT job was lost (queue down, jobs crash).
- *    Re-enqueue up to 3 times, then mark `failed` so the UI offers Regenerate.
+ *    Re-enqueue up to 3 times, then mark `failed` so the UI offers Regenerate. A re-drive that
+ *    could not reach the queue is not counted, so a jobs outage never fails recordings by itself.
  */
 export async function reconcileRecordings(env: PaperBindings): Promise<void> {
   if (!env.DB) return;
@@ -73,6 +79,11 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
       .run();
     if ((claimed.meta?.changes ?? 0) < 1) continue;
     const ok = await enqueueMerge(env, { ...r, ended_at: r.ended_at ?? r.updated_at }, r.uploaded_parts, now);
+    if (!ok) {
+      await env.DB.prepare('UPDATE recordings SET merge_error = ?1 WHERE id = ?2')
+        .bind('Transcription queue unreachable; will retry.', r.id)
+        .run();
+    }
     console.warn('[reconcile] auto-finalized abandoned upload', r.id, 'parts', r.uploaded_parts, 'enqueued', ok);
   }
 
@@ -83,6 +94,16 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
     .bind(now - STALE_PROCESSING_SEC, BATCH)
     .all<Row>();
   for (const r of stuck.results ?? []) {
+    const capturedAt = r.ended_at ?? r.started_at ?? r.updated_at;
+    if (now - capturedAt > MAX_QUEUE_OUTAGE_SEC) {
+      await env.DB.prepare(
+        "UPDATE recordings SET status = 'failed', merge_error = COALESCE(merge_error, ?1), updated_at = ?2 WHERE id = ?3 AND status = 'processing'"
+      )
+        .bind('Transcription could not be started for 7 days.', now, r.id)
+        .run();
+      console.warn('[reconcile] marked failed: never transcribed within 7 days', r.id);
+      continue;
+    }
     if (r.stt_attempts >= MAX_STT_REDRIVES) {
       await env.DB.prepare(
         "UPDATE recordings SET status = 'failed', merge_error = COALESCE(merge_error, ?1), updated_at = ?2 WHERE id = ?3 AND status = 'processing'"
@@ -101,7 +122,10 @@ export async function reconcileRecordings(env: PaperBindings): Promise<void> {
     const parts = Math.max(r.expected_parts ?? 0, r.uploaded_parts);
     const ok = await enqueueMerge(env, r, parts, now);
     if (!ok) {
-      await env.DB.prepare('UPDATE recordings SET merge_error = ?1 WHERE id = ?2')
+      // The job never reached the queue: give the attempt back so an outage can't exhaust retries.
+      await env.DB.prepare(
+        'UPDATE recordings SET stt_attempts = MAX(0, stt_attempts - 1), merge_error = ?1 WHERE id = ?2'
+      )
         .bind('Transcription queue unreachable; will retry.', r.id)
         .run();
     }

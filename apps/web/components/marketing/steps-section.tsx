@@ -1,9 +1,9 @@
-import { PaperMascot, type MascotProp, type MascotTone } from '@/components/marketing/mascot';
+import { FeatureGlyph, type GlyphIcon, type GlyphTone } from '@/components/marketing/feature-glyph';
 
-const stepLook: { tone: MascotTone; prop: MascotProp }[] = [
-  { tone: 'lime', prop: 'none' },
-  { tone: 'orange', prop: 'mic' },
-  { tone: 'violet', prop: 'lines' },
+const stepLook: { tone: GlyphTone; icon: GlyphIcon }[] = [
+  { tone: 'lime', icon: 'puzzle' },
+  { tone: 'orange', icon: 'tab' },
+  { tone: 'violet', icon: 'lines' },
 ];
 import { MotionSection } from '@/components/marketing/motion-section';
 import { mktKickerPill, mktSectionTitle, mktSerifTitle, mktWide } from '@/lib/marketing';
@@ -46,7 +46,7 @@ export function StepsSection() {
                 className={`p-8 md:p-10 ${i > 0 ? 'md:border-l md:border-neutral-200' : ''}`}
               >
                 <div className="flex items-center gap-3">
-                  <PaperMascot tone={stepLook[i]!.tone} prop={stepLook[i]!.prop} className="h-14 w-14" />
+                  <FeatureGlyph tone={stepLook[i]!.tone} icon={stepLook[i]!.icon} className="h-12 w-12" />
                   <p className="font-sans text-sm font-medium text-neutral-500">Step {s.n}</p>
                 </div>
                 <h3

@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { IconChrome } from '@/components/marketing/icon-chrome';
 import { HeroGraphic } from '@/components/marketing/illustrations';
-import { PaperMascot } from '@/components/marketing/mascot';
+import { FeatureGlyph } from '@/components/marketing/feature-glyph';
 import { MotionSection } from '@/components/marketing/motion-section';
 import { chromeExtensionUrl, mktButton, mktWide } from '@/lib/marketing';
 
@@ -17,19 +17,19 @@ export function HeroSection() {
       />
       <div className={`${mktWide} relative pt-16 pb-12 sm:pt-20 md:pt-24`}>
         <div className="relative mx-auto flex max-w-3xl flex-col items-center text-center">
-          <PaperMascot
-            tone="violet"
-            prop="mic"
-            className="paper-float absolute -right-4 top-10 hidden h-20 w-20 md:block lg:-right-24 lg:h-24 lg:w-24"
-          />
-          <PaperMascot
+          <FeatureGlyph
             tone="orange"
-            prop="chat"
-            className="paper-float-slow absolute -left-4 top-40 hidden h-16 w-16 md:block lg:-left-24 lg:h-20 lg:w-20"
+            icon="mic"
+            className="paper-float absolute -right-24 top-10 hidden h-20 w-20 xl:block"
+          />
+          <FeatureGlyph
+            tone="violet"
+            icon="chat"
+            className="paper-float-slow absolute -left-24 top-40 hidden h-16 w-16 xl:block"
           />
           <a
             href="#how-it-works"
-            className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 bg-white px-3 py-1 font-sans text-xs font-medium text-neutral-700 transition hover:border-neutral-300"
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-neutral-200 bg-white px-3 py-1.5 font-sans text-xs font-medium text-neutral-700 transition hover:border-neutral-300"
           >
             New: recordings survive crashes and dropped Wi‑Fi <span aria-hidden>→</span>
           </a>
@@ -60,7 +60,8 @@ export function HeroSection() {
         </div>
 
         <div className="mx-auto mt-14 max-w-5xl rounded-[1.75rem] border border-neutral-200 bg-neutral-50 p-2 sm:p-3">
-          <HeroGraphic className="block h-auto w-full" />
+          <HeroGraphic className="hidden h-auto w-full sm:block" />
+          <HeroGraphic variant="panel" className="mx-auto block h-auto w-full max-w-sm sm:hidden" />
         </div>
       </div>
     </MotionSection>

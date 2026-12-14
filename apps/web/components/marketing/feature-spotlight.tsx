@@ -30,11 +30,11 @@ export function FeatureSpotlight({
   return (
     <MotionSection className="bg-white" id={id}>
       <div
-        className={`${mktWide} flex flex-col gap-8 py-14 sm:py-20 md:flex-row md:items-center md:gap-12 lg:gap-16 ${
-          align === 'right' ? 'md:flex-row-reverse' : ''
+        className={`${mktWide} flex flex-col gap-8 py-14 sm:py-20 lg:flex-row lg:items-center lg:gap-16 ${
+          align === 'right' ? 'lg:flex-row-reverse' : ''
         }`}
       >
-        <div className="min-w-0 md:w-[42%]">
+        <div className="min-w-0 max-w-2xl lg:w-[42%] lg:max-w-none">
           <p className={mktKickerPill}>{kicker}</p>
           <h2 className={mktSectionTitle}>
             {title}

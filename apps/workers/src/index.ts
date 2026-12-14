@@ -20,7 +20,6 @@ app.use(
       'Last-Event-ID',
       'X-Request-Id',
       'X-Workspace-Id',
-      'X-Paper-Internal',
       'Authorization',
     ],
     exposeHeaders: ['X-Request-Id'],

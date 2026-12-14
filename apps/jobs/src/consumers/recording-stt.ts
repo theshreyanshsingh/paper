@@ -300,8 +300,22 @@ export async function processRecordingTranscription(
   if (locked !== 'OK') {
     throw deferError(`merge already running for ${ev.recordingId}`, 60_000);
   }
+  const startedAt = Date.now();
+  const lastStartKey = `paper:merge:last-start:${ev.recordingId}`;
   try {
+    /**
+     * Coalesce: a merge reads every part in R2, so a request queued before the last *successful*
+     * merge started is already covered (bursts of late parts / re-drives collapse to ~2 merges).
+     * 5 s margin for clock skew between the Worker (which stamps `occurredAt`) and this host.
+     */
+    const requestedAt = ev.occurredAt ? Date.parse(ev.occurredAt) : Number.NaN;
+    const lastStart = Number((await ctx.redis.get(lastStartKey).catch(() => null)) ?? 0);
+    if (Number.isFinite(requestedAt) && lastStart > 0 && requestedAt + 5_000 < lastStart) {
+      console.log('[recording-stt] skip: already merged after this request', ev.recordingId);
+      return;
+    }
     await runMerge(ev, ctx, base);
+    await ctx.redis.set(lastStartKey, String(startedAt), 'EX', 30 * 24 * 3600).catch(() => undefined);
   } finally {
     // Release only our own lock.
     await ctx.redis

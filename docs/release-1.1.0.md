@@ -20,6 +20,9 @@ Deploy in this order. Each step is backwards compatible with the one before it.
 4. **Web app** (Vercel).
 5. **Extension 1.1.0** (Chrome Web Store). Older extensions keep working with the new backend.
 
+If you publish the extension under any ID other than the Chrome Web Store listing
+(`dgdceeledcbapfbkedodikhdbnbepkik`), set `NEXT_PUBLIC_PAPER_EXTENSION_IDS` on the web app.
+
 ## What was broken and what changed
 
 ### Extension: recordings dying mid-way / nothing reaching the backend
@@ -85,9 +88,9 @@ Deploy in this order. Each step is backwards compatible with the one before it.
 - Fixed duplicate extension-connect requests in React StrictMode and races on the meetings page.
 
 ### Landing page and design
-- New marketing page in Space Grotesk with original SVG graphics: the Paper mascot crew (Rec,
-  Scribe, Ask, Keeper), a hero illustration of a recording in Chrome, and assistant / workspace
-  illustrations. Product screenshots are no longer used on the landing page.
+- New marketing page in Space Grotesk with original SVG graphics: a hero illustration of a
+  recording in Chrome, assistant and workspace illustrations, and colorful gradient feature tiles.
+  Product screenshots are no longer used on the landing page.
 - No drop shadows anywhere: every Tailwind `shadow-*` utility now renders as none, and the
   extension popup, recorder dock and in-page cards are flat (borders only). Focus rings and the
   pulsing "recording" dot stay, since they are indicators, not shadows.
@@ -95,6 +98,28 @@ Deploy in this order. Each step is backwards compatible with the one before it.
 ### Search
 - Re-transcribing a recording now clears its old vector chunks first, so the assistant no longer
   finds text from a previous version of the transcript.
+
+### Security
+- Part uploads are limited to part numbers the recording's elapsed time allows (a real
+  recording makes one part every 20 s). Late parts can no longer be used to queue thousands of
+  re-transcriptions, and jobs skips a merge that a newer successful merge already covered.
+- Oversized part uploads are rejected from `Content-Length` before the body is read.
+- `allowPartial` finalize can no longer claim more parts than were uploaded (+50).
+- Internal secret check on the Worker is constant-time; `X-Paper-Internal` is no longer an
+  allowed CORS header (it is only sent server-to-server).
+- Error text shown to users no longer includes internal details (jobs errors, enqueue errors,
+  Worker responses passed through the web API).
+- The extension sign-in page only hands the session token to Paper's own extension IDs in
+  production (Chrome Web Store ID, plus `NEXT_PUBLIC_PAPER_EXTENSION_IDS`).
+- Only the extension's offscreen recorder can ask the service worker for the session token.
+
+### Outage handling
+- If the jobs service is unreachable, recordings stay in `processing` and are retried every
+  30 minutes without using up their retry budget; they are marked failed only after 7 days.
+
+### Responsive layout
+- New mobile menu on the marketing site, larger tap targets, a phone-sized hero illustration,
+  feature rows that stack until large screens, and anchor links that land below the sticky header.
 
 ### Agent / chat
 - Atomic claim of a chat thread (no double runs), hard run cap of 540s, repaired tool-call

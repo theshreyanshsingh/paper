@@ -485,7 +485,8 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 
   // Offscreen uploader got a 401: hand it the current session token (user may have re-signed in).
   if (m.type === 'PAPER_GET_ACCESS_TOKEN') {
-    if (!sender.url?.startsWith(chrome.runtime.getURL(''))) {
+    // Only the offscreen recorder/uploader may ask for the session token.
+    if (!sender.url || sender.url.split(/[?#]/)[0] !== chrome.runtime.getURL('offscreen.html')) {
       sendResponse({ ok: false });
       return false;
     }

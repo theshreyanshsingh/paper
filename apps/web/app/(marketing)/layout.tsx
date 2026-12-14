@@ -3,10 +3,11 @@ import { auth } from '@/auth';
 import Link from 'next/link';
 import { IconChrome } from '@/components/marketing/icon-chrome';
 import { LandingScroll } from '@/components/marketing/landing-scroll';
+import { MobileMenu } from '@/components/marketing/mobile-menu';
 import { chromeExtensionUrl, mktButton, mktWide } from '@/lib/marketing';
 
 const navItem =
-  'inline-flex items-center rounded-md px-2.5 py-1 font-sans text-sm text-neutral-700 transition hover:bg-neutral-100 hover:text-neutral-900';
+  'inline-flex min-h-11 items-center rounded-md px-2.5 font-sans text-sm md:min-h-0 md:py-1 text-neutral-700 transition hover:bg-neutral-100 hover:text-neutral-900';
 
 /** Marketing pages render in Space Grotesk: remap the sans/serif stacks for everything below. */
 const groteskVars = {
@@ -50,7 +51,7 @@ export default async function MarketingLayout({ children }: { children: React.Re
           <div className={`${mktWide} flex h-16 items-center justify-between gap-4`}>
             <Link
               href="/"
-              className="font-sans text-lg font-bold tracking-tight text-neutral-900 sm:text-xl"
+              className="inline-flex min-h-11 items-center font-sans text-lg font-bold tracking-tight text-neutral-900 sm:text-xl"
               aria-label="Paper home"
             >
               Paper
@@ -85,6 +86,7 @@ export default async function MarketingLayout({ children }: { children: React.Re
                 <IconChrome className="h-4 w-4 shrink-0" />
                 <span>Add to Chrome</span>
               </a>
+              <MobileMenu />
             </div>
           </div>
         </header>

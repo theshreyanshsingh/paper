@@ -42,7 +42,7 @@ export function PrivacySection() {
           </div>
           <Link
             href="/privacy"
-            className="mt-8 inline-flex font-sans text-sm font-medium text-neutral-900 underline-offset-4 hover:underline"
+            className="mt-6 inline-flex min-h-11 items-center font-sans text-sm font-medium text-neutral-900 underline-offset-4 hover:underline"
           >
             Read the privacy policy →
           </Link>

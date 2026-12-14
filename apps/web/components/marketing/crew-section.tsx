@@ -1,38 +1,38 @@
 import { MotionSection } from '@/components/marketing/motion-section';
-import { PaperMascot, mascotPalette, type MascotProp, type MascotTone } from '@/components/marketing/mascot';
+import { FeatureGlyph, glyphPalette, type GlyphIcon, type GlyphTone } from '@/components/marketing/feature-glyph';
 import { mktKickerPill, mktSectionTitle, mktWide } from '@/lib/marketing';
 
-const crew: { name: string; tag: string; tone: MascotTone; prop: MascotProp; body: string; when: string }[] = [
+const crew: { name: string; tag: string; tone: GlyphTone; icon: GlyphIcon; body: string; when: string }[] = [
   {
-    name: 'Rec',
+    name: 'Record',
     tag: 'Capture',
     tone: 'orange',
-    prop: 'mic',
-    body: 'Records the Chrome tab where your call runs and saves audio on your computer first, so nothing is lost if Wi‑Fi drops.',
+    icon: 'mic',
+    body: 'Paper records the Chrome tab where your call runs and saves audio on your computer first, so nothing is lost if Wi‑Fi drops.',
     when: 'When you press record',
   },
   {
-    name: 'Scribe',
+    name: 'Transcribe',
     tag: 'Transcript',
     tone: 'violet',
-    prop: 'lines',
-    body: 'Turns the recording into a timestamped, searchable transcript and a summary with topics and decisions.',
+    icon: 'lines',
+    body: 'Paper turns the recording into a timestamped, searchable transcript and a summary with topics and decisions.',
     when: 'After the call ends',
   },
   {
     name: 'Ask',
     tag: 'Assistant',
     tone: 'teal',
-    prop: 'chat',
-    body: 'Answers questions about any meeting — recaps, action items, who said what — straight from the transcript.',
+    icon: 'chat',
+    body: 'Ask about any meeting: recaps, action items, who said what. Answers come straight from the transcript.',
     when: 'Whenever you ask',
   },
   {
-    name: 'Keeper',
+    name: 'Organize',
     tag: 'Workspaces',
     tone: 'pink',
-    prop: 'folder',
-    body: 'Files every meeting into the right workspace so your team can search past calls instead of re-asking.',
+    icon: 'folder',
+    body: 'Every meeting is filed into the right workspace, so your team can search past calls instead of re-asking.',
     when: 'On every new meeting',
   },
 ];
@@ -41,19 +41,19 @@ export function CrewSection() {
   return (
     <MotionSection className="bg-white">
       <div className={`${mktWide} py-14 sm:py-20`}>
-        <p className={mktKickerPill}>Meet the crew</p>
+        <p className={mktKickerPill}>After every call</p>
         <h2 className={mktSectionTitle}>
-          Four helpers, <span className="text-neutral-500">one less thing to remember.</span>
+          Record, transcribe, ask, <span className="text-neutral-500">and find it again later.</span>
         </h2>
         <p className="mt-4 max-w-2xl font-sans text-base leading-relaxed text-neutral-600">
-          Paper splits the work after every call into small jobs, each handled by its own helper.
+          Everything that happens to a meeting in Paper, from the moment you press record.
         </p>
         <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {crew.map((m) => (
             <article
               key={m.name}
               className="relative overflow-hidden rounded-2xl border border-neutral-200 bg-white p-6"
-              style={{ backgroundImage: `radial-gradient(120% 70% at 0% 0%, ${mascotPalette[m.tone].tint}, transparent 65%)` }}
+              style={{ backgroundImage: `radial-gradient(120% 70% at 0% 0%, ${glyphPalette[m.tone].tint}, transparent 65%)` }}
             >
               <span
                 aria-hidden
@@ -62,7 +62,7 @@ export function CrewSection() {
                 {m.name[0]}
               </span>
               <div className="relative flex items-start justify-between">
-                <PaperMascot tone={m.tone} prop={m.prop} className="h-20 w-20" />
+                <FeatureGlyph tone={m.tone} icon={m.icon} className="h-16 w-16" />
                 <span className="rounded-full border border-neutral-200 bg-white px-2 py-0.5 font-sans text-xs text-neutral-600">
                   {m.tag}
                 </span>
