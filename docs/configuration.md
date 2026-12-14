@@ -63,7 +63,7 @@ Used by `apps/jobs`.
 | `DATABASE_URL` | Required for embeddings/agent checkpoints | Postgres with pgvector and LangGraph checkpoint tables. |
 | `PAPER_API_BASE` | Required for STT/email callbacks | Worker API URL. |
 | `PAPER_INTERNAL_SECRET` | Required for STT/email callbacks | Shared secret used by jobs when calling Worker internal routes. Must match the Worker runtime value. |
-| `OPENROUTER_API_KEY` | Required for STT + embeddings | Jobs: transcription via `chat/completions` + `video_url` (WebM data URL) and embeddings. If absent, those steps fail or skip. |
+| `OPENROUTER_API_KEY` | Required for STT + embeddings | Jobs: transcription via `chat/completions` + `video_url` (WebM data URL) and embeddings. If absent, those steps fail or skip. Workspaces with their own OpenRouter key (see [Bring your own OpenRouter key](#bring-your-own-openrouter-key)) use that key instead; jobs fetch it from the Worker. |
 | `OPENROUTER_BASE_URL` | Optional | Defaults to `https://openrouter.ai/api/v1`. |
 | `OPENROUTER_EMBEDDING_MODEL` | Optional | Defaults to `openai/text-embedding-3-small`. |
 | `OPENROUTER_HTTP_REFERER`, `OPENROUTER_APP_URL`, `PAPER_APP_URL`, `NEXT_PUBLIC_APP_URL` | Optional | OpenRouter attribution URL, first non-empty value wins. |
@@ -94,7 +94,8 @@ Runtime variables/secrets:
 | `PAPER_VERSION` | Optional | Returned by `/healthz`. |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Production email | Backend-owned auth mail from the Worker: OTP codes, welcome mail, and sign-in activity mail. If `RESEND_API_KEY` is absent in local dev, OTP codes are logged in the Worker terminal instead of being emailed. |
 | `PAPER_ENQUEUE_BASE_URL` | Required for finalize/queue routes that LPUSH | HTTP base of the jobs enqueue sidecar (e.g. `http://127.0.0.1:8790`). The Worker `fetch`es `POST /enqueue`; jobs use `REDIS_URL` + `ioredis` to `LPUSH`. Cloudflare Workers cannot open raw Redis TCP, so this bridges to the same Redis as `apps/jobs`. |
-| `OPENROUTER_API_KEY` | Yes for `/v1/internal/agent/*` (dashboard chat) | OpenRouter secret for the agent loop. In local dev, put it in the repo-root `.env`; `scripts/run-worker-with-root-env.mjs` copies it into `apps/workers/.dev.vars`. In production use `wrangler secret put OPENROUTER_API_KEY`. |
+| `OPENROUTER_API_KEY` | Yes for `/v1/internal/agent/*` (dashboard chat) | Platform OpenRouter key for the agent loop, follow-ups, titles and translation (workspaces with their own key use that instead). In local dev, put it in the repo-root `.env`; `scripts/run-worker-with-root-env.mjs` copies it into `apps/workers/.dev.vars`. In production use `wrangler secret put OPENROUTER_API_KEY`. |
+| `PAPER_BYOK_ENCRYPTION_KEY` | Optional (required for bring-your-own OpenRouter keys) | Base64 of exactly 32 random bytes (`openssl rand -base64 32`). Encrypts workspace OpenRouter keys at rest (AES-256-GCM). Unset: **Settings → AI settings** shows the feature as unavailable and no key can be saved. Keep it stable: if it changes or is lost, saved workspace keys can no longer be decrypted and that workspace's AI work fails (it never falls back to `OPENROUTER_API_KEY`) until an owner or admin removes and re-adds the key. Production: `wrangler secret put PAPER_BYOK_ENCRYPTION_KEY`. |
 | `OPENROUTER_HTTP_REFERER`, `OPENROUTER_X_TITLE` | Recommended | OpenRouter attribution headers on every Worker OpenRouter call (`HTTP-Referer`, `X-Title`). Synced from repo-root `.env` into `.dev.vars` for local dev; declared in `wrangler.toml` `[vars]` for deploy. |
 | `OPENROUTER_CHAT_MODEL` | Optional | Fallback when the user has not saved a choice in **Settings → AI settings → Dashboard chat model** (must be an allowlisted id). Deployed default is `moonshotai/kimi-k2.6` in `wrangler.toml` `[vars]`. |
 | `TAVILY_API_KEY` | Optional | Tavily Search API key for dashboard agent **`paper_web_search`** (live web lookups). Omit locally if you don’t enable web search; the tool replies with “not configured” instead of failing the turn. |
@@ -135,6 +136,8 @@ bunx wrangler secret put PAPER_INTERNAL_SECRET
 bunx wrangler secret put PAPER_EXTENSION_JWT_SECRET
 # Agent dashboard chat (`/v1/internal/agent`): OpenRouter billing key — same jobs key is fine locally.
 bunx wrangler secret put OPENROUTER_API_KEY
+# Optional: bring-your-own OpenRouter keys per workspace (value: `openssl rand -base64 32`)
+# bunx wrangler secret put PAPER_BYOK_ENCRYPTION_KEY
 # Optional: Tavily (`paper_web_search` web lookup in dashboard agent)
 # bunx wrangler secret put TAVILY_API_KEY
 # If jobs enqueue is on a public URL in production (required for a deployed Worker):
@@ -201,3 +204,13 @@ bun run dev
 If `/api/auth/session` logs `MissingSecret`, `AUTH_SECRET` is missing from the repo-root `.env` or the dev server was started outside the package script.
 
 If `/api/auth/otp/send` logs `DATABASE_URL is required for web auth`, `DATABASE_URL` is missing from the repo-root `.env` or Postgres migrations have not been run.
+
+## Bring your own OpenRouter key
+
+Workspace owners and admins can save their own OpenRouter key in **Settings → AI settings**. Every AI call for that workspace's data then uses it instead of the platform `OPENROUTER_API_KEY`: speech-to-text, recording titles and summaries, translation, embeddings (search), Ask Paper and its follow-up suggestions and thread titles.
+
+- **Storage:** D1 table `workspace_ai_keys` (migration `0030_workspace_ai_keys.sql`), encrypted with `PAPER_BYOK_ENCRYPTION_KEY` (AES-256-GCM, bound to the workspace id). The API only ever returns whether a key is set, its last 4 characters and when it was added and verified.
+- **Validation:** keys are checked against `GET https://openrouter.ai/api/v1/key` before they are saved.
+- **Jobs:** `apps/jobs` asks the Worker for a workspace's key (`POST /v1/internal/workspace/ai-key/resolve`, `X-Paper-Internal`) and caches it for up to 60 seconds. When a key is saved or removed, the Worker calls the jobs enqueue sidecar (`POST {PAPER_ENQUEUE_BASE_URL}/byok/invalidate`), which bumps a Redis epoch so every jobs process drops its cached copy at once.
+- **No fallback:** a workspace with its own key never runs on the platform key. If OpenRouter rejects the key (HTTP 401/402/403), the work stops without retries and the user sees "Your OpenRouter key was rejected or is out of credits" (on the recording, in Ask Paper, or on translate). Other errors keep the normal retry and backoff behaviour.
+- **Self-hosting without it:** leave `PAPER_BYOK_ENCRYPTION_KEY` unset; everything keeps using `OPENROUTER_API_KEY`.

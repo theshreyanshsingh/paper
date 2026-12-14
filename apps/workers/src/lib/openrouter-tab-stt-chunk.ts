@@ -3,6 +3,7 @@
  */
 import type { PaperBindings } from '../types';
 import { getOpenRouterJsonHeaders } from './openrouter-client';
+import { throwIfWorkspaceKeyRejected, type OpenRouterCredential } from './workspace-ai-key';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const MAX_CHUNK_BYTES = 6 * 1024 * 1024;
@@ -58,14 +59,13 @@ function extractAssistantText(m: {
   return '';
 }
 
+/** `credential`: the recording workspace's key; a refused workspace key throws `OpenRouterKeyRejectedError`. */
 export async function transcribeWebmChunkWithOpenRouter(
   env: PaperBindings,
+  credential: OpenRouterCredential,
   buf: ArrayBuffer
 ): Promise<string> {
-  const apiKey = env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('OPENROUTER_API_KEY is not configured');
-  }
+  const apiKey = credential.apiKey;
   const model =
     env.OPENROUTER_STT_MODEL?.trim() || 'google/gemini-3.1-flash-lite';
   const u8 = new Uint8Array(buf);
@@ -90,7 +90,7 @@ export async function transcribeWebmChunkWithOpenRouter(
         { type: 'input_audio', input_audio: { data: b64, format: 'webm' } },
       ];
 
-  const res = await fetch(`${OPENROUTER_URL}/chat/completions`, {
+  const res = await fetch(OPENROUTER_URL, {
     method: 'POST',
     headers: getOpenRouterJsonHeaders(env, apiKey),
     body: JSON.stringify({
@@ -99,10 +99,11 @@ export async function transcribeWebmChunkWithOpenRouter(
     }),
   });
 
+  await throwIfWorkspaceKeyRejected(credential, res);
   if (!res.ok) {
     const t = await res.text();
     if (res.status === 400 && !hasVideo) {
-      const retry = await fetch(`${OPENROUTER_URL}/chat/completions`, {
+      const retry = await fetch(OPENROUTER_URL, {
         method: 'POST',
         headers: getOpenRouterJsonHeaders(env, apiKey),
         body: JSON.stringify({
@@ -118,6 +119,7 @@ export async function transcribeWebmChunkWithOpenRouter(
           ],
         }),
       });
+      await throwIfWorkspaceKeyRejected(credential, retry);
       if (retry.ok) {
         const j2 = (await retry.json()) as {
           choices?: Array<{ message?: { content?: string | null | Array<{ type?: string; text?: string }> } }>;

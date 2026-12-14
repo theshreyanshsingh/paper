@@ -1,5 +1,6 @@
 import type { AgentWirePayload, AgentClientContext } from '@paper/shared';
 import type { PaperBindings } from '../types';
+import type { OpenRouterCredential } from '../lib/workspace-ai-key';
 
 export const DEFAULT_MAX_AGENT_TURNS = 12;
 /** Extra model↔tool rounds when dashboard enables “deep research”. */
@@ -30,6 +31,11 @@ export type AgentExecutionContext = {
   continuationRevision: number;
   /** Effective OpenRouter model id for this run */
   openRouterChatModel: string;
+  /**
+   * OpenRouter key for this run, resolved once for the thread's workspace: its own key when it has
+   * one, else the platform key. Delegates and the chat title reuse it (spread from the parent).
+   */
+  openRouterKey: OpenRouterCredential;
   /** Optional client-supplied clock for system prompt */
   clientContext?: AgentClientContext;
   /**

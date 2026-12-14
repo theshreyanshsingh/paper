@@ -2,6 +2,7 @@ import Redis from 'ioredis';
 import { createWorkerRegistry } from './create-worker-registry';
 import { startEnqueueHttpServer } from './lib/enqueue-http';
 import { explainRedisUrlIfLikelyMalformed } from './lib/redis-url';
+import { useRedisForOpenRouterKeyEpochs } from './lib/openrouter-key';
 
 /**
  * Safety net: no outbound request may hang a worker loop forever. Calls that pass their own
@@ -80,6 +81,8 @@ async function main(): Promise<void> {
       startEnqueueHttpServer(p, client);
     }
   }
+  // Workspace OpenRouter keys are cached briefly; the Worker bumps a Redis epoch when one changes.
+  useRedisForOpenRouterKeyEpochs(redis);
   const registry = createWorkerRegistry({ redis, blockingClients });
   await registry.start();
   let shuttingDown = false;

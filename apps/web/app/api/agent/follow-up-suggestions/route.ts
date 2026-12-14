@@ -10,6 +10,11 @@ export const dynamic = 'force-dynamic';
 const bodySchema = z.object({
   lastUserMessage: z.string().max(8000),
   lastAssistantMessage: z.string().max(24_000),
+  /**
+   * Workspace of the thread (its OpenRouter key pays for the suggestions). The Worker checks
+   * membership. Omitted: the personal workspace.
+   */
+  workspaceId: z.string().min(1).max(128).optional(),
 });
 
 function workerBase(): string {
@@ -55,15 +60,19 @@ export async function POST(req: Request) {
   }
 
   let workspaceId: string;
-  try {
-    const ew = await ensureWebWorkspace({
-      webUserId: session.user.id,
-      email: session.user.email,
-      name: session.user.name,
-    });
-    workspaceId = ew.workspaceId;
-  } catch (e) {
-    return workspaceSetupErrorResponse(e);
+  if (parsed.data.workspaceId) {
+    workspaceId = parsed.data.workspaceId;
+  } else {
+    try {
+      const ew = await ensureWebWorkspace({
+        webUserId: session.user.id,
+        email: session.user.email,
+        name: session.user.name,
+      });
+      workspaceId = ew.workspaceId;
+    } catch (e) {
+      return workspaceSetupErrorResponse(e);
+    }
   }
 
   let res: Response;

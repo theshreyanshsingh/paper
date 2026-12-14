@@ -2,6 +2,7 @@ import type { RecordingPartTranscriptionQueuedEvent } from '@paper/shared';
 import { getObjectBytes } from '../lib/r2-s3-read';
 import { transcribeWebmWithOpenRouterTimedSegments } from '../lib/openrouter-stt';
 import { internalApiConfig, internalFetchOk, permanentError, retryableError } from '../lib/http';
+import { resolveOpenRouterCredential, type OpenRouterCredential } from '../lib/openrouter-key';
 
 export function hasWebmHeader(buf: Buffer): boolean {
   return buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
@@ -15,9 +16,13 @@ export function serializeTimedPartStt(segments: Array<{ startSec: number; endSec
 /**
  * Transcribe one stored part and return the serialized row text.
  * Throws `RetryableError` for transient failures (R2 / OpenRouter), `PermanentError` when the part
- * cannot be transcribed no matter how often we retry.
+ * cannot be transcribed no matter how often we retry (including a refused workspace OpenRouter key).
  */
-export async function transcribePartObject(r2ObjectKey: string, model?: string): Promise<string> {
+export async function transcribePartObject(
+  r2ObjectKey: string,
+  credential: OpenRouterCredential,
+  model?: string
+): Promise<string> {
   const buf = await getObjectBytes(r2ObjectKey);
   if ('error' in buf) {
     if (buf.status === 404 || /^Set R2_/.test(buf.error)) {
@@ -31,7 +36,7 @@ export async function transcribePartObject(r2ObjectKey: string, model?: string):
     console.warn('[recording-part-stt] non-standalone WebM fragment; storing empty row', r2ObjectKey);
     return serializeTimedPartStt([]);
   }
-  const segments = await transcribeWebmWithOpenRouterTimedSegments(buf, { model });
+  const segments = await transcribeWebmWithOpenRouterTimedSegments(buf, credential, { model });
   return serializeTimedPartStt(segments);
 }
 
@@ -49,7 +54,12 @@ export async function upsertPartStt(recordingId: string, partIndex: number, text
  */
 export async function processRecordingPartTranscription(ev: RecordingPartTranscriptionQueuedEvent): Promise<void> {
   internalApiConfig();
-  const text = await transcribePartObject(ev.r2ObjectKey, ev.openRouterSttModel);
+  // The recording's workspace pays: its own OpenRouter key when it has one.
+  const credential = await resolveOpenRouterCredential(ev.workspaceId);
+  if (!credential) {
+    throw permanentError('OPENROUTER_API_KEY is not set');
+  }
+  const text = await transcribePartObject(ev.r2ObjectKey, credential, ev.openRouterSttModel);
   await upsertPartStt(ev.recordingId, ev.partIndex, text);
   console.log('[recording-part-stt] ok', ev.recordingId, ev.partIndex);
 }

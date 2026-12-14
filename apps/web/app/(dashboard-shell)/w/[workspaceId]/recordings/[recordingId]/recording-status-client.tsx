@@ -1157,6 +1157,12 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
             {canMutateRecording ? ' You can use Regenerate to try again.' : ''}
           </p>
         ) : null}
+        {row.status === 'ready' && row.mergeError?.trim() ? (
+          // Ready, but the AI summary was skipped (e.g. the workspace's OpenRouter key was refused).
+          <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900" role="status">
+            The AI summary wasn’t generated. {row.mergeError.trim()}
+          </p>
+        ) : null}
       </header>
 
       <div className="paper-scrollbar-hidden relative min-h-0 flex-1 overflow-y-auto pt-3">

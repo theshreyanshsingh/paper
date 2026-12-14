@@ -1,8 +1,9 @@
-import { createServer, type IncomingMessage } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type Redis from 'ioredis';
 import { parseDomainEvent } from '@paper/shared';
 import { sleep } from './http';
+import { openRouterKeyEpochKey } from './openrouter-key';
 
 /** Domain events are small JSON; embed events carry ≤64 KB segment text. */
 const MAX_BODY_BYTES = 1_000_000;
@@ -18,6 +19,8 @@ const DEDUPE_TTL_SEC = 120;
 /** Atomic "mark seen + push": a timed-out reply can never leave the marker set without the push. */
 const PUSH_ONCE_LUA =
   "if redis.call('set', KEYS[1], '1', 'NX', 'EX', ARGV[2]) then redis.call('lpush', KEYS[2], ARGV[1]) return 1 end return 0";
+/** Epochs only need to outlive the jobs key cache (60 s); keep them a while for slow restarts. */
+const BYOK_EPOCH_TTL_SEC = 30 * 24 * 3600;
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -71,6 +74,36 @@ function queueKey(t: string): string {
 }
 
 /**
+ * `POST /byok/invalidate` `{ workspaceId }` (Worker, after a workspace OpenRouter key is set or
+ * removed): bump the workspace's key epoch so every jobs process drops its cached key at once.
+ */
+async function handleByokInvalidate(req: IncomingMessage, res: ServerResponse, redis: Redis): Promise<void> {
+  let workspaceId: unknown;
+  try {
+    workspaceId = (JSON.parse(await readBody(req)) as { workspaceId?: unknown } | null)?.workspaceId;
+  } catch {
+    workspaceId = undefined;
+  }
+  if (typeof workspaceId !== 'string' || workspaceId.length < 1 || workspaceId.length > 128) {
+    res.writeHead(400);
+    res.end('workspaceId required');
+    return;
+  }
+  try {
+    const key = openRouterKeyEpochKey(workspaceId);
+    await redis.multi().incr(key).expire(key, BYOK_EPOCH_TTL_SEC).exec();
+  } catch (err) {
+    console.error('paper-jobs: byok invalidate failed', err);
+    res.writeHead(503);
+    res.end('redis unavailable');
+    return;
+  }
+  console.log('paper-jobs: workspace OpenRouter key changed; cache invalidated', workspaceId);
+  res.writeHead(204);
+  res.end();
+}
+
+/**
  * `POST /enqueue` with a domain event JSON → Redis LPUSH (same queues as the BRPOP workers).
  * `redis` should fail fast (no offline queue): during an outage requests get a 503 instead of
  * hanging and being replayed after reconnect.
@@ -86,7 +119,7 @@ export function startEnqueueHttpServer(port: number, redis: Redis): void {
       res.end(JSON.stringify({ ok }));
       return;
     }
-    if (req.method !== 'POST' || req.url !== '/enqueue') {
+    if (req.method !== 'POST' || (req.url !== '/enqueue' && req.url !== '/byok/invalidate')) {
       res.writeHead(404);
       res.end();
       return;
@@ -94,6 +127,10 @@ export function startEnqueueHttpServer(port: number, redis: Redis): void {
     if (!isAuthorized(req)) {
       res.writeHead(401);
       res.end('unauthorized');
+      return;
+    }
+    if (req.url === '/byok/invalidate') {
+      await handleByokInvalidate(req, res, redis);
       return;
     }
     let raw: string;

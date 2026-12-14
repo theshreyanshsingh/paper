@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { embedTextOpenRouter } from '../../lib/openrouter-embed';
+import { resolveOpenRouterCredential } from '../../lib/openrouter-key';
 import { searchSimilarChunks } from '../../repositories/vectors';
 
 const searchTranscriptInput = z.object({
@@ -16,7 +17,9 @@ export type SearchTranscriptInput = z.infer<typeof searchTranscriptInput>;
 export async function searchTranscriptSemantic(i: SearchTranscriptInput): Promise<string> {
   const p = searchTranscriptInput.parse(i);
   const url = process.env.DATABASE_URL;
-  if (!url || !process.env.OPENROUTER_API_KEY) {
+  // Query embeddings are billed to the meeting's workspace (its own OpenRouter key when it has one).
+  const credential = url ? await resolveOpenRouterCredential(p.workspaceId) : null;
+  if (!url || !credential) {
     return JSON.stringify({
       ok: true,
       meetingId: p.meetingId,
@@ -25,7 +28,7 @@ export async function searchTranscriptSemantic(i: SearchTranscriptInput): Promis
       note: 'DATABASE_URL and OPENROUTER_API_KEY not set; no vector search',
     });
   }
-  const qe = await embedTextOpenRouter(p.query);
+  const qe = await embedTextOpenRouter(p.query, credential);
   const hits = await searchSimilarChunks({
     databaseUrl: url,
     workspaceId: p.workspaceId,

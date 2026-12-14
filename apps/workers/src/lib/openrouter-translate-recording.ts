@@ -1,6 +1,7 @@
 import type { PaperBindings } from '../types';
 import { z } from 'zod';
 import { getOpenRouterJsonHeaders } from './openrouter-client';
+import { throwIfWorkspaceKeyRejected, type OpenRouterCredential } from './workspace-ai-key';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -91,14 +92,14 @@ function chunkSegments(segments: CanonicalSegment[]): CanonicalSegment[][] {
 
 async function callTranslateModel(
   env: PaperBindings,
-  apiKey: string,
+  credential: OpenRouterCredential,
   model: string,
   system: string,
   payload: unknown
 ): Promise<unknown> {
   const res = await fetch(OPENROUTER_URL, {
     method: 'POST',
-    headers: getOpenRouterJsonHeaders(env, apiKey),
+    headers: getOpenRouterJsonHeaders(env, credential.apiKey),
     body: JSON.stringify({
       model,
       temperature: 0.2,
@@ -110,6 +111,7 @@ async function callTranslateModel(
     }),
   });
 
+  await throwIfWorkspaceKeyRejected(credential, res);
   const rawText = await res.text();
   if (!res.ok) {
     throw new Error(`OpenRouter translate failed (${res.status}): ${rawText.slice(0, 900)}`);
@@ -143,19 +145,17 @@ function parseOrThrow<T>(schema: z.ZodType<T>, value: unknown): T {
  * Translates title, summary and every transcript segment. The first model call carries the title,
  * summary and the first segment chunk; the remaining chunks are segment-only calls (a few in
  * parallel), so the transcript is never cut off by one call's output budget.
+ *
+ * `credential` is the recording workspace's key (see `resolveOpenRouterKey`); a refused workspace
+ * key throws `OpenRouterKeyRejectedError`.
  */
-export async function translateRecordingLocale(env: PaperBindings, opts: {
+export async function translateRecordingLocale(env: PaperBindings, credential: OpenRouterCredential, opts: {
   targetLanguageLabel: string;
   title: string | null;
   summaryMarkdown: string | null;
   aiSummaryMarkdown: string | null;
   segments: CanonicalSegment[];
 }): Promise<{ title: string | null; summaryMarkdown: string; segments: CanonicalSegment[] }> {
-  const apiKey = env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('OPENROUTER_API_KEY is not configured');
-  }
-
   const model =
     env.OPENROUTER_TITLE_MODEL?.trim() ||
     env.OPENROUTER_FOLLOWUPS_MODEL?.trim() ||
@@ -189,7 +189,7 @@ ${keepRules}`;
 
   const head = parseOrThrow(
     responseSchema,
-    await callTranslateModel(env, apiKey, model, fullSystem, {
+    await callTranslateModel(env, credential, model, fullSystem, {
       title: opts.title ?? '',
       summaryMarkdown: savedSummary,
       segments: toPayloadSegments(firstChunk),
@@ -207,7 +207,7 @@ ${keepRules}`;
       batch.map(async (chunk) =>
         parseOrThrow(
           segmentsOnlySchema,
-          await callTranslateModel(env, apiKey, model, segmentsSystem, { segments: toPayloadSegments(chunk) })
+          await callTranslateModel(env, credential, model, segmentsSystem, { segments: toPayloadSegments(chunk) })
         )
       )
     );

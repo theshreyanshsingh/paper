@@ -2,6 +2,8 @@
 
 Jobs use a single **OpenAI-compatible** base URL (`OPENROUTER_BASE_URL`, default `https://openrouter.ai/api/v1`) and **`OPENROUTER_API_KEY`**.
 
+A workspace can bring its own OpenRouter key (**Settings → AI settings**); its AI work then runs on that key instead of `OPENROUTER_API_KEY`. See [Bring your own OpenRouter key](configuration.md#bring-your-own-openrouter-key).
+
 ## Attribution headers
 
 OpenRouter expects optional headers for [rankings and analytics](https://openrouter.ai/docs#request-headers):
