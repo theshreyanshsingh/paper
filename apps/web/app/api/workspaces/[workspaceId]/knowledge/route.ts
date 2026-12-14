@@ -1,4 +1,4 @@
-import { workspaceBillingSettingsPath } from '@paper/shared';
+import { workspaceAiSettingsPath, workspaceBillingSettingsPath } from '@paper/shared';
 import { auth } from '@/auth';
 import { fetchKnowledgeDocuments, uploadKnowledgeDocument } from '@/lib/workspace-api';
 import { NextResponse } from 'next/server';
@@ -67,6 +67,16 @@ export async function POST(req: Request, { params }: Ctx): Promise<NextResponse>
           billingUrl: workspaceBillingSettingsPath(workspaceId),
         },
         { status: 402 }
+      );
+    }
+    if (workerStatusFromError(error) === 409) {
+      // Paper Cloud: documents are embedded with the workspace's own OpenRouter key, and it has none.
+      return NextResponse.json(
+        {
+          error: 'Add your OpenRouter key in Settings → AI settings before uploading documents.',
+          settingsUrl: workspaceAiSettingsPath(workspaceId),
+        },
+        { status: 409 }
       );
     }
     return workerErrorResponse(error, 'Upload failed');
