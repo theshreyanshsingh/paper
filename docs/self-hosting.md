@@ -8,7 +8,7 @@
 cp .env.example .env
 ```
 
-For local development, Paper’s package scripts load the **repo-root** `.env` for `apps/web`, `apps/jobs`, and local Worker runs. `apps/workers/wrangler.toml` should be treated as the Cloudflare binding/default config, not as the canonical place for secrets. See [`configuration.md`](configuration.md) for the complete per-service variable matrix and [`credentials.md`](credentials.md) for step-by-step credential setup.
+For local development, Paper’s package scripts load the **repo-root** `.env` for `apps/web`, `apps/jobs`, and local Worker runs. `apps/workers/wrangler.toml` should be treated as the Cloudflare binding/default config, not as the canonical place for secrets. See [`environment-variables.md`](environment-variables.md) for every variable with example files, [`configuration.md`](configuration.md) for how each service uses them and [`credentials.md`](credentials.md) for step-by-step credential setup.
 
 Set at least:
 

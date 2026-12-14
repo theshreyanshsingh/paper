@@ -9,7 +9,7 @@ Paper has four different kinds of configuration. Keep them separate:
 
 There should be no separate `apps/web/.env` for normal local development. The web scripts load the repo-root `.env`.
 
-For step-by-step instructions to obtain each key, token, and provider credential, see [`credentials.md`](credentials.md).
+For step-by-step instructions to obtain each key, token, and provider credential, see [`credentials.md`](credentials.md). For a list of every variable with its default and example files for each deployment, see [`environment-variables.md`](environment-variables.md).
 
 ## Local `.env`
 

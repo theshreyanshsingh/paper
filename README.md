@@ -109,7 +109,7 @@ Do these in order the first time you go live.
 
 6. **Worker vars** — In **`wrangler.toml`** **`[vars]`** or dashboard, set **`PAPER_APP_URL`** (and related) to your **real web origin** (`https://app.example.com`). Deploy: **`bun run deploy`** (from **`apps/workers`**) or trigger **deploy-workers** workflow with **`CLOUDFLARE_API_TOKEN`**.
 
-7. **Web app** — **Vercel:** New project → import repo → **Root Directory `apps/web`** → Environment variables from **`.env.example`** / **`docs/configuration.md`**. Critical: **`AUTH_URL`**, **`NEXT_PUBLIC_APP_URL`**, **`DATABASE_URL`**, **`AUTH_SECRET`**, **`PAPER_API_BASE`** = Worker HTTPS URL, **`PAPER_INTERNAL_SECRET`** = same value as Worker. **EC2 / Docker:** Build **`docker/web.Dockerfile`** or run **`next build` / `next start`** with the same env vars.
+7. **Web app** — **Vercel:** New project → import repo → **Root Directory `apps/web`** → Environment variables: **`docs/environment-variables.md`** (every variable, with example files). Critical: **`AUTH_URL`**, **`NEXT_PUBLIC_APP_URL`**, **`DATABASE_URL`**, **`AUTH_SECRET`**, **`PAPER_API_BASE`** = Worker HTTPS URL, **`PAPER_INTERNAL_SECRET`** = same value as Worker. **EC2 / Docker:** Build **`docker/web.Dockerfile`** or run **`next build` / `next start`** with the same env vars.
 
 8. **Jobs on EC2** — Run **`apps/jobs`** with **`DATABASE_URL`**, **`REDIS_URL`**, **`PAPER_API_BASE`**, **`PAPER_INTERNAL_SECRET`**, **`OPENROUTER_API_KEY`**, etc. Use **`docker/jobs.Dockerfile`** or **`bun run start`** (see **`apps/jobs/package.json`**). Point any callback URLs in docs to your Worker + web origins.
 
