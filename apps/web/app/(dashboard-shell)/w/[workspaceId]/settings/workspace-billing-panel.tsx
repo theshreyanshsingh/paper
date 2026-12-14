@@ -6,7 +6,9 @@ import {
   isBillingManagedStatus,
   type BillingInterval,
 } from '@paper/shared';
+import { confirmCheckoutReturn } from '@/lib/billing/checkout-return';
 import type { WorkspaceBillingView } from '@/lib/billing/view';
+import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const sectionTitleClass =
@@ -105,6 +107,7 @@ export function WorkspaceBillingPanel(props: {
   const [busy, setBusy] = useState<Busy>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const checkoutReturnHandled = useRef(false);
+  const router = useRouter();
 
   useEffect(() => {
     setBilling(props.initialBilling);
@@ -141,20 +144,15 @@ export function WorkspaceBillingPanel(props: {
     setNotice({ kind: 'info', text: 'Confirming your subscription…' });
     void (async () => {
       try {
-        const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/billing/sync`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin',
-          body: JSON.stringify({ checkoutSessionId }),
-        });
-        const data = (await res.json().catch(() => null)) as {
-          billing?: WorkspaceBillingView;
-        } | null;
-        if (!res.ok || !data?.billing) throw new Error('refresh failed');
-        setBilling(data.billing);
+        // Also refreshes the server-rendered `initialBilling`, which a tab switch remounts from.
+        const synced = await confirmCheckoutReturn(
+          { workspaceId, checkoutSessionId },
+          { refresh: () => router.refresh() }
+        );
+        setBilling(synced);
         setNotice({
           kind: 'info',
-          text: isBillingEntitledStatus(data.billing.status)
+          text: isBillingEntitledStatus(synced.status)
             ? 'Thanks! Paper Cloud is active for this workspace.'
             : 'Thanks! Your payment is still processing. This page shows the subscription once Stripe confirms it.',
         });
@@ -165,7 +163,7 @@ export function WorkspaceBillingPanel(props: {
         });
       }
     })();
-  }, [workspaceId]);
+  }, [workspaceId, router]);
 
   const openStripe = useCallback(
     async (target: Exclude<Busy, null>) => {

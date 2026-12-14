@@ -197,7 +197,7 @@ describe('Ask Paper on a recording shared from another workspace', () => {
     // Past every access check: the run itself stops only because the test has no OpenRouter key.
     const ok = await send('th_personal', 'ws_personal', 'rec_shared');
     expect(ok.status).toBe(503);
-    expect(await ok.json()).toEqual({ error: 'OPENROUTER_API_KEY is not configured' });
+    expect(await ok.json()).toEqual({ error: 'OPENROUTER_API_KEY is not configured', code: 'platform_key_missing' });
     expect((await send('th_personal', 'ws_host', 'rec_shared')).status).toBe(403);
     expect((await send('th_team', 'ws_team', 'rec_shared')).status).toBe(403);
     expect((await send('th_personal', 'ws_personal', 'rec_host_private')).status).toBe(400);

@@ -26,6 +26,13 @@ type BillingRow = {
   updated_at: number;
 };
 
+/**
+ * `code` in the 404 of `/internal/billing/sync` and `/lookup-customer` when there is no such workspace.
+ * The web app treats only this 404 as "nothing to retry"; any other 404 (e.g. a Worker without the
+ * route) fails the Stripe webhook so Stripe redelivers it.
+ */
+export const WORKSPACE_NOT_FOUND_CODE = 'workspace_not_found' as const;
+
 /** Enforcement is opt-in: only `PAPER_BILLING_REQUIRED=true` (or `1`) turns it on. */
 export function isBillingRequired(env: Pick<PaperBindings, 'PAPER_BILLING_REQUIRED'>): boolean {
   const v = env.PAPER_BILLING_REQUIRED?.trim().toLowerCase();

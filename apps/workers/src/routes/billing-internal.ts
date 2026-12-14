@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { canManageWorkspaceBilling, workspaceBillingSyncBodySchema } from '@paper/shared';
 import { requireInternal } from '../middleware/internal-auth';
 import {
+  WORKSPACE_NOT_FOUND_CODE,
   isBillingRequired,
   readWorkspaceBilling,
   setWorkspaceStripeCustomer,
@@ -127,7 +128,7 @@ app.post('/sync', requireInternal, async (c) => {
   const ws = await c.env.DB.prepare('SELECT id FROM workspaces WHERE id = ?1')
     .bind(p.data.workspaceId)
     .first<{ id: string }>();
-  if (!ws) return c.json({ error: 'Workspace not found' }, 404);
+  if (!ws) return c.json({ error: 'Workspace not found', code: WORKSPACE_NOT_FOUND_CODE }, 404);
   const result = await syncWorkspaceSubscription(c.env.DB, p.data, Math.floor(Date.now() / 1000));
   if (result === 'contended') {
     return c.json({ error: 'Concurrent billing update; retry' }, 503);
@@ -147,7 +148,9 @@ app.post('/lookup-customer', requireInternal, async (c) => {
   const p = lookupCustomerBody.safeParse(body.raw);
   if (!p.success) return c.json({ error: p.error.flatten() }, 400);
   const workspaceId = await workspaceIdForStripeCustomer(c.env.DB, p.data.stripeCustomerId);
-  if (!workspaceId) return c.json({ error: 'No workspace for this customer' }, 404);
+  if (!workspaceId) {
+    return c.json({ error: 'No workspace for this customer', code: WORKSPACE_NOT_FOUND_CODE }, 404);
+  }
   return c.json({ workspaceId });
 });
 

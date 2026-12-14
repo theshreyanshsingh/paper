@@ -26,6 +26,7 @@ function fakeDeps(sub: Stripe.Subscription | null = fakeSubscription()) {
   const synced: WorkspaceBillingSyncBody[] = [];
   const deps: SubscriptionSyncDeps = {
     retrieveSubscription: vi.fn(async () => sub),
+    listCustomerSubscriptions: vi.fn(async () => (sub ? [sub] : [])),
     findWorkspaceForCustomer: vi.fn(async () => null),
     syncWorkspaceBilling: vi.fn(async (body: WorkspaceBillingSyncBody) => {
       synced.push(body);
@@ -178,5 +179,64 @@ describe('webhook handling', () => {
     });
     const ev = signed(event('customer.subscription.updated', { id: 'sub_123', metadata: {} }));
     await expect(handle(ev, deps)).rejects.toThrow('503');
+  });
+});
+
+describe('two subscriptions on one workspace (two Checkouts)', () => {
+  const ws1 = { paper_workspace_id: 'ws_1' };
+  const deleted = (id: string) =>
+    signed(event('customer.subscription.deleted', { id, metadata: ws1 }));
+
+  it('stores the one still paying when the other is canceled, instead of marking the workspace canceled', async () => {
+    const canceled = fakeSubscription({ id: 'sub_b', created: 200, status: 'canceled' });
+    const stillPaying = fakeSubscription({ id: 'sub_a', created: 100, interval: 'year' });
+    const { deps, synced } = fakeDeps(canceled);
+    deps.listCustomerSubscriptions = vi.fn(async () => [canceled, stillPaying]);
+    const res = await handle(deleted('sub_b'), deps);
+    expect(res).toEqual({ status: 200, body: { received: true, outcome: 'applied' } });
+    expect(deps.retrieveSubscription).toHaveBeenCalledWith('sub_b');
+    expect(deps.listCustomerSubscriptions).toHaveBeenCalledWith('cus_123');
+    expect(synced).toEqual([
+      expect.objectContaining({
+        workspaceId: 'ws_1',
+        stripeSubscriptionId: 'sub_a',
+        status: 'active',
+        interval: 'year',
+      }),
+    ]);
+  });
+
+  it("picks the newest paying one, and never another workspace's", async () => {
+    const canceled = fakeSubscription({ id: 'sub_c', created: 300, status: 'past_due' });
+    const { deps, synced } = fakeDeps(canceled);
+    deps.listCustomerSubscriptions = vi.fn(async () => [
+      fakeSubscription({ id: 'sub_other_ws', created: 400, metadata: { paper_workspace_id: 'ws_2' } }),
+      fakeSubscription({ id: 'sub_old', created: 100, status: 'trialing' }),
+      fakeSubscription({ id: 'sub_new', created: 200, metadata: {} }),
+      canceled,
+    ]);
+    await handle(deleted('sub_c'), deps);
+    expect(synced).toEqual([expect.objectContaining({ stripeSubscriptionId: 'sub_new' })]);
+  });
+
+  it('stores the fetched subscription when none is paying, and skips the lookup when it is', async () => {
+    const canceled = fakeSubscription({ id: 'sub_b', status: 'canceled' });
+    const { deps, synced } = fakeDeps(canceled);
+    deps.listCustomerSubscriptions = vi.fn(async () => [
+      canceled,
+      fakeSubscription({ id: 'sub_a', status: 'incomplete_expired' }),
+    ]);
+    await handle(deleted('sub_b'), deps);
+    expect(synced).toEqual([
+      expect.objectContaining({ stripeSubscriptionId: 'sub_b', status: 'canceled' }),
+    ]);
+
+    const active = fakeDeps(fakeSubscription({ id: 'sub_a' }));
+    await handle(
+      signed(event('customer.subscription.updated', { id: 'sub_a', metadata: ws1 })),
+      active.deps
+    );
+    expect(active.deps.listCustomerSubscriptions).not.toHaveBeenCalled();
+    expect(active.synced).toEqual([expect.objectContaining({ stripeSubscriptionId: 'sub_a' })]);
   });
 });

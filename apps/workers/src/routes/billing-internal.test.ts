@@ -199,9 +199,9 @@ describe('POST /billing/set-customer (owner only)', () => {
     expect(await second.json()).toEqual({ stripeCustomerId: 'cus_1' });
     const lookup = await call('/billing/lookup-customer', { stripeCustomerId: 'cus_1' });
     expect(await lookup.json()).toEqual({ workspaceId: 'ws_a' });
-    expect((await call('/billing/lookup-customer', { stripeCustomerId: 'cus_2' })).status).toBe(
-      404
-    );
+    const unknown = await call('/billing/lookup-customer', { stripeCustomerId: 'cus_2' });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ code: 'workspace_not_found' });
   });
 });
 
@@ -271,8 +271,19 @@ describe('POST /billing/sync', () => {
       stripe_customer_id: 'cus_1',
       cancel_at_period_end: 1,
     });
-    expect((await call('/billing/sync', syncBody({ workspaceId: 'ws_missing' }))).status).toBe(404);
+    const missing = await call('/billing/sync', syncBody({ workspaceId: 'ws_missing' }));
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ code: 'workspace_not_found' });
     expect((await call('/billing/sync', syncBody({ interval: 'week' }))).status).toBe(400);
+  });
+
+  it('marks only a missing workspace as workspace_not_found, not a missing route', async () => {
+    // What a Worker without these routes (e.g. rolled back) answers: 404 without the code, which
+    // the web app must treat as a failure so the Stripe webhook is retried.
+    const res = await call('/billing/no-such-route', syncBody());
+    expect(res.status).toBe(404);
+    const body: unknown = await res.json().catch(() => null);
+    expect((body as { code?: unknown } | null)?.code).toBeUndefined();
   });
 });
 

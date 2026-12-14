@@ -7,7 +7,11 @@ import {
 } from '@paper/shared';
 import { STRIPE_WORKSPACE_METADATA_KEY } from '@/lib/billing/config';
 import { stripeId, workspaceIdFromMetadata } from '@/lib/billing/subscription-state';
-import { syncStripeSubscription, type SubscriptionSyncDeps } from '@/lib/billing/sync';
+import {
+  listCustomerSubscriptions,
+  syncStripeSubscription,
+  type SubscriptionSyncDeps,
+} from '@/lib/billing/sync';
 import type { BillingWorkerDeps, WorkspaceBillingSnapshot } from '@/lib/billing/worker';
 
 /** Owner-only billing actions behind the web routes. Stripe and Worker calls are injected. */
@@ -52,22 +56,28 @@ export async function createWorkspaceCheckout(
     priceId: string;
     baseUrl: string;
   },
-  deps: { worker: BillingWorkerDeps; stripe: Pick<Stripe, 'customers' | 'checkout'> }
+  deps: {
+    worker: BillingWorkerDeps;
+    stripe: Pick<Stripe, 'customers' | 'checkout' | 'subscriptions'>;
+  }
 ): Promise<BillingActionResult<{ url: string }>> {
   const owner = await requireBillingOwner(deps.worker, input.webUserId, input.workspaceId);
   if (!owner.ok) return owner;
   const { billing, workspaceName } = owner.data;
-  if (isBillingManagedStatus(billing?.status)) {
-    return {
-      ok: false,
-      status: 409,
-      error:
-        'This workspace already has a subscription. Use Manage billing to change or cancel it.',
-    };
-  }
+  const alreadySubscribed = {
+    ok: false,
+    status: 409,
+    error: 'This workspace already has a subscription. Use Manage billing to change or cancel it.',
+  } as const;
+  if (isBillingManagedStatus(billing?.status)) return alreadySubscribed;
   const workspaceMetadata = { [STRIPE_WORKSPACE_METADATA_KEY]: input.workspaceId };
   let customerId = billing?.stripeCustomerId ?? null;
-  if (!customerId) {
+  if (customerId) {
+    // D1 can lag Stripe (a Checkout whose webhook hasn't landed yet) or hold another of the
+    // customer's subscriptions, so ask Stripe too before opening a second Checkout.
+    const subscriptions = await listCustomerSubscriptions(deps.stripe, customerId);
+    if (subscriptions.some((s) => isBillingManagedStatus(s.status))) return alreadySubscribed;
+  } else {
     const customer = await deps.stripe.customers.create({
       email: input.email,
       description: `Paper workspace: ${workspaceName}`,

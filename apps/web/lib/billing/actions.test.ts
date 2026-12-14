@@ -74,6 +74,9 @@ function fakeWorker(
 function fakeStripe() {
   return {
     customers: { create: vi.fn(async () => ({ id: 'cus_new' })) },
+    subscriptions: {
+      list: vi.fn(async (): Promise<{ data: Stripe.Subscription[] }> => ({ data: [] })),
+    },
     checkout: {
       sessions: {
         create: vi.fn(async () => ({ url: 'https://checkout.stripe.com/c/pay/cs_test_1' })),
@@ -161,6 +164,8 @@ describe('createWorkspaceCheckout', () => {
       workspaceId: 'ws_1',
       stripeCustomerId: 'cus_new',
     });
+    // A customer created just now has no subscriptions to look for.
+    expect(stripe.subscriptions.list).not.toHaveBeenCalled();
     expect(stripe.checkout.sessions.create).toHaveBeenCalledWith({
       mode: 'subscription',
       customer: 'cus_new',
@@ -179,6 +184,11 @@ describe('createWorkspaceCheckout', () => {
     const existing = fakeWorker('owner', { stripeCustomerId: 'cus_existing', status: 'canceled' });
     await createWorkspaceCheckout(checkoutInput, { worker: existing, stripe: asStripe(stripe) });
     expect(stripe.customers.create).not.toHaveBeenCalled();
+    expect(stripe.subscriptions.list).toHaveBeenCalledWith({
+      customer: 'cus_existing',
+      status: 'all',
+      limit: 100,
+    });
     expect(stripe.checkout.sessions.create).toHaveBeenCalledWith(
       expect.objectContaining({ customer: 'cus_existing' })
     );
@@ -206,6 +216,40 @@ describe('createWorkspaceCheckout', () => {
       expect(res).toMatchObject({ ok: false, status: 409 });
       expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
     }
+  });
+
+  it('also refuses when Stripe has a live subscription that D1 does not show yet', async () => {
+    for (const status of ['active', 'trialing', 'past_due']) {
+      const stripe = fakeStripe();
+      stripe.subscriptions.list.mockResolvedValueOnce({
+        data: [
+          fakeSubscription({ id: 'sub_old', status: 'canceled' }),
+          fakeSubscription({ id: 'sub_live', status: status as Stripe.Subscription.Status }),
+        ],
+      });
+      // D1 still says canceled (or nothing): the new subscription's webhook hasn't landed yet.
+      const worker = fakeWorker('owner', { stripeCustomerId: 'cus_1', status: 'canceled' });
+      const res = await createWorkspaceCheckout(checkoutInput, { worker, stripe: asStripe(stripe) });
+      expect(res).toMatchObject({ ok: false, status: 409 });
+      expect(stripe.subscriptions.list).toHaveBeenCalledWith(
+        expect.objectContaining({ customer: 'cus_1', status: 'all' })
+      );
+      expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
+    }
+  });
+
+  it('lets an owner whose earlier subscriptions all ended subscribe again', async () => {
+    const stripe = fakeStripe();
+    stripe.subscriptions.list.mockResolvedValueOnce({
+      data: [
+        fakeSubscription({ status: 'canceled' }),
+        fakeSubscription({ id: 'sub_2', status: 'incomplete_expired' }),
+      ],
+    });
+    const worker = fakeWorker('owner', { stripeCustomerId: 'cus_1', status: 'canceled' });
+    const res = await createWorkspaceCheckout(checkoutInput, { worker, stripe: asStripe(stripe) });
+    expect(res.ok).toBe(true);
+    expect(stripe.checkout.sessions.create).toHaveBeenCalledOnce();
   });
 });
 
@@ -236,6 +280,7 @@ describe('syncWorkspaceCheckoutReturn', () => {
   function subscriptions() {
     return {
       retrieveSubscription: vi.fn(async () => fakeSubscription()),
+      listCustomerSubscriptions: vi.fn(async () => [fakeSubscription()]),
       findWorkspaceForCustomer: vi.fn(async () => null),
       syncWorkspaceBilling: vi.fn(async () => 'applied' as const),
     } satisfies SubscriptionSyncDeps;

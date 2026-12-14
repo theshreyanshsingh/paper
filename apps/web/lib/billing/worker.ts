@@ -1,7 +1,11 @@
 import type Stripe from 'stripe';
 import type { WorkspaceBillingState, WorkspaceBillingSyncBody } from '@paper/shared';
 import { postInternalResult } from '@/lib/workspace-api';
-import type { SubscriptionSyncDeps, WorkerSyncOutcome } from '@/lib/billing/sync';
+import {
+  listCustomerSubscriptions,
+  type SubscriptionSyncDeps,
+  type WorkerSyncOutcome,
+} from '@/lib/billing/sync';
 
 /** Worker client for `/v1/internal/billing/*` (workspace_billing in D1). */
 
@@ -36,6 +40,18 @@ export function storeWorkspaceStripeCustomer(input: {
   );
 }
 
+/**
+ * `code` in the Worker's 404 when the workspace doesn't exist (`WORKSPACE_NOT_FOUND_CODE` in
+ * apps/workers/src/lib/workspace-billing.ts). Any other 404, such as a Worker without the billing
+ * routes, is a failure: it throws, so the Stripe webhook answers 5xx and Stripe redelivers it.
+ */
+const WORKSPACE_NOT_FOUND_CODE = 'workspace_not_found';
+
+function isWorkspaceNotFound(res: { status: number; body: unknown }): boolean {
+  if (res.status !== 404 || !res.body || typeof res.body !== 'object') return false;
+  return (res.body as { code?: unknown }).code === WORKSPACE_NOT_FOUND_CODE;
+}
+
 export async function syncWorkspaceBillingToWorker(
   body: WorkspaceBillingSyncBody
 ): Promise<WorkerSyncOutcome> {
@@ -44,7 +60,7 @@ export async function syncWorkspaceBillingToWorker(
     body
   );
   if (res.ok) return res.data.applied ? 'applied' : 'skipped';
-  if (res.status === 404) return 'workspace_not_found';
+  if (isWorkspaceNotFound(res)) return 'workspace_not_found';
   throw new Error(`Worker billing sync failed (${res.status})`);
 }
 
@@ -58,7 +74,7 @@ export async function findWorkspaceForStripeCustomer(
     }
   );
   if (res.ok) return res.data.workspaceId;
-  if (res.status === 404) return null;
+  if (isWorkspaceNotFound(res)) return null;
   throw new Error(`Worker billing lookup failed (${res.status})`);
 }
 
@@ -85,6 +101,8 @@ export function liveSubscriptionSyncDeps(stripe: Stripe): SubscriptionSyncDeps {
         throw error;
       }
     },
+    listCustomerSubscriptions: (stripeCustomerId) =>
+      listCustomerSubscriptions(stripe, stripeCustomerId),
     findWorkspaceForCustomer: findWorkspaceForStripeCustomer,
     syncWorkspaceBilling: syncWorkspaceBillingToWorker,
   };
