@@ -5,6 +5,7 @@ import { CopyIcon, type CopyIconHandle } from '@/components/dashboard/icons/copy
 import { PencilIcon, type PencilIconHandle } from '@/components/dashboard/icons/pencil-icon';
 import { RegenerateIcon, type RegenerateIconHandle } from '@/components/dashboard/icons/regenerate-icon';
 import { SparklesIcon } from '@/components/dashboard/icons/sparkles-icon';
+import type { RecordingCalendarEvent } from '@paper/shared';
 import { motion } from 'framer-motion';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
@@ -29,6 +30,7 @@ import {
   STT_MODEL_STORAGE_KEY,
 } from '@/lib/stt-model-options';
 import { RecordingAttendeesModal } from './recording-attendees-modal';
+import { RecordingCalendarEventInfo } from './recording-calendar-event';
 import { RecordingPlaybackBar, type RecordingPlaybackBarHandle } from './recording-playback-bar';
 import { RecordingReprocessModal } from './recording-reprocess-modal';
 
@@ -63,6 +65,8 @@ type Row = {
   /** Jobs: Fireflies-style AI meeting notes (raw markdown). */
   aiSummaryMarkdown?: string | null;
   participantEmails?: string[];
+  /** Google Calendar event matched when the recording started (title and invitees; display only). */
+  calendarEvent?: RecordingCalendarEvent | null;
   /** Server-persisted display locale (`recordings.ui_language_id`). */
   uiLanguageId?: string;
   /** Locales with a saved translation (`recording_language_variants`). */
@@ -264,6 +268,7 @@ function recordingPollSnapshot(r: Row): string {
     r.recordedByName ?? '',
     r.recordedByEmail ?? '',
     (r.participantEmails ?? []).join('\x1e'),
+    r.calendarEvent ? JSON.stringify(r.calendarEvent) : '',
     r.uiLanguageId ?? '',
     (r.availableTranslationLocales ?? []).slice().sort().join('\x1e'),
     r.title ?? '',
@@ -968,6 +973,12 @@ export function RecordingStatusClient(props: { workspaceId: string; recordingId:
                 </span>
               ) : null}
             </div>
+            {row.calendarEvent ? (
+              <RecordingCalendarEventInfo
+                event={row.calendarEvent}
+                label={canMutateRecording ? 'From your calendar' : `From ${ownerName}’s calendar`}
+              />
+            ) : null}
         </div>
 
         <div className="mt-4 flex min-w-0 flex-wrap items-center justify-between gap-2 sm:gap-3">

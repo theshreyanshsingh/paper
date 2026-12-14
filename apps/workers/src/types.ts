@@ -37,6 +37,13 @@ export type PaperBindings = {
    * keys at rest. Unset ⇒ "bring your own key" reports itself unavailable (nothing stored in plaintext).
    */
   PAPER_BYOK_ENCRYPTION_KEY?: string;
+  /**
+   * Google OAuth client for the per-user Google Calendar integration (may be the same client as the
+   * web app's `AUTH_GOOGLE_ID`). The secret stays on the Worker: it exchanges and refreshes tokens.
+   * Either one unset, or no `PAPER_BYOK_ENCRYPTION_KEY` ⇒ the integration reports itself unavailable.
+   */
+  GOOGLE_CALENDAR_CLIENT_ID?: string;
+  GOOGLE_CALENDAR_CLIENT_SECRET?: string;
   /** Default chat model id for `/v1/internal/agent` (e.g. `openai/gpt-4o-mini`). */
   OPENROUTER_CHAT_MODEL?: string;
   /** Optional smaller/cheaper model for agent thread titles (defaults to `openai/gpt-4o-mini`). */

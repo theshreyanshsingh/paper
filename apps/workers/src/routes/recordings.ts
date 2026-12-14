@@ -9,6 +9,7 @@ import { readBodyWithLimit } from '../lib/read-body-limited';
 import { transcribeWebmChunkWithOpenRouter } from '../lib/openrouter-tab-stt-chunk';
 import { isOpenRouterKeyRejectedError, openRouterKeyBlockForNewContent, resolveOpenRouterKey } from '../lib/workspace-ai-key';
 import { billingBlockForNewContent } from '../lib/workspace-billing';
+import { matchRecordingToCalendarEvent } from '../lib/google-calendar';
 import type { PaperBindings } from '../types';
 
 function getExecutionContext(c: Context): ExecutionContext | undefined {
@@ -199,6 +200,19 @@ app.post('/workspaces/:ws/recordings/start', requireExtensionAuth, async (c) => 
         .run();
     }
   }
+  // Google Calendar: name the recording after the meeting the user is in and keep its attendee list
+  // (display only, never invited). In the background so it never delays or fails the start.
+  getExecutionContext(c)?.waitUntil(
+    matchRecordingToCalendarEvent(c.env, { recordingId: id, userId: ext.sub, sourceUrl: b.sourceUrl ?? null, nowSec: now })
+      .then((outcome) => {
+        if (outcome !== 'unavailable' && outcome !== 'not_connected') {
+          console.log('[recordings] calendar match', id, outcome);
+        }
+      })
+      .catch((e) => {
+        console.warn('[recordings] calendar match failed', id, e instanceof Error ? e.message : e);
+      })
+  );
   return c.json({
     recordingId: id,
     r2Prefix,

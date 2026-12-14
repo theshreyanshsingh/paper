@@ -51,7 +51,9 @@ import { agentInternalRoutes } from './agent-internal';
 import { workspaceAiKeyRoutes } from './workspace-ai-key';
 import { weeklyDigestInternalRoutes } from './weekly-digest-internal';
 import { billingInternalRoutes } from './billing-internal';
+import { googleCalendarInternalRoutes } from './google-calendar-internal';
 import { billingBlockForNewContent } from '../lib/workspace-billing';
+import { readRecordingCalendarEvent } from '../lib/google-calendar';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
 
@@ -59,6 +61,7 @@ app.route('/agent', agentInternalRoutes);
 app.route('/workspace/ai-key', workspaceAiKeyRoutes);
 app.route('/weekly-digest', weeklyDigestInternalRoutes);
 app.route('/billing', billingInternalRoutes);
+app.route('/google-calendar', googleCalendarInternalRoutes);
 
 /** `waitUntil` when the runtime provides it (Hono's getter throws in tests); otherwise fire-and-forget. */
 function runInBackground(c: Context<{ Bindings: PaperBindings }>, p: Promise<unknown>): void {
@@ -325,7 +328,10 @@ app.put('/r2/:key{.+}', requireInternal, async (c) => {
 const completeSttBody = z.object({
   recordingId: z.string().min(1),
   at: z.number().int().optional(),
-  /** When the row has no user-provided title, set from the start of the transcript. */
+  /**
+   * AI title from the transcript (jobs). Only fills a title that is still empty: a title the user typed
+   * and one taken from their Google Calendar event (set at start) are never replaced.
+   */
   suggestedTitle: z.string().max(512).optional(),
   /** Raw markdown: full transcript from STT (jobs). */
   transcriptMarkdown: z.string().max(2_000_000).optional(),
@@ -982,6 +988,12 @@ app.post('/recording/lookup', requireInternal, async (c) => {
   const participantEmails = (participantRows.results ?? [])
     .map((x) => x.email.trim())
     .filter((e) => e.length > 0);
+  /**
+   * Google Calendar event matched at start (title and attendees, display only). Shown to the recorder
+   * and to workspace members who can see the recording; not to people it was shared with from outside.
+   */
+  const calendarEvent =
+    canMutateRecording || viewerIsWorkspaceMember ? await readRecordingCalendarEvent(c.env.DB, r.id) : null;
   const baseSegmentRows: DbSegmentRow[] = await loadAllRecordingSegments(c.env.DB, r.id);
 
   const variantLocaleRows = await c.env.DB.prepare(
@@ -1067,6 +1079,7 @@ app.post('/recording/lookup', requireInternal, async (c) => {
     recordedByName: r.owner_name,
     recordedByEmail: r.owner_email,
     participantEmails,
+    calendarEvent,
     uiLanguageId: r.ui_language_id,
     availableTranslationLocales,
     transcriptSegments: displayRows.map((s) => ({

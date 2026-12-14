@@ -60,6 +60,11 @@ export type RecordingLookup = Omit<
   aiSummaryMarkdown?: string | null;
   /** Participant emails captured at recording start (extension). */
   participantEmails?: string[];
+  /**
+   * Google Calendar event matched when the recording started (title and invitees, display only).
+   * Only for the recorder and workspace members; absent from older Workers.
+   */
+  calendarEvent?: RecordingCalendarEvent | null;
   /** Preferred UI locale id for this recording (D1 `recordings.ui_language_id`). */
   uiLanguageId?: string;
   /** Locales with a saved translated snapshot (`recording_language_variants`). */
@@ -76,6 +81,7 @@ export type RecordingLookup = Omit<
   }>;
 };
 
+import type { RecordingCalendarEvent } from '@paper/shared';
 import { WORKER_FETCH_TIMEOUT_MS } from '@/lib/worker-error-response';
 
 function workerBase(): string {

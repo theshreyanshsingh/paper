@@ -22,6 +22,7 @@ Variables starting with `NEXT_PUBLIC_` are built into the web app's browser code
 | --- | --- |
 | `PAPER_INTERNAL_SECRET` | Web app, Worker and jobs |
 | `PAPER_EXTENSION_JWT_SECRET` | Web app and Worker |
+| `GOOGLE_CALENDAR_CLIENT_ID` | Web app and Worker (the Worker also has the client secret) |
 | The Worker's URL | `PAPER_API_BASE` in the web app and jobs |
 | The web app's URL | `NEXT_PUBLIC_APP_URL` and `AUTH_URL` (web app), `PAPER_APP_URL` (Worker and jobs) |
 | The jobs enqueue address | `PAPER_ENQUEUE_BASE_URL` (Worker) must reach `PAPER_ENQUEUE_HTTP_PORT` (jobs), usually through a public HTTPS host in front of that port |
@@ -41,7 +42,7 @@ For Worker secrets, pipe the value straight in so it never shows on screen. Run 
 openssl rand -base64 32 | npx wrangler secret put PAPER_BYOK_ENCRYPTION_KEY
 ```
 
-Generate `PAPER_BYOK_ENCRYPTION_KEY` once and never change it. A new value makes every workspace's saved OpenRouter key unreadable, and owners have to add their keys again.
+Generate `PAPER_BYOK_ENCRYPTION_KEY` once and never change it. A new value makes every workspace's saved OpenRouter key unreadable, and owners have to add their keys again. Google Calendar connections are encrypted with it too: after a change, each user has to reconnect.
 
 ## Web app (`apps/web`)
 
@@ -56,6 +57,7 @@ Generate `PAPER_BYOK_ENCRYPTION_KEY` once and never change it. A new value makes
 | `PAPER_EXTENSION_JWT_SECRET` | Yes | | Signs the token handed to the extension at sign-in. |
 | `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET` | No | | Google sign-in. Without both, the button is hidden. |
 | `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET` | No | | GitHub sign-in. Without both, the button is hidden. |
+| `GOOGLE_CALENDAR_CLIENT_ID` | No | | Lets each person connect their Google Calendar in **Settings → Integrations**. Must be the same as the Worker's; the Worker also needs the secret. Can be the same client as `AUTH_GOOGLE_ID`. See [Google Calendar](configuration.md#google-calendar). |
 | `NEXT_PUBLIC_CHROME_EXTENSION_URL` | No | Paper's Chrome Web Store page | Where the "Add Paper to Chrome" buttons go. |
 | `NEXT_PUBLIC_PAPER_EXTENSION_IDS` | No | | Extra extension IDs, comma-separated, allowed to receive the sign-in token. The store ID is always allowed, and development builds allow any ID. |
 | `NEXT_PUBLIC_POSTHOG_KEY` | No | | PostHog project key. Empty turns analytics off. |
@@ -85,6 +87,9 @@ AUTH_GOOGLE_SECRET=
 AUTH_GITHUB_ID=
 AUTH_GITHUB_SECRET=
 
+# Optional Google Calendar (same client id as the Worker's)
+GOOGLE_CALENDAR_CLIENT_ID=
+
 # Optional
 NEXT_PUBLIC_CHROME_EXTENSION_URL=https://chromewebstore.google.com/detail/paper/dgdceeledcbapfbkedodikhdbnbepkik
 NEXT_PUBLIC_POSTHOG_KEY=
@@ -111,6 +116,8 @@ The Worker also needs two bindings and a schedule, all declared in `wrangler.tom
 | `PAPER_ENQUEUE_BASE_URL` | var | Yes in production | `http://127.0.0.1:8790` in local dev | Address of the jobs server's enqueue port. Workers can't open a Redis connection, so they hand work to jobs over HTTP. Without it, recordings are never transcribed. |
 | `OPENROUTER_API_KEY` | secret | Yes for AI | | Paper's own OpenRouter key: Ask Paper, titles, follow-ups, translation. A workspace with its own key uses that instead. |
 | `PAPER_BYOK_ENCRYPTION_KEY` | secret | Yes for Paper Cloud | | Encrypts the OpenRouter keys workspaces save (AES-256-GCM). Must be base64 of exactly 32 bytes. Unset: nobody can save a key. Never change it once set. |
+| `GOOGLE_CALENDAR_CLIENT_ID` | var | No | | Google OAuth client for the Google Calendar integration. Same value as the web app's. |
+| `GOOGLE_CALENDAR_CLIENT_SECRET` | secret | No | | That client's secret. Only the Worker has it: it exchanges and refreshes tokens. Without the id, the secret or `PAPER_BYOK_ENCRYPTION_KEY`, Settings says Google Calendar isn't set up. See [Google Calendar](configuration.md#google-calendar). |
 | `PAPER_BILLING_REQUIRED` | var | No | Off | `true` or `1` turns on Paper Cloud rules: a workspace needs an active subscription to record or upload, and its own OpenRouter key for AI. Set the encryption key and Stripe first. Leave unset when self-hosting. |
 | `RESEND_API_KEY` | secret | Yes in production | | Sends sign-in codes, welcome and sign-in alert emails. Without it in local dev, codes are printed in the Worker's terminal. |
 | `EMAIL_FROM` | var or secret | Yes in production | | Sender, e.g. `Paper <notifications@paper.example.com>`. The domain must be verified in Resend. |
@@ -136,6 +143,8 @@ PAPER_ENQUEUE_BASE_URL = "https://jobs.paper.example.com"
 OPENROUTER_HTTP_REFERER = "https://paper.example.com"
 OPENROUTER_X_TITLE = "Paper"
 OPENROUTER_CHAT_MODEL = "moonshotai/kimi-k2.6"
+# Optional Google Calendar (the secret goes in with `wrangler secret put`):
+# GOOGLE_CALENDAR_CLIENT_ID = "123456789-abc.apps.googleusercontent.com"
 # Paper Cloud only, after PAPER_BYOK_ENCRYPTION_KEY and Stripe are set:
 # PAPER_BILLING_REQUIRED = "true"
 ```
@@ -152,6 +161,8 @@ npx wrangler secret put EMAIL_FROM
 openssl rand -base64 32 | npx wrangler secret put PAPER_BYOK_ENCRYPTION_KEY
 # Optional
 npx wrangler secret put TAVILY_API_KEY
+# Optional Google Calendar (also needs PAPER_BYOK_ENCRYPTION_KEY)
+npx wrangler secret put GOOGLE_CALENDAR_CLIENT_SECRET
 ```
 
 `npx wrangler secret list` shows which secrets are set (names only). Secrets take effect at once; a change to `[vars]` needs `bun run deploy`.
