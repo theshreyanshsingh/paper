@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import { useCallback, useEffect, useState } from 'react';
+import { paperSheet } from '@/components/paper-frame';
+import { mktButton, mktButtonStrong } from '@/lib/marketing';
 
 type Preview = {
   email: string;
@@ -78,10 +80,10 @@ export function InviteAcceptClient({ token }: { token: string }) {
 
   if (loadErr) {
     return (
-      <div className="mx-auto flex min-h-[60vh] max-w-md flex-col justify-center px-4 py-12">
-        <h1 className="text-lg font-semibold text-neutral-900">Invitation unavailable</h1>
-        <p className="mt-2 text-sm text-neutral-600">{loadErr}</p>
-        <Link href="/dashboard" className="mt-6 text-sm font-medium text-neutral-900 underline">
+      <div className={`${paperSheet} max-w-md px-8 py-9 text-center`}>
+        <h1 className="font-sans text-2xl font-semibold tracking-tight text-neutral-900">Invitation unavailable</h1>
+        <p className="mt-2 text-sm leading-relaxed text-neutral-600">{loadErr}</p>
+        <Link href="/dashboard" className={`${mktButton} mt-6`}>
           Go to dashboard
         </Link>
       </div>
@@ -90,15 +92,13 @@ export function InviteAcceptClient({ token }: { token: string }) {
 
   if (!preview) {
     return (
-      <div className="mx-auto flex min-h-[40vh] max-w-md items-center justify-center px-4 py-12 text-sm text-neutral-500">
-        Loading…
-      </div>
+      <div className={`${paperSheet} max-w-md px-8 py-9 text-center text-sm text-neutral-500`}>Loading…</div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-md px-4 py-12">
-      <p className="text-xs font-medium uppercase tracking-wide text-neutral-400">Workspace invite</p>
+    <div className={`${paperSheet} max-w-md px-8 py-9`}>
+      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-neutral-500">Workspace invite</p>
       <h1 className="mt-2 text-2xl font-semibold tracking-tight text-neutral-900">Join {preview.workspaceName}</h1>
       <p className="mt-3 text-sm leading-relaxed text-neutral-600">
         This invitation was sent to <span className="font-medium text-neutral-800">{preview.email}</span>. Sign in or
@@ -111,7 +111,7 @@ export function InviteAcceptClient({ token }: { token: string }) {
         <div className="mt-8 space-y-3">
           <Link
             href={`/login?callbackUrl=${encodeURIComponent(safeCallbackUrl(callbackPath, '/'))}`}
-            className="inline-flex rounded-md bg-neutral-900 px-3 py-2 text-sm font-semibold text-white hover:bg-neutral-800"
+            className={mktButtonStrong}
           >
             Sign in to accept
           </Link>
@@ -131,7 +131,7 @@ export function InviteAcceptClient({ token }: { token: string }) {
             type="button"
             disabled={busy}
             onClick={() => void onAccept()}
-            className="inline-flex rounded-md bg-neutral-900 px-3 py-2 text-sm font-semibold text-white hover:bg-neutral-800 disabled:opacity-50"
+            className={mktButtonStrong}
           >
             {busy ? 'Joining…' : 'Accept invitation'}
           </button>

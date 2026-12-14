@@ -1,3 +1,5 @@
+import type { CSSProperties } from 'react';
+
 /**
  * Narrow column used by secondary marketing pages (blog, pricing, privacy).
  */
@@ -19,6 +21,20 @@ export const mktSectionTitle =
 /** Default marketing CTA: border button, no accent color. */
 export const mktButton =
   'inline-flex items-center justify-center gap-1.5 rounded-md border border-neutral-300 bg-white px-2 py-1 font-sans text-sm font-medium text-neutral-900 transition hover:border-neutral-400 hover:bg-neutral-50';
+
+/** The main action on a page: same size as {@link mktButton}, with an ink border instead of a fill. */
+export const mktButtonStrong =
+  'inline-flex items-center justify-center gap-1.5 rounded-md border border-neutral-900 bg-white px-2 py-1 font-sans text-sm font-semibold text-neutral-900 transition hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-50';
+
+/** Text field matching the buttons: thin graphite edge, ink focus ring. */
+export const mktInput =
+  'w-full rounded-md border border-neutral-300 bg-white px-2 py-1 font-sans text-sm text-neutral-900 outline-none transition placeholder:text-neutral-400 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900';
+
+/** Space Grotesk for everything below (remaps the sans/serif stacks; see app/layout.tsx). */
+export const mktGroteskVars = {
+  '--font-sans': 'var(--font-grotesk)',
+  '--font-serif': 'var(--font-grotesk)',
+} as CSSProperties;
 
 /** Small label above a section title: plain ink text, no fill (paper theme). */
 export const mktKickerPill =

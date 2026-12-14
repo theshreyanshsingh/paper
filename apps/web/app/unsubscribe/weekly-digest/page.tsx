@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { PaperStatusCard } from '@/components/paper-status-card';
+import { mktButtonStrong } from '@/lib/marketing';
 
 export const metadata: Metadata = {
   title: 'Weekly digest emails',
@@ -10,7 +11,7 @@ export const metadata: Metadata = {
 type Props = { searchParams: Promise<{ u?: string | string[]; t?: string | string[]; status?: string | string[] }> };
 
 const one = (v: string | string[] | undefined) => (typeof v === 'string' ? v : undefined);
-const button = 'inline-flex rounded-md bg-neutral-900 px-3 py-2 text-sm font-semibold text-white hover:bg-neutral-800';
+const button = mktButtonStrong;
 
 /**
  * Public landing page for the digest's "Unsubscribe" link (no sign-in). A GET never changes

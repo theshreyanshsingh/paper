@@ -3,7 +3,8 @@
 import { useRouter } from 'next/navigation';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useCallback, useState } from 'react';
-import { mktSerifTitle } from '@/lib/marketing';
+import { paperSheet } from '@/components/paper-frame';
+import { mktButtonStrong } from '@/lib/marketing';
 
 const HEARD_ABOUT: { value: string; label: string }[] = [
   { value: 'linkedin', label: 'LinkedIn' },
@@ -104,10 +105,10 @@ export default function OnboardingPage() {
   }, []);
 
   return (
-    <div className="flex min-h-dvh flex-col items-center justify-center bg-white px-4 py-10">
-      <div className="w-full max-w-md">
-        <p className={`text-center text-2xl ${mktSerifTitle}`}>Paper</p>
-        <p className="mt-2 text-center text-sm text-neutral-600">A few quick questions — then you are in.</p>
+    <div className={`${paperSheet} max-w-md`}>
+      <div className="px-8 py-9">
+        <p className="text-center font-sans text-2xl font-semibold tracking-tight text-neutral-900">Welcome to Paper</p>
+        <p className="mt-2 text-center text-sm text-neutral-600">A few quick questions, then you&apos;re in.</p>
 
         <div className="mt-8 h-1 w-full overflow-hidden rounded-full bg-neutral-200">
           <div
@@ -146,7 +147,7 @@ export default function OnboardingPage() {
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="Your name"
                   aria-describedby="onboarding-name-desc"
-                  className="mt-4 w-full rounded border border-neutral-200 bg-white px-2 py-1 text-sm text-neutral-900 outline-none placeholder:text-neutral-400 focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400"
+                  className="mt-4 w-full rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm text-neutral-900 outline-none placeholder:text-neutral-400 focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400"
                 />
               </section>
             ) : null}
@@ -159,7 +160,7 @@ export default function OnboardingPage() {
                   {HEARD_ABOUT.map((o) => (
                     <label
                       key={o.value}
-                      className="flex cursor-pointer items-center gap-2 rounded border border-neutral-200 bg-white px-2 py-1 text-sm text-neutral-800 transition hover:bg-neutral-50 has-[:checked]:border-neutral-900 has-[:checked]:bg-neutral-50"
+                      className="flex cursor-pointer items-center gap-2 rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm text-neutral-800 transition hover:bg-neutral-50 has-[:checked]:border-neutral-900 has-[:checked]:bg-neutral-50"
                     >
                       <input
                         type="radio"
@@ -183,7 +184,7 @@ export default function OnboardingPage() {
                   {PRIMARY_USE.map((o) => (
                     <label
                       key={o.value}
-                      className="flex cursor-pointer items-center gap-2 rounded border border-neutral-200 bg-white px-2 py-1 text-sm text-neutral-800 transition hover:bg-neutral-50 has-[:checked]:border-neutral-900 has-[:checked]:bg-neutral-50"
+                      className="flex cursor-pointer items-center gap-2 rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm text-neutral-800 transition hover:bg-neutral-50 has-[:checked]:border-neutral-900 has-[:checked]:bg-neutral-50"
                     >
                       <input
                         type="radio"
@@ -207,7 +208,7 @@ export default function OnboardingPage() {
                   {COMPANY_SIZE.map((o) => (
                     <label
                       key={o.value}
-                      className="flex cursor-pointer items-center gap-2 rounded border border-neutral-200 bg-white px-2 py-1 text-sm text-neutral-800 transition hover:bg-neutral-50 has-[:checked]:border-neutral-900 has-[:checked]:bg-neutral-50"
+                      className="flex cursor-pointer items-center gap-2 rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm text-neutral-800 transition hover:bg-neutral-50 has-[:checked]:border-neutral-900 has-[:checked]:bg-neutral-50"
                     >
                       <input
                         type="radio"
@@ -230,7 +231,7 @@ export default function OnboardingPage() {
             type="button"
             onClick={goBack}
             disabled={step === 0 || submitting}
-            className="rounded border border-transparent px-2 py-1 text-sm text-neutral-600 transition hover:border-neutral-200 hover:bg-neutral-50 hover:text-neutral-900 disabled:pointer-events-none disabled:opacity-0"
+            className="rounded-md border border-transparent px-2 py-1 font-sans text-sm text-neutral-600 transition hover:border-neutral-300 hover:bg-neutral-50 hover:text-neutral-900 disabled:pointer-events-none disabled:opacity-0"
           >
             <span>Back</span>
           </button>
@@ -239,11 +240,11 @@ export default function OnboardingPage() {
             onClick={goNext}
             disabled={submitting}
             aria-busy={submitting}
-            className="inline-flex min-w-[8rem] items-center justify-center gap-2 rounded border border-neutral-900 bg-neutral-900 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-neutral-800 disabled:opacity-60"
+            className={`${mktButtonStrong} min-w-[8rem]`}
           >
             {submitting && step === steps - 1 ? (
               <span
-                className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-white border-t-transparent"
+                className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-neutral-900 border-t-transparent"
                 aria-hidden
               />
             ) : null}

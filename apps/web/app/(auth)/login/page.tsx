@@ -1,6 +1,7 @@
 import { auth } from '@/auth';
 import { LoginRedirect } from '@/components/login-redirect';
 import { LoginForm } from '@/components/login-form';
+import { PaperFrame } from '@/components/paper-frame';
 import { safeCallbackUrl } from '@/lib/safe-callback-url';
 
 export default async function LoginPage({
@@ -22,10 +23,12 @@ export default async function LoginPage({
     process.env.AUTH_GITHUB_ID && process.env.AUTH_GITHUB_SECRET,
   );
   return (
-    <LoginForm
-      callbackUrl={callbackUrl}
-      googleAuthAvailable={googleAuthAvailable}
-      githubAuthAvailable={githubAuthAvailable}
-    />
+    <PaperFrame>
+      <LoginForm
+        callbackUrl={callbackUrl}
+        googleAuthAvailable={googleAuthAvailable}
+        githubAuthAvailable={githubAuthAvailable}
+      />
+    </PaperFrame>
   );
 }

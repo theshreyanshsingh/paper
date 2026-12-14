@@ -3,20 +3,17 @@
 import { useEffect, useState } from 'react';
 import { signIn } from 'next-auth/react';
 import { useRouter } from 'next/navigation';
-import { mktButton, mktSerifTitle } from '@/lib/marketing';
+import { paperSheet } from '@/components/paper-frame';
+import { mktButton, mktButtonStrong, mktInput, mktPaperBg } from '@/lib/marketing';
 
 const STORAGE_KEY = 'paper_last_auth_method';
 
-const controlClass =
-  'rounded-md border border-neutral-300 bg-white px-2 py-1 font-sans text-sm text-neutral-900 outline-none transition placeholder:text-neutral-400 focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400';
-
-const inputClass = 'w-full ' + controlClass;
+const inputClass = mktInput;
 
 const oauthBtnClass =
   `${mktButton} relative w-full disabled:cursor-not-allowed disabled:opacity-60`;
 
-const primaryBtnClass =
-  'inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-neutral-900 px-2 py-1 font-sans text-sm font-medium text-white transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50';
+const primaryBtnClass = `${mktButtonStrong} w-full`;
 
 function GoogleGlyph() {
   return (
@@ -68,7 +65,7 @@ function Spinner({ className = '' }: { className?: string }) {
 
 function LastUsedBadge() {
   return (
-    <span className="pointer-events-none absolute right-3 top-0 z-10 -translate-y-[42%] rounded-xl border border-neutral-300 bg-white px-2 py-0.5 font-sans text-[11px] font-medium tracking-tight text-neutral-500">
+    <span className="pointer-events-none absolute right-3 top-0 z-10 -translate-y-[42%] rounded-md border border-neutral-300 bg-white px-1.5 py-0.5 font-sans text-[11px] font-medium tracking-tight text-neutral-500">
       Last used
     </span>
   );
@@ -197,15 +194,14 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
   const heading = accountView === 'create' ? 'Create your account' : 'Welcome back!';
   const subheading =
     accountView === 'create'
-      ? 'Welcome! Please fill in the details to get started.'
-      : 'Welcome! Please sign in to continue.';
+      ? 'Use your email or Google. No password needed.'
+      : 'Use the email or account you signed up with.';
 
   return (
     <div className="w-full max-w-[400px] text-center">
-      <div className="overflow-hidden rounded-md border border-neutral-200 bg-white">
-        <div className="px-8 pb-1 pt-10 sm:px-9">
-          <p className={`${mktSerifTitle} mb-4 text-2xl`}>Paper</p>
-          <h1 className="[font-family:var(--font-sans)] text-3xl font-bold leading-tight text-neutral-900">
+      <div className={paperSheet}>
+        <div className="px-8 pb-1 pt-9 sm:px-9">
+          <h1 className="font-sans text-2xl font-semibold leading-tight tracking-tight text-neutral-900">
             {heading}
           </h1>
           <p className="mt-2 font-sans text-sm leading-relaxed text-neutral-600">{subheading}</p>
@@ -216,7 +212,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
             <div className="mb-1.5 flex min-h-[1.5rem] items-center justify-between gap-2">
               <label
                 htmlFor="email"
-                className="font-sans text-sm font-semibold text-neutral-900"
+                className="font-sans text-sm font-medium text-neutral-900"
               >
                 Email address
               </label>
@@ -250,7 +246,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
             <div>
               <label
                 htmlFor="code"
-                className="mb-1.5 block font-sans text-sm font-semibold text-neutral-900"
+                className="mb-1.5 block font-sans text-sm font-medium text-neutral-900"
               >
                 One-time code
               </label>
@@ -286,7 +282,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
               aria-busy={isLoading}
             >
               {pendingAction === 'email-send' || pendingAction === 'email-verify' ? (
-                <Spinner className="text-white" />
+                <Spinner className="text-neutral-900" />
               ) : null}
               Continue
               {pendingAction === null ? <ContinueChevron /> : null}
@@ -365,7 +361,7 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
           <div className="h-2 pb-4" />
         )}
 
-        <div className="border-t border-neutral-200 bg-neutral-50 px-6 py-5">
+        <div className={`border-t border-neutral-200 ${mktPaperBg} px-6 py-4`}>
           {accountView === 'create' ? (
             <p className="text-center font-sans text-sm text-neutral-600">
               Already have an account?{' '}

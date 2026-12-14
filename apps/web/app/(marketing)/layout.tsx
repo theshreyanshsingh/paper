@@ -1,19 +1,12 @@
-import type { CSSProperties } from 'react';
 import { auth } from '@/auth';
 import Link from 'next/link';
 import { DoodleIcon, DoodleRule } from '@/components/marketing/doodles';
 import { LandingScroll } from '@/components/marketing/landing-scroll';
 import { MobileMenu } from '@/components/marketing/mobile-menu';
-import { mktPaperBg, mktWide } from '@/lib/marketing';
+import { mktGroteskVars, mktPaperBg, mktWide } from '@/lib/marketing';
 
 const navItem =
   'inline-flex min-h-11 items-center rounded-md px-2.5 font-sans text-sm text-neutral-600 underline-offset-[6px] transition hover:text-neutral-900 hover:underline md:min-h-0 md:py-1';
-
-/** Marketing pages render in Space Grotesk: remap the sans/serif stacks for everything below. */
-const groteskVars = {
-  '--font-sans': 'var(--font-grotesk)',
-  '--font-serif': 'var(--font-grotesk)',
-} as CSSProperties;
 
 const footerColumns = [
   {
@@ -48,7 +41,7 @@ export default async function MarketingLayout({ children }: { children: React.Re
 
   return (
     <LandingScroll>
-      <div className={`min-h-dvh ${mktPaperBg} font-sans text-sm text-neutral-900`} style={groteskVars}>
+      <div className={`min-h-dvh ${mktPaperBg} font-sans text-sm text-neutral-900`} style={mktGroteskVars}>
         {/* Sketch animations hide ink until script draws it; without script, show it all. */}
         <noscript>
           <style>{`[data-sketch] svg *, [data-sketch] .sketch-fade { opacity: 1 !important; animation: none !important; } [data-sketch] .sketch-strike { background-size: 100% 0.7em !important; }`}</style>

@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react';
 import { motion } from 'framer-motion';
-import { mktSerifTitle } from '@/lib/marketing';
+import { PaperFrame, paperSheet } from '@/components/paper-frame';
 import { SmoothSpinner } from '@/components/smooth-spinner';
 
 type Props = {
@@ -12,20 +12,18 @@ type Props = {
   children?: ReactNode;
 };
 
+/** A full page with one short message on a paper sheet (loading, redirects, email links, errors). */
 export function PaperStatusCard({ title, message, loading = false, children }: Props) {
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-white p-4 sm:p-6">
+    <PaperFrame>
       <motion.div
-        initial={{ opacity: 0, y: 16 }}
+        initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.45, ease: [0.25, 0.1, 0.25, 1] }}
-        className="w-full max-w-[400px] overflow-hidden rounded-md border border-neutral-200 bg-white"
+        transition={{ duration: 0.4, ease: [0.25, 0.1, 0.25, 1] }}
+        className={`${paperSheet} max-w-[400px]`}
       >
-        <div className="px-8 pb-8 pt-10 text-center sm:px-9">
-          <p className={`${mktSerifTitle} mb-4 text-2xl`}>Paper</p>
-          <h1 className="[font-family:var(--font-sans)] text-3xl font-bold leading-tight text-neutral-900">
-            {title}
-          </h1>
+        <div className="px-8 pb-8 pt-9 text-center sm:px-9">
+          <h1 className="font-sans text-2xl font-semibold leading-tight tracking-tight text-neutral-900">{title}</h1>
           <p className="mt-2 font-sans text-sm leading-relaxed text-neutral-600">{message}</p>
           {loading ? (
             <div className="mt-6 flex justify-center">
@@ -35,6 +33,6 @@ export function PaperStatusCard({ title, message, loading = false, children }: P
           {children ? <div className="mt-6">{children}</div> : null}
         </div>
       </motion.div>
-    </div>
+    </PaperFrame>
   );
 }

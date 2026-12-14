@@ -38,7 +38,7 @@ export default async function DashboardShellRouteGroupLayout({ children }: { chi
     return (
       <PaperStatusCard
         title="Workspace unavailable"
-        message="We could not finish preparing your workspace just yet. Make sure @paper/workers is running and local D1 migrations have been applied, then try again."
+        message="We couldn't finish setting up your workspace. Please try again in a minute."
       />
     );
   }
