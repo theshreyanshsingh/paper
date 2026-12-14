@@ -1,6 +1,6 @@
 import { auth } from '@/auth';
 import { fetchUserPreferences, saveUserPreferences } from '@/lib/workspace-api';
-import { coerceDashboardChatModelId, isAllowedDashboardChatModelId } from '@paper/shared';
+import { coerceDashboardChatModelId, isAllowedDashboardChatModelId, normalizeIanaTimeZone } from '@paper/shared';
 import { NextResponse } from 'next/server';
 import { workerErrorResponse } from '@/lib/worker-error-response';
 
@@ -25,6 +25,8 @@ export async function PATCH(req: Request): Promise<NextResponse> {
   let popupAiModelId: string | null | undefined;
   let dashboardChatModelId: string | null | undefined;
   let participantEmailsEnabled: boolean | undefined;
+  let weeklyDigestEnabled: boolean | undefined;
+  let timezone: string | undefined;
   try {
     const raw: unknown = await req.json();
     if (raw && typeof raw === 'object') {
@@ -42,6 +44,17 @@ export async function PATCH(req: Request): Promise<NextResponse> {
       if ('participantEmailsEnabled' in r && typeof r.participantEmailsEnabled === 'boolean') {
         participantEmailsEnabled = r.participantEmailsEnabled;
       }
+      if ('weeklyDigestEnabled' in r && typeof r.weeklyDigestEnabled === 'boolean') {
+        weeklyDigestEnabled = r.weeklyDigestEnabled;
+      }
+      if ('timezone' in r) {
+        // Browser `Intl` zone (dashboard sync). Checked here and again by the Worker.
+        const tz = normalizeIanaTimeZone(r.timezone);
+        if (!tz) {
+          return NextResponse.json({ error: 'Invalid timezone' }, { status: 400 });
+        }
+        timezone = tz;
+      }
     }
   } catch {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
@@ -49,7 +62,9 @@ export async function PATCH(req: Request): Promise<NextResponse> {
   if (
     popupAiModelId === undefined &&
     dashboardChatModelId === undefined &&
-    participantEmailsEnabled === undefined
+    participantEmailsEnabled === undefined &&
+    weeklyDigestEnabled === undefined &&
+    timezone === undefined
   ) {
     return NextResponse.json({ error: 'No preference fields supplied' }, { status: 400 });
   }
@@ -66,6 +81,8 @@ export async function PATCH(req: Request): Promise<NextResponse> {
       ...(popupAiModelId !== undefined ? { popupAiModelId } : {}),
       ...(dashboardChatModelId !== undefined ? { dashboardChatModelId } : {}),
       ...(participantEmailsEnabled !== undefined ? { participantEmailsEnabled } : {}),
+      ...(weeklyDigestEnabled !== undefined ? { weeklyDigestEnabled } : {}),
+      ...(timezone !== undefined ? { timezone } : {}),
     });
     return NextResponse.json({ ok: true });
   } catch (error) {

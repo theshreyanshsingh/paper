@@ -11,6 +11,8 @@ export * from './extension/recording';
 export * from './extension/participants';
 export * from './extension/bridge';
 export * from './email/paper-email';
+export * from './digest/weekly-digest-schedule';
+export * from './digest/weekly-digest-payload';
 export * from './agent/wire';
 export * from './agent/attachments';
 export * from './agent/chat-models';

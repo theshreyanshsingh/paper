@@ -7,6 +7,8 @@ export type PaperEmailOptions = {
   ctaLabel?: string;
   ctaUrl?: string;
   footnote?: string;
+  /** Trusted HTML after the footnote (e.g. preference / unsubscribe links). Escape any user text. */
+  footerHtml?: string;
 };
 
 export function escapeHtml(value: string): string {
@@ -62,6 +64,7 @@ export function renderPaperEmail(options: PaperEmailOptions): string {
           ${bodySection}
           ${ctaHtml}
           ${footnoteHtml}
+          ${options.footerHtml ?? ''}
         </div>
       </div>
     </div>

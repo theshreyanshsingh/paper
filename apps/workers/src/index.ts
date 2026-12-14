@@ -5,6 +5,7 @@ import { createV1 } from './routes/v1';
 import { requestId } from './middleware/request-id';
 import { reconcileRecordings } from './lib/recording-reconcile';
 import { processPendingR2Deletes } from './lib/r2-delete-outbox';
+import { runWeeklyDigestTick } from './lib/weekly-digest';
 import type { PaperBindings } from './types';
 
 const app = new Hono<{ Bindings: PaperBindings }>();
@@ -50,7 +51,10 @@ app.onError((err, c) => {
 
 export default {
   fetch: app.fetch,
-  /** Cron (see `[triggers]` in wrangler.toml): re-drive recordings stuck in uploading/processing. */
+  /**
+   * Cron (see `[triggers]` in wrangler.toml): re-drive recordings stuck in uploading/processing,
+   * drain the R2 delete outbox, and enqueue weekly digests (Saturday 18:00 local per user).
+   */
   async scheduled(_controller: ScheduledController, env: PaperBindings, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       reconcileRecordings(env).catch((e) => {
@@ -60,6 +64,11 @@ export default {
     ctx.waitUntil(
       processPendingR2Deletes(env).catch((e) => {
         console.error('[r2-cleanup] failed', e);
+      })
+    );
+    ctx.waitUntil(
+      runWeeklyDigestTick(env).catch((e) => {
+        console.error('[weekly-digest] tick failed', e);
       })
     );
   },

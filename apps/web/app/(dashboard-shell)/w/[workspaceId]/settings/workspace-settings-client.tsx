@@ -19,12 +19,14 @@ import {
 } from '@/lib/dashboard-chat-preferences';
 import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { WorkspaceOpenRouterKey } from './workspace-openrouter-key';
+import { NotificationsPanel } from './notifications-panel';
 
 const sectionTitleClass = 'text-base font-semibold leading-tight tracking-tight text-neutral-900 sm:text-lg';
 
 export type SettingsSectionId =
   | 'recording-privacy'
   | 'ai'
+  | 'notifications'
   | 'live-meeting'
   | 'integrations'
   | 'rules'
@@ -35,6 +37,7 @@ type NavDef = { id: SettingsSectionId; label: string };
 const NAV: NavDef[] = [
   { id: 'recording-privacy', label: 'Recording & privacy' },
   { id: 'ai', label: 'AI settings' },
+  { id: 'notifications', label: 'Notifications' },
 ];
 
 function formatBytes(n: number): string {
@@ -443,6 +446,8 @@ const SettingsMain = memo(function SettingsMain(props: {
   initialDashboardModelId: string | null;
   initialKnowledgeDocs: KnowledgeDocumentRow[];
   initialParticipantEmailsEnabled: boolean;
+  initialWeeklyDigestEnabled: boolean;
+  initialTimezone: string | null;
 }) {
   const {
     section,
@@ -451,6 +456,8 @@ const SettingsMain = memo(function SettingsMain(props: {
     initialDashboardModelId,
     initialKnowledgeDocs,
     initialParticipantEmailsEnabled,
+    initialWeeklyDigestEnabled,
+    initialTimezone,
   } = props;
 
   switch (section) {
@@ -462,6 +469,14 @@ const SettingsMain = memo(function SettingsMain(props: {
           workspaceId={workspaceId}
           initialPopupModelId={initialPopupModelId}
           initialDashboardModelId={initialDashboardModelId}
+        />
+      );
+    case 'notifications':
+      return (
+        <NotificationsPanel
+          titleClassName={sectionTitleClass}
+          initialWeeklyDigestEnabled={initialWeeklyDigestEnabled}
+          initialTimezone={initialTimezone}
         />
       );
     case 'live-meeting':
@@ -513,6 +528,10 @@ export function WorkspaceSettingsClient(props: {
   initialDashboardModelId: string | null;
   initialKnowledgeDocs: KnowledgeDocumentRow[];
   initialParticipantEmailsEnabled: boolean;
+  initialWeeklyDigestEnabled: boolean;
+  initialTimezone: string | null;
+  /** From `?section=` (e.g. the digest email's settings link). */
+  initialSection?: SettingsSectionId;
 }) {
   const {
     workspaceId,
@@ -520,8 +539,10 @@ export function WorkspaceSettingsClient(props: {
     initialDashboardModelId,
     initialKnowledgeDocs,
     initialParticipantEmailsEnabled,
+    initialWeeklyDigestEnabled,
+    initialTimezone,
   } = props;
-  const [section, setSection] = useState<SettingsSectionId>('ai');
+  const [section, setSection] = useState<SettingsSectionId>(props.initialSection ?? 'ai');
 
   const mainProps = useMemo(
     () => ({
@@ -531,8 +552,19 @@ export function WorkspaceSettingsClient(props: {
       initialDashboardModelId,
       initialKnowledgeDocs,
       initialParticipantEmailsEnabled,
+      initialWeeklyDigestEnabled,
+      initialTimezone,
     }),
-    [section, workspaceId, initialPopupModelId, initialDashboardModelId, initialKnowledgeDocs, initialParticipantEmailsEnabled]
+    [
+      section,
+      workspaceId,
+      initialPopupModelId,
+      initialDashboardModelId,
+      initialKnowledgeDocs,
+      initialParticipantEmailsEnabled,
+      initialWeeklyDigestEnabled,
+      initialTimezone,
+    ]
   );
 
   return (

@@ -67,7 +67,7 @@ function queueKey(t: string): string {
   if (t === 'embedding.queued' || t === 'recording.embeddings.purge') {
     return 'paper:queue:embedding';
   }
-  if (t === 'email.delivery.requested') {
+  if (t === 'email.delivery.requested' || t === 'weekly.digest.batch' || t === 'weekly.digest.requested') {
     return 'paper:queue:email';
   }
   throw new Error(`unknown event type: ${t}`);
