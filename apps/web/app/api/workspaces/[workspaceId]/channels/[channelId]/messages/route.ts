@@ -14,6 +14,7 @@ export async function GET(req: Request, { params }: Ctx): Promise<NextResponse> 
   const url = new URL(req.url);
   const limitRaw = url.searchParams.get('limit');
   const beforeRaw = url.searchParams.get('before');
+  const beforeId = url.searchParams.get('beforeId')?.trim() || undefined;
   const limit = limitRaw != null ? Number(limitRaw) : undefined;
   const beforeCreatedAt = beforeRaw != null && beforeRaw !== '' ? Number(beforeRaw) : undefined;
   if (beforeRaw != null && beforeRaw !== '' && !Number.isFinite(beforeCreatedAt)) {
@@ -26,6 +27,7 @@ export async function GET(req: Request, { params }: Ctx): Promise<NextResponse> 
       channelId,
       limit: Number.isFinite(limit) ? limit : undefined,
       beforeCreatedAt: Number.isFinite(beforeCreatedAt) ? beforeCreatedAt : undefined,
+      beforeId: Number.isFinite(beforeCreatedAt) ? beforeId : undefined,
     });
     return NextResponse.json(data);
   } catch (error) {

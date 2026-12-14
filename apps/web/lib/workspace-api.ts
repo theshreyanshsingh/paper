@@ -304,7 +304,9 @@ export async function fetchChannelMessages(input: {
   workspaceId: string;
   channelId: string;
   limit?: number;
+  /** Older page: `createdAt` and `id` of the oldest message shown (pages are keyed on both). */
   beforeCreatedAt?: number;
+  beforeId?: string;
 }): Promise<{ messages: ChannelMessageRow[]; hasMore: boolean }> {
   // Disabled in web — do not call workers `channel-messages-list` until re-enabled.
   // return postInternal('/v1/internal/workspace/channel-messages-list', input);

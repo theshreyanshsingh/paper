@@ -105,7 +105,10 @@ export function ChannelPageClient({
     const el = listRef.current;
     const prevH = el?.scrollHeight ?? 0;
     try {
-      const r = await fetch(`${messagesBase}?limit=40&before=${encodeURIComponent(String(oldest.createdAt))}`);
+      // Whole-second timestamps: the id breaks ties so messages from the boundary second aren't skipped.
+      const r = await fetch(
+        `${messagesBase}?limit=40&before=${encodeURIComponent(String(oldest.createdAt))}&beforeId=${encodeURIComponent(oldest.id)}`
+      );
       if (!r.ok) return;
       const d: { messages?: ChatMessage[]; hasMore?: boolean } = await r.json();
       const older = d.messages ?? [];

@@ -3176,7 +3176,13 @@ const channelMessageListBody = z.object({
   workspaceId: z.string().min(1),
   channelId: z.string().min(1),
   limit: z.coerce.number().int().min(1).max(100).optional(),
+  /**
+   * Older page: messages before the oldest one shown. Timestamps are whole seconds, so send that
+   * message's id too (`beforeId`): pages are keyed on (created_at, id) and messages posted in the
+   * same second as the boundary are not skipped. Without it, only `created_at < beforeCreatedAt`.
+   */
   beforeCreatedAt: z.number().int().optional(),
+  beforeId: z.string().min(1).max(128).optional(),
 });
 
 app.post('/workspace/channel-messages-list', requireInternal, async (c) => {
@@ -3227,11 +3233,12 @@ app.post('/workspace/channel-messages-list', requireInternal, async (c) => {
           `SELECT m.id, m.user_id as userId, m.body, m.created_at as createdAt, u.email, u.name
            FROM workspace_channel_messages m
            JOIN users u ON u.id = m.user_id
-           WHERE m.channel_id = ?1 AND m.created_at < ?2
-           ORDER BY m.created_at DESC
-           LIMIT ?3`
+           WHERE m.channel_id = ?1 AND (m.created_at < ?2 OR (m.created_at = ?2 AND m.id < ?3))
+           ORDER BY m.created_at DESC, m.id DESC
+           LIMIT ?4`
         )
-        .bind(b.channelId, b.beforeCreatedAt, limit)
+        // No `beforeId`: '' sorts before every id, so the tie branch matches nothing (old behavior).
+        .bind(b.channelId, b.beforeCreatedAt, b.beforeId ?? '', limit)
         .all<{
           id: string;
           userId: string;
@@ -3247,7 +3254,7 @@ app.post('/workspace/channel-messages-list', requireInternal, async (c) => {
            FROM workspace_channel_messages m
            JOIN users u ON u.id = m.user_id
            WHERE m.channel_id = ?1
-           ORDER BY m.created_at DESC
+           ORDER BY m.created_at DESC, m.id DESC
            LIMIT ?2`
         )
         .bind(b.channelId, limit)
