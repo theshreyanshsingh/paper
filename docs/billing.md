@@ -123,7 +123,7 @@ These answer HTTP **402**:
 
 The extension shows the message. Recordings already in progress finish uploading.
 
-Reading, searching, exporting and deleting existing meetings and documents always stay allowed, and so do members, settings and billing.
+Reading, searching and deleting existing meetings and documents always stay allowed, and so do members, settings and billing.
 
 ### Each workspace brings its own OpenRouter key
 

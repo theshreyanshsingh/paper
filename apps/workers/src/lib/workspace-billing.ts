@@ -66,7 +66,7 @@ export type BillingBlock = {
 /**
  * Why a workspace may not create new content (a recording or an upload), or `null` when it may.
  * With enforcement off this returns `null` without touching D1, so deploying billing changes
- * nothing until the flag is set. Reads, exports and deletes never call this.
+ * nothing until the flag is set. Reads and deletes never call this.
  */
 export async function billingBlockForNewContent(
   env: PaperBindings,

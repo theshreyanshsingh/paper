@@ -244,7 +244,7 @@ export function WorkspaceBillingPanel(props: {
         {billing.billingRequired && !entitled ? (
           <p className="rounded-md bg-amber-50 px-2 py-1.5 text-[11px] leading-snug text-amber-900">
             New recordings and uploads are paused for this workspace until it has an active
-            subscription. Existing meetings stay available to read, export and delete.
+            subscription. Existing meetings stay available to read and delete.
           </p>
         ) : null}
 
