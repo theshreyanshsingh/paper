@@ -79,6 +79,8 @@ export const recordingPartTranscriptionQueuedSchema = eventEnvelopeBaseSchema.ex
   idempotencyKey: z.string().min(1),
   occurredAt: z.string().datetime().optional(),
   openRouterSttModel: z.string().min(1).max(160).optional(),
+  /** Queued by a Regenerate: transcribe again even when this part already has a transcript. */
+  retranscribe: z.boolean().optional(),
 });
 
 /** Per-user events (no single workspace): the weekly digest spans every workspace the user records in. */

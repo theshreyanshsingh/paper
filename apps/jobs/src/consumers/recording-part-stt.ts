@@ -48,12 +48,14 @@ export async function upsertPartStt(recordingId: string, partIndex: number, text
 }
 
 /**
- * Part jobs queued by a Regenerate merge (`enqueuePartJobs` in `recording-stt.ts`) carry an
- * idempotency key ending in `-re-<runId>`; upload-time jobs use `rec-<id>-part-<n>`. The event has
- * no explicit flag, and the model is no marker either (upload jobs carry the Worker's default).
+ * Part jobs queued by a Regenerate merge (`enqueuePartJobs` in `recording-stt.ts`) carry
+ * `retranscribe: true`. Events queued before that flag existed are recognized by their idempotency
+ * key ending in `-re-<runId>` (upload-time jobs use `rec-<id>-part-<n>`).
  */
-export function isRetranscribePartEvent(ev: Pick<RecordingPartTranscriptionQueuedEvent, 'idempotencyKey'>): boolean {
-  return /-re-\d+$/.test(ev.idempotencyKey);
+export function isRetranscribePartEvent(
+  ev: Pick<RecordingPartTranscriptionQueuedEvent, 'idempotencyKey' | 'retranscribe'>
+): boolean {
+  return ev.retranscribe === true || /-re-\d+$/.test(ev.idempotencyKey);
 }
 
 async function partSttRowExists(recordingId: string, partIndex: number): Promise<boolean> {

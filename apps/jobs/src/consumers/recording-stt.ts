@@ -211,6 +211,7 @@ async function enqueuePartJobs(
       r2ObjectKey,
       idempotencyKey: `rec-${ev.recordingId}-part-${partIndex}-re-${runId}`,
       occurredAt,
+      retranscribe: true,
       ...(ev.openRouterSttModel ? { openRouterSttModel: ev.openRouterSttModel } : {}),
     });
     if (!p.success) {

@@ -97,5 +97,7 @@ describe('isRetranscribePartEvent', () => {
     expect(isRetranscribePartEvent({ idempotencyKey: 'rec-r1-part-0-re-1765000000000' })).toBe(true);
     expect(isRetranscribePartEvent({ idempotencyKey: 'rec-r1-part-0' })).toBe(false);
     expect(isRetranscribePartEvent({ idempotencyKey: 'rec-re-1-part-3' })).toBe(false);
+    expect(isRetranscribePartEvent({ idempotencyKey: 'rec-r1-part-0-regen', retranscribe: true })).toBe(true);
+    expect(isRetranscribePartEvent({ idempotencyKey: 'rec-r1-part-0', retranscribe: false })).toBe(false);
   });
 });
