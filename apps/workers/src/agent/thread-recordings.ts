@@ -1,5 +1,5 @@
 import type { PaperBindings } from '../types';
-import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
+import { isWorkspaceMember, viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
 
 type Db = NonNullable<PaperBindings['DB']>;
 
@@ -37,14 +37,6 @@ async function loadRecordingRow(db: Db, recordingId: string): Promise<ThreadReco
     startedAt: r.started_at,
     createdAt: r.created_at,
   };
-}
-
-export async function isWorkspaceMember(db: Db, workspaceId: string, d1UserId: string): Promise<boolean> {
-  const row = await db
-    .prepare('SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 LIMIT 1')
-    .bind(workspaceId, d1UserId)
-    .first<{ ok: number }>();
-  return row != null;
 }
 
 /**

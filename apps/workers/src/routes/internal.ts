@@ -36,8 +36,11 @@ import {
 } from '../lib/r2-delete-outbox';
 import { chainLazyReadableByteStreams } from '../lib/r2-stream-chain';
 import { isStreamSentinelKey } from '../lib/recording-merge';
-import { viewerCanAccessWorkspaceRecording } from '../lib/recording-access';
-import { isWorkspaceMember } from '../agent/thread-recordings';
+import {
+  isWorkspaceMember,
+  viewerCanAccessWorkspaceRecording,
+  viewerOwnsWorkspaceRecording,
+} from '../lib/recording-access';
 import { isKnownMeetingLanguageId, meetingLanguageLabel } from '../lib/meeting-language-labels';
 import { translateRecordingLocale, type CanonicalSegment } from '../lib/openrouter-translate-recording';
 import {
@@ -789,6 +792,11 @@ app.post('/recording/list', requireInternal, async (c) => {
     });
   }
 
+  /** Recordings belong to the workspace: a removed member no longer lists their own. */
+  if (!(await isWorkspaceMember(c.env.DB, b.workspaceId, d1UserId))) {
+    return c.json({ recordings: [], nextCursor: null, totalCount: 0 });
+  }
+
   const mineWhereFragments: string[] = [];
   const mineBinds: unknown[] = [b.workspaceId, d1UserId];
   if (hasCursor) {
@@ -991,12 +999,12 @@ app.post('/recording/lookup', requireInternal, async (c) => {
   if (!allowed) {
     return c.json({ error: 'Not found' }, 404);
   }
-  const canMutateRecording = r.user_id === map.d1_user_id;
   /**
    * False when the recording was shared with the viewer from a workspace they aren't in. Ask Paper
    * then asks about it from a thread in the viewer's own workspace (see agent `checkRecordingAttachable`).
    */
   const viewerIsWorkspaceMember = await isWorkspaceMember(c.env.DB, b.workspaceId, map.d1_user_id);
+  const canMutateRecording = r.user_id === map.d1_user_id && viewerIsWorkspaceMember;
   const participantRows = await c.env.DB.prepare(
     `SELECT email FROM recording_participant_invites WHERE recording_id = ?1 ORDER BY created_at ASC`
   )
@@ -1139,7 +1147,7 @@ app.post('/recording/update-summary', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string; status: string; ui_language_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   if (rec.status === 'uploading') {
@@ -1201,7 +1209,7 @@ app.post('/recording/update-title', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string; ui_language_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
@@ -1255,6 +1263,9 @@ app.post('/recording/delete', requireInternal, async (c) => {
     return c.json({ error: 'User not linked' }, 404);
   }
   const d1UserId = map.d1_user_id;
+  if (!(await isWorkspaceMember(c.env.DB, b.workspaceId, d1UserId))) {
+    return c.json({ error: 'Not found' }, 404);
+  }
   const now = Math.floor(Date.now() / 1000);
   const stmts: D1PreparedStatement[] = [];
   const prefixes: string[] = [];
@@ -1364,7 +1375,7 @@ app.post('/recording/share', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
@@ -1431,7 +1442,7 @@ app.post('/recording/list-shares', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const rows = await c.env.DB.prepare(
@@ -1488,17 +1499,8 @@ app.post('/recording/requeue-stt', requireInternal, async (c) => {
       ended_at: number | null;
       status: string;
     }>();
-  if (!rec) {
-    return c.json({ error: 'Not found' }, 404);
-  }
-  const allowed = await viewerCanAccessWorkspaceRecording(
-    c.env.DB,
-    b.workspaceId,
-    rec.id,
-    rec.user_id,
-    map.d1_user_id
-  );
-  if (!allowed || rec.user_id !== map.d1_user_id) {
+  // Only the recorder, while still a member: Regenerate spends the workspace's OpenRouter key.
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   if (!rec.r2_prefix) {
@@ -1629,7 +1631,7 @@ app.post('/recording/set-ui-language', requireInternal, async (c) => {
   )
     .bind(b.recordingId, b.workspaceId)
     .first<{ id: string; user_id: string }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   const now = Math.floor(Date.now() / 1000);
@@ -1691,7 +1693,8 @@ app.post('/recording/translate-locale', requireInternal, async (c) => {
       summary_markdown: string | null;
       ai_summary_markdown: string | null;
     }>();
-  if (!rec || rec.user_id !== map.d1_user_id) {
+  // Only the recorder, while still a member: translating spends the workspace's OpenRouter key.
+  if (!rec || !(await viewerOwnsWorkspaceRecording(c.env.DB, b.workspaceId, rec.user_id, map.d1_user_id))) {
     return c.json({ error: 'Not found' }, 404);
   }
   if (rec.status !== 'ready') {
