@@ -59,7 +59,10 @@ async function complete(
   await internalFetchOk('/v1/internal/weekly-digest/complete', { body: { ...key, ...body } });
 }
 
-/** The workspace holding most of the week's meetings (first seen wins a tie). */
+/**
+ * The workspace holding most of the given meetings (first seen wins a tie). The Worker lists only
+ * meetings from workspaces the user is still a member of.
+ */
 export function digestWorkspaceId(meetings: readonly { workspaceId: string }[]): string | null {
   const counts = new Map<string, number>();
   let best: string | null = null;
@@ -87,23 +90,27 @@ async function renderOnce(digest: WeeklyDigestPayload, deps: WeeklyDigestDeps): 
     return { meeting, sections, ...factsFromSections(sections) };
   });
 
-  // AI part: one call, only from stored summaries; any failure leaves it out of the email.
+  // AI part: one call, only from stored summaries; any failure leaves it out of the email. It runs
+  // on one workspace's key (its own key when it has one, never the platform key then; otherwise the
+  // platform key): the workspace holding most of the summarized meetings. Only that workspace's
+  // meetings are sent, so no workspace's notes go through another workspace's key. The email itself
+  // still lists every meeting.
   let review: WeekInReview | null = null;
-  if (parsed.some((p) => p.meeting.summaryMarkdown)) {
+  const workspaceId = digestWorkspaceId(digest.meetings.filter((m) => m.summaryMarkdown));
+  if (workspaceId) {
     try {
       const input = buildWeekInReviewInput(
-        parsed.map((p) => ({
-          title: p.meeting.title,
-          dateLabel: meetingDateLabel(p.meeting.recordedAt, digest.timeZone),
-          sections: p.sections,
-          actions: p.actions,
-          decisions: p.decisions,
-        }))
+        parsed
+          .filter((p) => p.meeting.workspaceId === workspaceId)
+          .map((p) => ({
+            title: p.meeting.title,
+            dateLabel: meetingDateLabel(p.meeting.recordedAt, digest.timeZone),
+            sections: p.sections,
+            actions: p.actions,
+            decisions: p.decisions,
+          }))
       );
-      // Bill the AI to the workspace most of the week's meetings belong to: its own key when it has
-      // one (never the platform key in that case), otherwise the platform key.
-      const workspaceId = digestWorkspaceId(digest.meetings);
-      const credential = workspaceId ? await (deps.resolveCredential ?? resolveOpenRouterCredential)(workspaceId) : null;
+      const credential = await (deps.resolveCredential ?? resolveOpenRouterCredential)(workspaceId);
       if (credential) {
         review = (await (deps.generateReview ?? generateWeekInReviewLlm)(input, credential)) ?? null;
       }

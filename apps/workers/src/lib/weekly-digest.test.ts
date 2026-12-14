@@ -50,6 +50,49 @@ async function sendRow(userId: string, weekKey = WEEK) {
     }>();
 }
 
+/** A recording owned by `user`, in `ws1` unless another workspace is given. */
+async function insertRec(
+  id: string,
+  user: string,
+  startIso: string,
+  opts: { status?: string; workspaceId?: string; summary?: string } = {}
+): Promise<void> {
+  const start = Date.parse(startIso) / 1000;
+  await run(
+    `INSERT INTO recordings (id, workspace_id, user_id, title, capture_mode, status, started_at, ended_at, created_at, updated_at, ai_summary_markdown)
+     VALUES (?1, ?2, ?3, ?4, 'audio', ?5, ?6, ?7, ?6, ?6, ?8)`,
+    id,
+    opts.workspaceId ?? 'ws1',
+    user,
+    `Meeting ${id}`,
+    opts.status ?? 'ready',
+    start,
+    start + 1800,
+    opts.summary ?? '## General summary\n\nAI notes.'
+  );
+}
+
+async function addWorkspace(id: string, members: string[]): Promise<void> {
+  await run(`INSERT INTO workspaces (id, organization_id, name, slug, created_at, updated_at) VALUES (?1, 'org', ?1, ?1, 1, 1)`, id);
+  for (const u of members) {
+    await run(`INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, ?2, ?3, 'member', 2)`, `m_${id}_${u}`, id, u);
+  }
+}
+
+async function addUser(id: string, timezone: string | null): Promise<void> {
+  await run(`INSERT INTO users (id, email, name, created_at, updated_at) VALUES (?1, ?2, ?1, 1, 1)`, id, `${id}@example.com`);
+  await run(`INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?1, 'ws1', ?2, 'member', 1)`, `m_${id}`, id);
+  if (timezone) {
+    await run(`INSERT INTO user_preferences (user_id, timezone, weekly_digest_enabled, updated_at) VALUES (?1, ?2, 1, 1)`, id, timezone);
+  }
+}
+
+/** The ids of an `ok` claim's meetings (null for any other claim state). */
+async function claimedIds(userId: string, weekKey: string, nowMs: number): Promise<string[] | null> {
+  const c = await claimWeeklyDigest(env, { userId, weekKey }, nowMs);
+  return c.state === 'ok' ? c.digest.meetings.map((m) => m.id) : null;
+}
+
 function recorder() {
   const events: DomainEvent[] = [];
   const enqueue = vi.fn(async (_env: PaperBindings, ev: DomainEvent) => {
@@ -192,6 +235,51 @@ describe('runWeeklyDigestTick', () => {
     expect(await sendRow('u_ny')).toMatchObject({ redrives: 0, enqueued_at: NY_TICK / 1000 + 600 });
   });
 
+  it('keeps claiming new users while earlier claims wait for a re-drive (separate budgets)', async () => {
+    // Six users due at 18:xx UTC; budgets of two claims and two re-drives per tick.
+    for (let i = 1; i <= 5; i++) {
+      await addUser(`u_b${i}`, null);
+      await insertRec(`r_b${i}`, `u_b${i}`, '2026-12-17T09:00:00Z');
+    }
+    const limits = { claimsPerTick: 2, redrivesPerTick: 2 };
+    const down = vi.fn(async () => ({ ok: false, configured: true, error: 'enqueue sidecar down' }));
+    // The enqueue sidecar is down for the first two ticks: claims go on regardless.
+    expect(await runWeeklyDigestTick(env, { nowMs: UTC_TICK, enqueue: down, ...limits })).toMatchObject({
+      claimed: 2,
+      redriven: 0,
+      enqueueFailed: 2,
+    });
+    expect(await runWeeklyDigestTick(env, { nowMs: UTC_TICK + 10 * 60_000, enqueue: down, ...limits })).toMatchObject({
+      claimed: 2,
+      redriven: 2,
+      enqueueFailed: 4,
+    });
+    const q = recorder();
+    expect(await runWeeklyDigestTick(env, { nowMs: UTC_TICK + 20 * 60_000, enqueue: q.enqueue, ...limits })).toMatchObject({
+      claimed: 2,
+      redriven: 2,
+      enqueued: 4,
+    });
+    expect(await runWeeklyDigestTick(env, { nowMs: UTC_TICK + 30 * 60_000, enqueue: q.enqueue, ...limits })).toMatchObject({
+      claimed: 0,
+      redriven: 2,
+      enqueued: 2,
+    });
+    expect(await runWeeklyDigestTick(env, { nowMs: UTC_TICK + 40 * 60_000, enqueue: q.enqueue, ...limits })).toMatchObject({
+      claimed: 0,
+      redriven: 0,
+      enqueued: 0,
+    });
+    // Every due user was claimed once and enqueued once, within the hour.
+    const due = ['u_b1', 'u_b2', 'u_b3', 'u_b4', 'u_b5', 'u_utc'];
+    expect(q.recipients().map((r) => r.userId).sort()).toEqual(due);
+    const rows = await db
+      .prepare('SELECT user_id, redrives, enqueued_at FROM weekly_digest_sends ORDER BY user_id')
+      .all<{ user_id: string; redrives: number; enqueued_at: number | null }>();
+    expect(rows.results.map((r) => r.user_id)).toEqual(due);
+    expect(rows.results.every((r) => r.enqueued_at != null && r.redrives === 0)).toBe(true);
+  });
+
   it('re-drives a row whose job was lost, at most three times, then gives up after a day', async () => {
     const q = recorder();
     await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: q.enqueue });
@@ -286,6 +374,139 @@ describe('claimWeeklyDigest / completeWeeklyDigest', () => {
     await queued();
     const c = await claimWeeklyDigest(env, { userId: 'u_ny', weekKey: WEEK }, NY_TICK + 60_000);
     expect(c.state === 'ok' && c.digest.meetings.map((m) => m.id)).toEqual(['r_ny_1', 'r_ny_2']);
+  });
+});
+
+describe('workspace membership', () => {
+  it('lists only meetings from workspaces the user is still a member of', async () => {
+    await addWorkspace('ws_team', ['u_ny']);
+    await addWorkspace('ws_left', []); // u_ny and u_none were removed from it
+    await insertRec('r_team', 'u_ny', '2026-12-15T15:00:00Z', { workspaceId: 'ws_team' });
+    await insertRec('r_left', 'u_ny', '2026-12-16T15:00:00Z', { workspaceId: 'ws_left' });
+    await insertRec('r_none_left', 'u_none', '2026-12-16T15:00:00Z', { workspaceId: 'ws_left' });
+
+    const q = recorder();
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: q.enqueue });
+    // u_none's only meeting is in a workspace they left: no digest at all.
+    expect(q.recipients()).toEqual([{ userId: 'u_ny', weekKey: WEEK }]);
+    const c = await claimWeeklyDigest(env, { userId: 'u_ny', weekKey: WEEK }, NY_TICK + 60_000);
+    expect(c.state === 'ok' && c.digest.meetings.map((m) => [m.id, m.workspaceId])).toEqual([
+      ['r_ny_edge_start', 'ws1'],
+      ['r_ny_1', 'ws1'],
+      ['r_team', 'ws_team'],
+      ['r_ny_2', 'ws1'],
+    ]);
+    expect(c.state === 'ok' && c.digest.totals.meetings).toBe(4);
+  });
+
+  it('drops a workspace’s meetings when the user is removed before a retry', async () => {
+    await addWorkspace('ws_team', ['u_ny']);
+    await insertRec('r_team', 'u_ny', '2026-12-15T15:00:00Z', { workspaceId: 'ws_team' });
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: recorder().enqueue });
+    const now = NY_TICK + 60_000;
+    expect(await claimedIds('u_ny', WEEK, now)).toContain('r_team');
+    await completeWeeklyDigest(env, { userId: 'u_ny', weekKey: WEEK, outcome: 'released' }, now);
+    await run(`DELETE FROM workspace_members WHERE workspace_id = 'ws_team'`);
+    expect(await claimedIds('u_ny', WEEK, now + 1000)).toEqual(['r_ny_edge_start', 'r_ny_1', 'r_ny_2']);
+  });
+});
+
+describe('meetings not ready when the digest went out', () => {
+  const NEXT_WEEK = '2026-12-26';
+  const NEXT_NY_TICK = NY_TICK + 7 * 24 * 3600_000;
+
+  async function sendWeek(userId: string, weekKey: string, tickMs: number): Promise<string[] | null> {
+    await runWeeklyDigestTick(env, { nowMs: tickMs, enqueue: recorder().enqueue });
+    const ids = await claimedIds(userId, weekKey, tickMs + 60_000);
+    await completeWeeklyDigest(env, { userId, weekKey, outcome: 'sent', resendMessageId: `re_${weekKey}` }, tickMs + 120_000);
+    return ids;
+  }
+
+  it('lists them the following week, and never lists a meeting twice', async () => {
+    // Recorded before this week's 18:00 cut-off, still processing when the digest is claimed.
+    await insertRec('r_late', 'u_ny', '2026-12-19T22:30:00Z', { status: 'processing' });
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: recorder().enqueue });
+    const now = NY_TICK + 60_000;
+    expect(await claimedIds('u_ny', WEEK, now)).toEqual(['r_ny_edge_start', 'r_ny_1', 'r_ny_2']);
+    // Resend is down: the row is released. Meanwhile another meeting of this week becomes ready.
+    await completeWeeklyDigest(env, { userId: 'u_ny', weekKey: WEEK, outcome: 'released', error: 'Resend 503' }, now);
+    await insertRec('r_late_2', 'u_ny', '2026-12-19T20:00:00Z');
+    // The retry lists exactly what the first attempt rendered (jobs re-sends that cached email).
+    expect(await claimedIds('u_ny', WEEK, now + 1000)).toEqual(['r_ny_edge_start', 'r_ny_1', 'r_ny_2']);
+    await completeWeeklyDigest(env, { userId: 'u_ny', weekKey: WEEK, outcome: 'sent', resendMessageId: 're_1' }, now + 2000);
+    await run(`UPDATE recordings SET status = 'ready' WHERE id = 'r_late'`);
+
+    await insertRec('r_next', 'u_ny', '2026-12-22T15:00:00Z');
+    // Last week's two late meetings, then this week's (r_ny_edge_end starts exactly at 18:00 local).
+    expect(await sendWeek('u_ny', NEXT_WEEK, NEXT_NY_TICK)).toEqual(['r_late_2', 'r_late', 'r_ny_edge_end', 'r_next']);
+    // And the week after, none of them again.
+    await insertRec('r_third', 'u_ny', '2026-12-29T15:00:00Z');
+    expect(await sendWeek('u_ny', '2027-01-02', NEXT_NY_TICK + 7 * 24 * 3600_000)).toEqual(['r_third']);
+  });
+
+  it('sends a digest for a week whose only meeting was still processing at send time', async () => {
+    // u_proc had a digest before; this week their only meeting is still processing at 18:00.
+    await run(
+      `INSERT INTO weekly_digest_sends (user_id, week_key, timezone, window_start, window_end, status, attempts, meeting_ids, created_at, updated_at)
+       VALUES ('u_proc', '2026-12-12', 'America/New_York', ?1, ?2, 'sent', 1, '[]', 1, 1)`,
+      Date.parse('2026-12-05T23:00:00Z') / 1000,
+      NY_WEEK.start
+    );
+    const q = recorder();
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: q.enqueue });
+    expect(q.recipients().map((r) => r.userId)).not.toContain('u_proc');
+    await run(`UPDATE recordings SET status = 'ready' WHERE id = 'r_proc'`);
+    expect(await sendWeek('u_proc', NEXT_WEEK, NEXT_NY_TICK)).toEqual(['r_proc']);
+  });
+
+  it('does not reach back on a user’s first digest', async () => {
+    // r_ny_old is in the previous week's window and u_ny has never had a digest.
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: recorder().enqueue });
+    expect(await claimedIds('u_ny', WEEK, NY_TICK + 60_000)).not.toContain('r_ny_old');
+  });
+
+  it('treats a digest sent before meeting ids were stored as covering its whole window', async () => {
+    await run(
+      `INSERT INTO weekly_digest_sends (user_id, week_key, timezone, window_start, window_end, status, attempts, created_at, updated_at)
+       VALUES ('u_ny', '2026-12-12', 'America/New_York', ?1, ?2, 'sent', 1, 1, 1)`,
+      Date.parse('2026-12-05T23:00:00Z') / 1000,
+      NY_WEEK.start
+    );
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: recorder().enqueue });
+    expect(await claimedIds('u_ny', WEEK, NY_TICK + 60_000)).toEqual(['r_ny_edge_start', 'r_ny_1', 'r_ny_2']);
+  });
+});
+
+describe('timezone moves', () => {
+  it('starts where last week’s digest ended when the user moved west, so no meeting falls in between', async () => {
+    // Last week's digest went out in UTC (window ended Sat 2026-12-12 18:00 UTC); u_none is in New
+    // York now, whose window starts at 23:00 UTC. Their only meeting is in those five hours.
+    const prevEnd = Date.parse('2026-12-12T18:00:00Z') / 1000;
+    await run(
+      `INSERT INTO weekly_digest_sends (user_id, week_key, timezone, window_start, window_end, status, attempts, meeting_ids, created_at, updated_at)
+       VALUES ('u_none', '2026-12-12', 'UTC', ?1, ?2, 'sent', 1, '[]', 1, 1)`,
+      prevEnd - 7 * 24 * 3600,
+      prevEnd
+    );
+    await insertRec('r_gap', 'u_none', '2026-12-12T20:00:00Z');
+    const q = recorder();
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: q.enqueue });
+    expect(q.recipients()).toContainEqual({ userId: 'u_none', weekKey: WEEK });
+    const c = await claimWeeklyDigest(env, { userId: 'u_none', weekKey: WEEK }, NY_TICK + 60_000);
+    expect(c.state === 'ok' && [c.digest.windowStartSec, c.digest.meetings.map((m) => m.id)]).toEqual([prevEnd, ['r_gap']]);
+  });
+
+  it('keeps the regular window start when the last digest is older than last week', async () => {
+    const oldEnd = Date.parse('2026-12-05T18:00:00Z') / 1000;
+    await run(
+      `INSERT INTO weekly_digest_sends (user_id, week_key, timezone, window_start, window_end, status, attempts, meeting_ids, created_at, updated_at)
+       VALUES ('u_ny', '2026-12-05', 'UTC', ?1, ?2, 'sent', 1, '[]', 1, 1)`,
+      oldEnd - 7 * 24 * 3600,
+      oldEnd
+    );
+    await runWeeklyDigestTick(env, { nowMs: NY_TICK, enqueue: recorder().enqueue });
+    const c = await claimWeeklyDigest(env, { userId: 'u_ny', weekKey: WEEK }, NY_TICK + 60_000);
+    expect(c.state === 'ok' && c.digest.windowStartSec).toBe(NY_WEEK.start);
   });
 });
 

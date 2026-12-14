@@ -3,6 +3,7 @@ import {
   effectiveDigestTimeZone,
   weeklyDigestHourPossibleAnywhere,
   weeklyDigestSlotAt,
+  weeklyDigestWindow,
   type DomainEvent,
   type WeeklyDigestClaim,
   type WeeklyDigestRecipient,
@@ -19,8 +20,17 @@ import type { PaperBindings } from '../types';
  * call) and reports back through `completeWeeklyDigest`.
  */
 
-/** Users claimed per tick; the 18:00 hour has six ticks. */
-const USERS_PER_TICK = 500;
+/**
+ * New users claimed per tick; the 18:00 hour has six ticks and a user not claimed in it gets no
+ * digest that week. Kept apart from {@link REDRIVES_PER_TICK} so a backlog of rows that could not be
+ * enqueued (jobs or the enqueue sidecar down) never starves new claims. Each claim is one INSERT and
+ * one UPDATE, sent 50 per D1 batch, so a tick with both budgets full makes about 75 D1 calls plus
+ * 8 enqueue requests: well inside the 1,000 per invocation of Workers Paid (every statement stays far
+ * under D1's 100 bound parameters).
+ */
+const CLAIMS_PER_TICK = 1000;
+/** Rows enqueued again per tick (failed enqueues, lost jobs). */
+const REDRIVES_PER_TICK = 500;
 /** Recipients per `weekly.digest.batch` event (jobs fans them out). */
 const RECIPIENTS_PER_EVENT = 200;
 /**
@@ -58,6 +68,44 @@ const DURATION_SEC = `CASE
   WHEN r.started_at IS NOT NULL AND r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN r.ended_at - r.started_at
   ELSE (SELECT MAX(s.end_ms) FROM recording_transcript_segments s WHERE s.recording_id = r.id) / 1000
 END`;
+
+/** The recording's owner is still a member of its workspace (removed members get none of its meetings). */
+const OWNER_IS_MEMBER = `EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = r.workspace_id AND m.user_id = r.user_id)`;
+
+/**
+ * Which of the user's ready recordings in [lookback start, window end) a digest covers; `start` and
+ * `week` are the SQL parameters holding the window start and this digest's `week_key`.
+ * - The owner must still be a member of the recording's workspace.
+ * - Before the window start (the previous week), only once the user has had a digest row before: a
+ *   meeting that was still processing when that digest went out is listed the following week.
+ * - Never a recording an earlier digest covered: one sent (or possibly sent) whose `meeting_ids`
+ *   holds it, or, for rows from before `meeting_ids` existed, whose window holds it.
+ */
+function digestMeetingFilter(start: string, week: string): string {
+  return `${OWNER_IS_MEMBER}
+    AND (${RECORDED_AT} >= ${start}
+      OR EXISTS (SELECT 1 FROM weekly_digest_sends e WHERE e.user_id = r.user_id AND e.week_key < ${week}))
+    AND NOT EXISTS (
+      SELECT 1 FROM weekly_digest_sends d
+      WHERE d.user_id = r.user_id AND d.week_key < ${week}
+        AND (d.status = 'sent' OR (d.status <> 'skipped' AND d.attempts > 0))
+        AND (CASE WHEN d.meeting_ids IS NULL
+          THEN (${RECORDED_AT} >= d.window_start AND ${RECORDED_AT} < d.window_end)
+          ELSE r.id IN (SELECT j.value FROM json_each(d.meeting_ids) j) END))`;
+}
+
+/** `week_key` of the digest one week before `weekKey` (both are local Saturday dates). */
+function previousWeekKey(weekKey: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(weekKey);
+  return m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) - 7)).toISOString().slice(0, 10) : null;
+}
+
+/** Start of the previous week's window: how far back a digest looks for meetings that became ready late. */
+function lookbackStartSec(weekKey: string, timeZone: string, windowStartSec: number): number {
+  const prev = previousWeekKey(weekKey);
+  const w = prev ? weeklyDigestWindow(prev, effectiveDigestTimeZone(timeZone)) : null;
+  return Math.min(windowStartSec, w?.windowStartSec ?? windowStartSec - 7 * 24 * 60 * 60);
+}
 
 async function batchRun(db: Db, stmts: D1PreparedStatement[]): Promise<number[]> {
   const changes: number[] = [];
@@ -130,7 +178,10 @@ async function dueSlots(db: Db, nowMs: number): Promise<Array<{ slot: WeeklyDige
   return [...groups.values()];
 }
 
-/** Users due in `slot` with a ready recording in the window, opted in, not yet claimed for the week. */
+/**
+ * Users due in `slot` with a recording the digest would list (see {@link digestMeetingFilter}),
+ * opted in, not yet claimed for the week.
+ */
 async function claimDueUsers(
   db: Db,
   slot: WeeklyDigestSlot,
@@ -139,23 +190,25 @@ async function claimDueUsers(
   limit: number
 ): Promise<WeeklyDigestRecipient[]> {
   const out: WeeklyDigestRecipient[] = [];
+  const lookbackStart = lookbackStartSec(slot.weekKey, slot.timeZone, slot.windowStartSec);
   for (let i = 0; i < storedValues.length && out.length < limit; i += MAX_IN_PARAMS) {
     const chunk = storedValues.slice(i, i + MAX_IN_PARAMS);
-    const placeholders = chunk.map((_, j) => `?${j + 5}`).join(', ');
+    const placeholders = chunk.map((_, j) => `?${j + 6}`).join(', ');
     const candidates = await db
       .prepare(
         `SELECT r.user_id AS user_id, MAX(COALESCE(p.timezone, 'UTC')) AS tz
          FROM recordings r
          LEFT JOIN user_preferences p ON p.user_id = r.user_id
          WHERE r.status = 'ready'
-           AND ${RECORDED_AT} >= ?1 AND ${RECORDED_AT} < ?2
+           AND ${RECORDED_AT} >= ?1 AND ${RECORDED_AT} < ?3
            AND COALESCE(p.weekly_digest_enabled, 1) = 1
            AND COALESCE(p.timezone, 'UTC') IN (${placeholders})
-           AND NOT EXISTS (SELECT 1 FROM weekly_digest_sends s WHERE s.user_id = r.user_id AND s.week_key = ?3)
+           AND NOT EXISTS (SELECT 1 FROM weekly_digest_sends s WHERE s.user_id = r.user_id AND s.week_key = ?4)
+           AND ${digestMeetingFilter('?2', '?4')}
          GROUP BY r.user_id
-         LIMIT ?4`
+         LIMIT ?5`
       )
-      .bind(slot.windowStartSec, slot.windowEndSec, slot.weekKey, limit - out.length, ...chunk)
+      .bind(lookbackStart, slot.windowStartSec, slot.windowEndSec, slot.weekKey, limit - out.length, ...chunk)
       .all<{ user_id: string; tz: string }>();
     const rows = candidates.results ?? [];
     if (rows.length === 0) continue;
@@ -181,14 +234,15 @@ async function claimDueUsers(
 export type WeeklyDigestTickResult = { claimed: number; redriven: number; enqueued: number; enqueueFailed: number };
 
 /**
- * Cron entry point. Each tick: give up on rows older than a day, re-drive stale rows, then (only
- * around Saturdays) claim users whose local time is Saturday 18:00–18:59, in batches of
- * `USERS_PER_TICK`. Claimed rows are enqueued as `weekly.digest.batch` events; a failed enqueue
- * leaves `enqueued_at` NULL so the next tick retries it.
+ * Cron entry point. Each tick: give up on rows older than a day, re-drive stale rows (up to
+ * `REDRIVES_PER_TICK`), then (only around Saturdays) claim up to `CLAIMS_PER_TICK` users whose local
+ * time is Saturday 18:00–18:59; the two budgets are separate, so re-drives never starve claims.
+ * Claimed rows are enqueued as `weekly.digest.batch` events; a failed enqueue leaves `enqueued_at`
+ * NULL so the next tick retries it.
  */
 export async function runWeeklyDigestTick(
   env: PaperBindings,
-  opts: { nowMs?: number; enqueue?: Enqueue } = {}
+  opts: { nowMs?: number; enqueue?: Enqueue; claimsPerTick?: number; redrivesPerTick?: number } = {}
 ): Promise<WeeklyDigestTickResult> {
   const result: WeeklyDigestTickResult = { claimed: 0, redriven: 0, enqueued: 0, enqueueFailed: 0 };
   const db = env.DB;
@@ -197,16 +251,17 @@ export async function runWeeklyDigestTick(
   const now = nowSecFrom(nowMs);
   const enqueue = opts.enqueue ?? lpushDomainEvent;
 
-  const recipients = await redriveStaleSends(db, now, USERS_PER_TICK);
+  const recipients = await redriveStaleSends(db, now, opts.redrivesPerTick ?? REDRIVES_PER_TICK);
   result.redriven = recipients.length;
 
   if (weeklyDigestHourPossibleAnywhere(nowMs)) {
+    let budget = opts.claimsPerTick ?? CLAIMS_PER_TICK;
     for (const { slot, storedValues } of await dueSlots(db, nowMs)) {
-      const budget = USERS_PER_TICK - recipients.length;
       if (budget <= 0) break;
       const claimed = await claimDueUsers(db, slot, storedValues, now, budget);
       recipients.push(...claimed);
       result.claimed += claimed.length;
+      budget -= claimed.length;
     }
   }
 
@@ -252,7 +307,19 @@ type SendRow = {
   window_end: number;
   status: string;
   lease_until: number | null;
+  meeting_ids: string | null;
 };
+
+/** Stored `meeting_ids` (a JSON array of recording ids); null when unset or unreadable. */
+function parseMeetingIds(raw: string | null): string[] | null {
+  if (raw == null) return null;
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : null;
+  } catch {
+    return null;
+  }
+}
 
 async function finishRow(
   db: Db,
@@ -297,7 +364,7 @@ export async function claimWeeklyDigest(
     .run();
   const row = await db
     .prepare(
-      'SELECT user_id, week_key, timezone, window_start, window_end, status, lease_until FROM weekly_digest_sends WHERE user_id = ?1 AND week_key = ?2'
+      'SELECT user_id, week_key, timezone, window_start, window_end, status, lease_until, meeting_ids FROM weekly_digest_sends WHERE user_id = ?1 AND week_key = ?2'
     )
     .bind(key.userId, key.weekKey)
     .first<SendRow>();
@@ -326,24 +393,52 @@ export async function claimWeeklyDigest(
     return { state: 'skipped', reason: 'no_user' };
   }
 
-  // If the user moved timezone since the last digest, start where that one ended so no meeting is
-  // listed twice.
+  // If the user moved timezone since the last digest, start where that one ended: later (moved
+  // east) so no meeting is listed twice, or earlier (moved west, last week's digest) so none is
+  // skipped.
   const prev = await db
     .prepare(
-      "SELECT MAX(window_end) AS prev_end FROM weekly_digest_sends WHERE user_id = ?1 AND status = 'sent' AND week_key < ?2"
+      "SELECT week_key, window_end FROM weekly_digest_sends WHERE user_id = ?1 AND status = 'sent' AND week_key < ?2 ORDER BY window_end DESC LIMIT 1"
     )
     .bind(key.userId, key.weekKey)
-    .first<{ prev_end: number | null }>();
+    .first<{ week_key: string; window_end: number }>();
+  const prevEnd = prev?.window_end ?? null;
   const windowStart =
-    prev?.prev_end != null && prev.prev_end > row.window_start && prev.prev_end < row.window_end
-      ? prev.prev_end
+    prevEnd != null &&
+    ((prevEnd > row.window_start && prevEnd < row.window_end) ||
+      (prevEnd < row.window_start && prev?.week_key === previousWeekKey(key.weekKey)))
+      ? prevEnd
       : row.window_start;
   const windowEnd = row.window_end;
 
-  const where = `r.user_id = ?1 AND r.status = 'ready' AND ${RECORDED_AT} >= ?2 AND ${RECORDED_AT} < ?3`;
+  // The meetings this digest covers are fixed on the first claim and stored, so a retry (which
+  // re-sends the cached email) lists the same ones, and next week can tell which of last week's
+  // meetings were not ready in time and list them then.
+  let meetingIds = parseMeetingIds(row.meeting_ids);
+  if (meetingIds === null) {
+    const picked = await db
+      .prepare(
+        `SELECT r.id FROM recordings r
+         WHERE r.user_id = ?1 AND r.status = 'ready'
+           AND ${RECORDED_AT} >= ?2 AND ${RECORDED_AT} < ?4
+           AND ${digestMeetingFilter('?3', '?5')}
+         ORDER BY ${RECORDED_AT} ASC, r.id ASC`
+      )
+      .bind(key.userId, lookbackStartSec(key.weekKey, row.timezone, windowStart), windowStart, windowEnd, key.weekKey)
+      .all<{ id: string }>();
+    meetingIds = (picked.results ?? []).map((r) => r.id);
+    await db
+      .prepare('UPDATE weekly_digest_sends SET meeting_ids = ?1 WHERE user_id = ?2 AND week_key = ?3')
+      .bind(JSON.stringify(meetingIds), key.userId, key.weekKey)
+      .run();
+  }
+
+  // Re-checked on every claim: still ready, and the user still a member of the meeting's workspace.
+  const where = `r.user_id = ?1 AND r.id IN (SELECT value FROM json_each(?2)) AND r.status = 'ready' AND ${OWNER_IS_MEMBER}`;
+  const idsJson = JSON.stringify(meetingIds);
   const totals = await db
     .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(${DURATION_SEC}), 0) AS total_sec FROM recordings r WHERE ${where}`)
-    .bind(key.userId, windowStart, windowEnd)
+    .bind(key.userId, idsJson)
     .first<{ n: number; total_sec: number }>();
   const count = Number(totals?.n ?? 0);
   if (count === 0) {
@@ -353,13 +448,13 @@ export async function claimWeeklyDigest(
   const list = await db
     .prepare(
       `SELECT r.id, r.workspace_id, r.title, r.source_tab_title, ${RECORDED_AT} AS recorded_at, ${DURATION_SEC} AS duration_sec,
-         substr(COALESCE(NULLIF(TRIM(r.summary_markdown), ''), r.ai_summary_markdown), 1, ?4) AS summary
+         substr(COALESCE(NULLIF(TRIM(r.summary_markdown), ''), r.ai_summary_markdown), 1, ?3) AS summary
        FROM recordings r
        WHERE ${where}
        ORDER BY recorded_at ASC, r.id ASC
-       LIMIT ?5`
+       LIMIT ?4`
     )
-    .bind(key.userId, windowStart, windowEnd, MAX_SUMMARY_CHARS, MAX_LISTED_MEETINGS)
+    .bind(key.userId, idsJson, MAX_SUMMARY_CHARS, MAX_LISTED_MEETINGS)
     .all<{
       id: string;
       workspace_id: string;

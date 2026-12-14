@@ -214,7 +214,7 @@ describe('Ask Paper on a recording shared from another workspace', () => {
     expect(after.messages[0]?.recordings).toBeUndefined();
   });
 
-  it('gives the model that transcript only, kept in full in older turns', async () => {
+  it('gives the model that transcript only, and only its stored summary in older turns', async () => {
     await insertUserMessage(db, 'th_personal', { text: 'Compare', recordingIds: ['rec_shared', 'rec_personal'] }, undefined, T0);
     for (let i = 1; i <= 3; i++) {
       await insertAssistantJson(db, 'th_personal', { text: `Answer ${i}` }, T0 + i);
@@ -222,8 +222,10 @@ describe('Ask Paper on a recording shared from another workspace', () => {
     }
     const messages = await loadOpenAiMessagesForModel(db, env, 'ws_personal', 'u_viewer', 'th_personal');
     const firstUser = String(messages[0]?.content ?? '');
-    // The agent's recording tools only see the thread's workspace, so the shared one stays in full…
-    expect(firstUser).toContain('SHARED-TRANSCRIPT-BODY');
+    // The agent's recording tools only see the thread's workspace, so the shared one keeps its stored
+    // summary (the transcript only goes with the newest turns)…
+    expect(firstUser).not.toContain('SHARED-TRANSCRIPT-BODY');
+    expect(firstUser).toContain('Shared with the user from another workspace');
     // …while an older same-workspace meeting becomes a placeholder the tools can re-read.
     expect(firstUser).not.toContain('PERSONAL-TRANSCRIPT-BODY');
     expect(firstUser).toContain('Transcript omitted from this older message');

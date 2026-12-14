@@ -4,6 +4,7 @@ import { parseDomainEvent, type WeeklyDigestPayload } from '@paper/shared';
 import { isDeferError, isPermanentError } from '../lib/http';
 import { digestWorkspaceId, processWeeklyDigest, processWeeklyDigestBatch } from './weekly-digest';
 import type { OpenRouterCredential } from '../lib/openrouter-key';
+import type { WeekInReview } from '../lib/openrouter-weekly-digest';
 
 const platformCredential = async (workspaceId: string): Promise<OpenRouterCredential> => ({
   apiKey: 'sk-platform',
@@ -134,6 +135,62 @@ describe('processWeeklyDigest', () => {
     await processWeeklyDigest(ev, { redis: redis as unknown as Redis, generateReview, resolveCredential });
     expect(resolveCredential).toHaveBeenCalledWith(digest.meetings[0]!.workspaceId);
     expect(generateReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends only the billed workspace’s meetings to the model, and still lists every meeting', async () => {
+    const meeting = (id: string, workspaceId: string, title: string, summary: string | null) => ({
+      ...digest.meetings[0]!,
+      id,
+      workspaceId,
+      title,
+      url: `https://app.test/w/${workspaceId}/recordings/${id}`,
+      summaryMarkdown: summary,
+    });
+    const mixed: WeeklyDigestPayload = {
+      ...digest,
+      totals: { meetings: 5, durationSec: 5 * 2700 },
+      meetings: [
+        meeting('p1', 'ws_personal', 'Personal retro', SUMMARY),
+        meeting('t1', 'ws_team', 'Team sync', SUMMARY),
+        meeting('p2', 'ws_personal', 'Personal notes', null),
+        meeting('p3', 'ws_personal', 'Personal draft', null),
+        meeting('t2', 'ws_team', 'Team planning', SUMMARY),
+      ],
+    };
+    const http = stubFetch({ claim: { state: 'ok', leaseUntil: 1, digest: mixed } });
+    const resolveCredential = vi.fn(
+      async (workspaceId: string): Promise<OpenRouterCredential> => ({ apiKey: `sk-${workspaceId}`, source: 'workspace', workspaceId })
+    );
+    const generateReview = vi.fn<(input: string, credential: OpenRouterCredential) => Promise<WeekInReview>>(async () => ({
+      themes: ['Team planning'],
+      unresolved: [],
+      nextSteps: [],
+    }));
+    await processWeeklyDigest(ev, { redis: fakeRedis() as unknown as Redis, generateReview, resolveCredential });
+
+    // ws_team holds most of the summarized meetings (ws_personal has more meetings, but one summary).
+    expect(resolveCredential).toHaveBeenCalledTimes(1);
+    expect(resolveCredential).toHaveBeenCalledWith('ws_team');
+    expect(generateReview).toHaveBeenCalledTimes(1);
+    const [input, credential] = generateReview.mock.calls[0]!;
+    expect(credential.workspaceId).toBe('ws_team');
+    expect(input).toContain('Team sync');
+    expect(input).toContain('Team planning');
+    expect(input).not.toContain('Personal');
+    const html = String(http.resend()[0]!.body.html);
+    for (const title of ['Personal retro', 'Team sync', 'Personal notes', 'Personal draft', 'Team planning']) {
+      expect(html).toContain(title);
+    }
+  });
+
+  it('skips the model when no meeting has a stored summary', async () => {
+    const bare: WeeklyDigestPayload = { ...digest, meetings: digest.meetings.map((m) => ({ ...m, summaryMarkdown: null })) };
+    stubFetch({ claim: { state: 'ok', leaseUntil: 1, digest: bare } });
+    const resolveCredential = vi.fn(platformCredential);
+    const generateReview = vi.fn(async () => undefined);
+    await processWeeklyDigest(ev, { redis: fakeRedis() as unknown as Redis, generateReview, resolveCredential });
+    expect(resolveCredential).not.toHaveBeenCalled();
+    expect(generateReview).not.toHaveBeenCalled();
   });
 
   it('sends the factual digest with unsubscribe headers when the AI call fails', async () => {
