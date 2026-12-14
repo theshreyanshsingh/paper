@@ -16,6 +16,9 @@ let offscreenStartResponse: { ok: boolean; error?: string } = { ok: true };
 let startMessage: Msg | null = null;
 let releaseStartFetch: (() => void) | null = null;
 let holdStartFetch = false;
+let nextRecordingId = 'rec-1';
+let releaseStop: (() => void) | null = null;
+let holdStop = false;
 const local: Record<string, unknown> = {};
 const session: Record<string, unknown> = {};
 
@@ -52,6 +55,15 @@ const chromeStub = {
         startMessage = msg;
         return offscreenStartResponse;
       }
+      if (msg.type === 'PAPER_OFFSCREEN_STOP_RECORDING') {
+        // A stop waits for the last parts to upload: let a test hold it open.
+        if (holdStop) {
+          await new Promise<void>((resolve) => {
+            releaseStop = resolve;
+          });
+        }
+        return { ok: true, finalized: true, pendingParts: 0 };
+      }
       return undefined;
     },
   },
@@ -85,6 +97,7 @@ const chromeStub = {
       return t;
     },
     query: async () => Object.values(tabs).filter((t) => t.active),
+    create: async () => undefined,
   },
 };
 
@@ -105,7 +118,7 @@ beforeAll(async () => {
           releaseStartFetch = resolve;
         });
       }
-      return new Response(JSON.stringify({ recordingId: 'rec-1', recordingPageUrl: 'https://paper.test/r/rec-1' }), {
+      return new Response(JSON.stringify({ recordingId: nextRecordingId, recordingPageUrl: `https://paper.test/r/${nextRecordingId}` }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -121,6 +134,9 @@ beforeEach(() => {
   offscreenStartResponse = { ok: true };
   startMessage = null;
   holdStartFetch = false;
+  nextRecordingId = 'rec-1';
+  holdStop = false;
+  releaseStop = null;
   local[PAPER_SESSION_KEY] = {
     accessToken: 'test-token',
     expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -184,6 +200,29 @@ describe('startCaptureWithMode', () => {
     const tab = await mod.resolveCaptureTab(7, undefined);
     await expect(mod.startCaptureWithMode('audio', tab, false)).rejects.toThrow('No audio');
     expect(events).toContain('fetch:abort');
+  });
+});
+
+describe('stopCapture', () => {
+  test('a slow stop does not reset a recording started while it was finishing', async () => {
+    const meet = await mod.resolveCaptureTab(7, undefined);
+    await mod.startCaptureWithMode('audio', meet, false);
+    expect(mod.getCaptureState()).toBe('capturing');
+
+    holdStop = true;
+    const stopping = mod.stopCapture();
+    while (!releaseStop) await new Promise((r) => setTimeout(r, 1));
+
+    // The recorder has already let go: a new recording starts in another tab.
+    nextRecordingId = 'rec-2';
+    const teams = await mod.resolveCaptureTab(9, undefined);
+    await mod.startCaptureWithMode('audio', teams, false);
+    expect(mod.getCapturedSourceTabId()).toBe(9);
+
+    releaseStop();
+    await stopping;
+    expect(mod.getCaptureState()).toBe('capturing');
+    expect(mod.getCapturedSourceTabId()).toBe(9);
   });
 });
 

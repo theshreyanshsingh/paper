@@ -493,6 +493,9 @@ async function stopCaptureOnce(): Promise<StopOutcome> {
   if (state === 'idle' && !hasOffscreen) {
     return { finalized: true, pendingParts: 0 };
   }
+  // A Stop can take a while (it waits for the last parts to upload). If a new recording starts in
+  // the meantime, this stop must not reset the new recording's state when it finishes.
+  const stoppingRecordingId = active?.recordingId ?? null;
   let recordingPageUrl = active?.recordingPageUrl;
   if (!recordingPageUrl && active?.recordingId) {
     recordingPageUrl = await recordingPageUrlFor(active.recordingId);
@@ -522,11 +525,14 @@ async function stopCaptureOnce(): Promise<StopOutcome> {
   } catch (e) {
     errMsg = e instanceof Error ? e.message : String(e);
   } finally {
-    state = 'idle';
-    active = null;
-    capturedSourceTabId = null;
-    capturedSourceHost = null;
-    await persistState();
+    const newerRecordingStarted = active != null && active.recordingId !== stoppingRecordingId;
+    if (!newerRecordingStarted) {
+      state = 'idle';
+      active = null;
+      capturedSourceTabId = null;
+      capturedSourceHost = null;
+      await persistState();
+    }
   }
   if (recordingPageUrl && wasCapturing && !outcome.discarded) {
     void chrome.tabs.create({ url: recordingPageUrl });

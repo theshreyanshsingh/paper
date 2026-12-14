@@ -179,14 +179,16 @@ export function LoginForm({ callbackUrl, googleAuthAvailable, githubAuthAvailabl
       });
       if (r?.error) {
         setError('Invalid or expired code');
+        setPendingAction(null);
         return;
       }
       persistLast('email');
+      // Signed in: keep the form busy while the next page loads. The code is spent, so a second
+      // Continue would only show "Invalid or expired code".
       router.push(callbackUrl);
       router.refresh();
     } catch {
       setError('Network error');
-    } finally {
       setPendingAction(null);
     }
   }
