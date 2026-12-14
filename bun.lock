@@ -4,9 +4,6 @@
   "workspaces": {
     "": {
       "name": "paper",
-      "dependencies": {
-        "jose": "^5.9.0",
-      },
       "devDependencies": {
         "@eslint/js": "^9.20.0",
         "eslint": "^9.20.0",
@@ -19,7 +16,7 @@
     },
     "apps/extension": {
       "name": "@paper/extension",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "dependencies": {
         "@paper/shared": "workspace:*",
       },
@@ -60,6 +57,7 @@
         "@paper/shared": "workspace:*",
         "clsx": "^2.1.1",
         "framer-motion": "^12",
+        "jose": "^5.9.0",
         "marked": "^18.0.2",
         "motion": "^12.38.0",
         "next": "^16.2.4",
@@ -99,6 +97,7 @@
         "aws4fetch": "^1.0.20",
         "fflate": "^0.8.2",
         "hono": "^4.6.14",
+        "jose": "^5.9.0",
         "zod": "^3.24.1",
       },
       "devDependencies": {
