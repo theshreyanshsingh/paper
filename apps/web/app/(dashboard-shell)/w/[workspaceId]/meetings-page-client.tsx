@@ -1247,7 +1247,7 @@ export function MeetingsPageClient(props: Props) {
                   <button
                     type="button"
                     onClick={() => setTitleEditRecording(null)}
-                    className="rounded-md border border-neutral-200 bg-white px-3 py-1.5 text-xs font-medium text-neutral-800 hover:bg-neutral-50"
+                    className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-50"
                   >
                     Cancel
                   </button>
@@ -1292,7 +1292,7 @@ export function MeetingsPageClient(props: Props) {
                         }
                       })();
                     }}
-                    className="rounded-md bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="rounded-md bg-neutral-900 px-2 py-1 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {titleSaveBusy ? 'Saving…' : 'Save'}
                   </button>

@@ -691,7 +691,7 @@ function AttachmentPreviewModal({ item, onClose }: { item: AttachmentItem | null
                   <a
                     href={item.url}
                     download={item.file.name}
-                    className="rounded-md border border-neutral-300 bg-white px-3 py-1.5 text-sm font-medium text-neutral-900 transition hover:bg-neutral-50"
+                    className="rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm font-medium text-neutral-900 transition hover:bg-neutral-50"
                   >
                     Download
                   </a>

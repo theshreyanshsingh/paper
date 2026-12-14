@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useState } from 'react';
 import { DoodleArrow, DoodleIcon, ScribbleUnderline } from '@/components/marketing/doodles';
-import { mktCard, mktIconWiggle } from '@/lib/marketing';
+import { mktButton, mktButtonBuy, mktCard, mktIconWiggle } from '@/lib/marketing';
 import { cloudPrice, cloudYearlyPerMonth, cloudYearlySavingsPercent, selfHostingGuideUrl } from '@/lib/pricing';
 
 type Interval = 'monthly' | 'yearly';
@@ -37,7 +37,7 @@ export function PricingPlans() {
           <div
             role="radiogroup"
             aria-label="Billing period"
-            className="inline-flex rounded-full border border-neutral-300 bg-white p-1"
+            className="inline-flex gap-0.5 rounded-md border border-neutral-300 bg-white p-0.5"
           >
             {(['monthly', 'yearly'] as const).map((v) => {
               const on = interval === v;
@@ -48,14 +48,14 @@ export function PricingPlans() {
                   role="radio"
                   aria-checked={on}
                   onClick={() => setInterval(v)}
-                  className={`inline-flex min-h-9 items-center gap-2 rounded-full px-4 font-sans text-sm font-medium transition ${
+                  className={`inline-flex items-center gap-1.5 rounded px-2 py-1 font-sans text-sm font-medium transition ${
                     on ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:text-neutral-900'
                   }`}
                 >
                   {v === 'monthly' ? 'Monthly' : 'Yearly'}
                   {v === 'yearly' ? (
                     <span
-                      className={`rounded-full border px-1.5 py-px text-[11px] font-semibold leading-4 transition ${
+                      className={`rounded border px-1 py-px text-[11px] font-semibold leading-4 transition ${
                         on ? 'border-white/50 text-white' : 'border-neutral-900 text-neutral-900'
                       }`}
                     >
@@ -101,7 +101,7 @@ export function PricingPlans() {
           <p className="mt-3 min-h-10 font-sans text-sm text-neutral-600">Forever. Open source under AGPL-3.0.</p>
           <a
             href={selfHostingGuideUrl}
-            className="mt-6 inline-flex min-h-11 items-center justify-center gap-1.5 rounded-md border border-neutral-300 bg-white px-4 font-sans text-sm font-medium text-neutral-900 transition hover:border-neutral-500"
+            className={`${mktButton} mt-6 self-start`}
           >
             Read the self-hosting guide <span aria-hidden>→</span>
           </a>
@@ -143,7 +143,7 @@ export function PricingPlans() {
           </p>
           <Link
             href={`/billing?interval=${interval}`}
-            className="mt-6 inline-flex min-h-11 items-center justify-center gap-1.5 rounded-md border-2 border-neutral-900 bg-white px-4 font-sans text-sm font-semibold text-neutral-900 transition hover:bg-neutral-50"
+            className={`${mktButtonBuy} mt-6 self-start`}
           >
             Start with Paper Cloud <span aria-hidden>→</span>
           </Link>

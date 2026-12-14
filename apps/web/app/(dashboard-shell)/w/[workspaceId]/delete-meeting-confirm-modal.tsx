@@ -64,7 +64,7 @@ export function DeleteMeetingConfirmModal(props: Props) {
             type="button"
             onClick={onClose}
             disabled={busy}
-            className="cursor-pointer rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-50"
+            className="cursor-pointer rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Cancel
           </button>
@@ -72,7 +72,7 @@ export function DeleteMeetingConfirmModal(props: Props) {
             type="button"
             disabled={busy}
             onClick={() => void onConfirm()}
-            className="cursor-pointer rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60"
+            className="cursor-pointer rounded-md bg-red-600 px-2 py-1 text-xs font-semibold text-white shadow-sm transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {busy ? 'Deleting…' : 'Delete meeting'}
           </button>

@@ -115,7 +115,7 @@ export function CreateChannelModal({ open, workspaceId, onClose, onCreated }: Pr
                 type="button"
                 onClick={onClose}
                 disabled={busy}
-                className="rounded-md px-2.5 py-1.5 text-xs font-medium text-neutral-600 transition hover:bg-neutral-100 disabled:opacity-50"
+                className="rounded-md px-2 py-1 text-xs font-medium text-neutral-600 transition hover:bg-neutral-100 disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -123,7 +123,7 @@ export function CreateChannelModal({ open, workspaceId, onClose, onCreated }: Pr
                 type="button"
                 onClick={() => void submit()}
                 disabled={busy}
-                className="rounded-md border border-neutral-200 bg-white px-2.5 py-1.5 text-xs font-medium text-neutral-900 transition hover:bg-neutral-50 disabled:opacity-50"
+                className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs font-medium text-neutral-900 transition hover:bg-neutral-50 disabled:opacity-50"
               >
                 {busy ? 'Creating…' : 'Create'}
               </button>

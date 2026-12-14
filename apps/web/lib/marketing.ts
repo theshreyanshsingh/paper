@@ -26,6 +26,10 @@ export const mktButton =
 export const mktButtonStrong =
   'inline-flex items-center justify-center gap-1.5 rounded-md border border-neutral-900 bg-white px-2 py-1 font-sans text-sm font-semibold text-neutral-900 transition hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-50';
 
+/** The one buy action on a page (Paper Cloud): same size as {@link mktButton}, filled with ink. */
+export const mktButtonBuy =
+  'inline-flex items-center justify-center gap-1.5 rounded-md border border-neutral-900 bg-neutral-900 px-2 py-1 font-sans text-sm font-semibold text-white shadow-[2px_2px_0_0_rgba(23,23,23,0.18)] transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50';
+
 /** Text field matching the buttons: thin graphite edge, ink focus ring. */
 export const mktInput =
   'w-full rounded-md border border-neutral-300 bg-white px-2 py-1 font-sans text-sm text-neutral-900 outline-none transition placeholder:text-neutral-400 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900';

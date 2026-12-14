@@ -521,7 +521,7 @@ function AgentConversationMenuPanelInner({
                       <button
                         type="button"
                         disabled={renameBusy}
-                        className="rounded-lg px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 disabled:opacity-50"
+                        className="rounded-md px-2 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-100 disabled:opacity-50"
                         onClick={() => setRenameTarget(null)}
                       >
                         Cancel
@@ -529,7 +529,7 @@ function AgentConversationMenuPanelInner({
                       <button
                         type="button"
                         disabled={renameBusy || !renameDraft.trim()}
-                        className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                        className="rounded-md bg-neutral-900 px-2 py-1 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
                         onClick={() => void submitRename()}
                       >
                         {renameBusy ? 'Saving…' : 'Save'}
@@ -585,7 +585,7 @@ function AgentConversationMenuPanelInner({
                       <button
                         type="button"
                         disabled={deleteBusy}
-                        className="rounded-lg px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 disabled:opacity-50"
+                        className="rounded-md px-2 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-100 disabled:opacity-50"
                         onClick={() => setDeleteTarget(null)}
                       >
                         Cancel
@@ -593,7 +593,7 @@ function AgentConversationMenuPanelInner({
                       <button
                         type="button"
                         disabled={deleteBusy}
-                        className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-40"
+                        className="rounded-md bg-red-600 px-2 py-1 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-40"
                         onClick={() => void submitDelete()}
                       >
                         {deleteBusy ? 'Deleting…' : 'Delete'}

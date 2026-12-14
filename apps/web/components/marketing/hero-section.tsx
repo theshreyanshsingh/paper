@@ -38,7 +38,7 @@ export function HeroSection() {
 
           <a
             href="#how-it-works"
-            className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-neutral-300 bg-white px-3 py-1.5 font-sans text-xs font-medium text-neutral-700 transition hover:border-neutral-500"
+            className="inline-flex items-center gap-1.5 rounded-md border border-neutral-300 bg-white px-2 py-1 font-sans text-xs font-medium text-neutral-700 transition hover:border-neutral-400 hover:bg-neutral-50"
           >
             New: recordings survive crashes and dropped Wi‑Fi <span aria-hidden>→</span>
           </a>
@@ -67,12 +67,12 @@ export function HeroSection() {
           </p>
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
             <a
-              className={`${mktButton} gap-2 px-3 py-1.5`}
+              className={`${mktButton} gap-2`}
               href={chromeExtensionUrl}
               rel="noreferrer"
               target="_blank"
             >
-              <IconChrome className="h-5 w-5 shrink-0" />
+              <IconChrome className="h-4 w-4 shrink-0" />
               <span>Add Paper to Chrome</span>
             </a>
           </div>

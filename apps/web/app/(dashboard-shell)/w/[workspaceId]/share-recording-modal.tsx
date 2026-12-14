@@ -316,7 +316,7 @@ export function ShareRecordingModal(props: {
             type="button"
             disabled={busy}
             onClick={() => onClose()}
-            className="rounded-md border border-neutral-200 bg-white px-3 py-1.5 text-xs font-medium text-neutral-800 hover:bg-neutral-50 disabled:opacity-50"
+            className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-xs font-medium text-neutral-800 hover:bg-neutral-50 disabled:opacity-50"
           >
             Cancel
           </button>
@@ -324,7 +324,7 @@ export function ShareRecordingModal(props: {
             type="button"
             disabled={busy || loadError != null || loading}
             onClick={() => onContinue()}
-            className="rounded-md bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50"
+            className="rounded-md bg-neutral-900 px-2 py-1 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {busy ? 'Working…' : 'Continue'}
           </button>

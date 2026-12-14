@@ -16,7 +16,7 @@ export const DashboardSidebarExtensionPromo = memo(function DashboardSidebarExte
         href={chromeExtensionUrl}
         target="_blank"
         rel="noreferrer"
-        className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-neutral-300 bg-white px-2 py-1.5 text-[11px] font-medium text-neutral-900 transition hover:bg-neutral-50"
+        className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-neutral-300 bg-white px-2 py-1 text-[11px] font-medium text-neutral-900 transition hover:bg-neutral-50"
       >
         <IconChrome className="h-3.5 w-3.5 shrink-0" />
         Get Chrome extension

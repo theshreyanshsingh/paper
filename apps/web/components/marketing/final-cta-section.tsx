@@ -32,12 +32,12 @@ export function FinalCtaSection() {
             </p>
             <div className="mt-8 flex flex-wrap justify-center gap-3">
               <a
-                className={`${mktButton} gap-2 px-3 py-1.5`}
+                className={`${mktButton} gap-2`}
                 href={chromeExtensionUrl}
                 rel="noreferrer"
                 target="_blank"
               >
-                <IconChrome className="h-5 w-5 shrink-0" />
+                <IconChrome className="h-4 w-4 shrink-0" />
                 <span>Add Paper to Chrome</span>
               </a>
             </div>
