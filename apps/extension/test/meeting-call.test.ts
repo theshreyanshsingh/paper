@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { meetingCallKey } from '../src/lib/injectable-tab';
+import { meetingCallKey, meetingSiteName } from '../src/lib/injectable-tab';
 
 describe('meetingCallKey', () => {
   test('Google Meet: a call, not the home page', () => {
@@ -29,5 +29,17 @@ describe('meetingCallKey', () => {
     expect(meetingCallKey('https://meet.google.com.evil.example/abc-defg-hij')).toBeNull();
     expect(meetingCallKey(undefined)).toBeNull();
     expect(meetingCallKey('not a url')).toBeNull();
+  });
+});
+
+describe('meetingSiteName', () => {
+  test('names the three meeting sites and nothing else', () => {
+    expect(meetingSiteName('https://meet.google.com/abc-defg-hij')).toBe('Google Meet');
+    expect(meetingSiteName('https://app.zoom.us/wc/123456789/join')).toBe('Zoom');
+    expect(meetingSiteName('https://teams.microsoft.com/l/meetup-join/x')).toBe('Microsoft Teams');
+    expect(meetingSiteName('https://teams.live.com/meet/123')).toBe('Microsoft Teams');
+    expect(meetingSiteName('https://www.youtube.com/watch?v=x')).toBeNull();
+    expect(meetingSiteName('chrome://newtab/')).toBeNull();
+    expect(meetingSiteName(undefined)).toBeNull();
   });
 });

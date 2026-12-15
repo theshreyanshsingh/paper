@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { PAPER_SESSION_KEY } from '@paper/shared';
 import { PAPER_CAPTURE_ERROR } from '../src/lib/messages';
+import { NOT_A_MEETING_TAB_MESSAGE } from '../src/lib/injectable-tab';
 
 /**
  * `startCaptureWithMode` against a stubbed `chrome` and `fetch`: checks the tab capture stream id
@@ -22,9 +23,12 @@ let holdStop = false;
 const local: Record<string, unknown> = {};
 const session: Record<string, unknown> = {};
 
-const tabs: Record<number, { id: number; url: string; title: string; active?: boolean }> = {
+const tabs: Record<number, { id: number; url: string; title: string; active?: boolean; audible?: boolean }> = {
   7: { id: 7, url: 'https://meet.google.com/abc-defg-hij', title: 'Standup' },
   9: { id: 9, url: 'https://teams.microsoft.com/l/meetup-join/x', title: 'Teams call', active: true },
+  11: { id: 11, url: 'https://docs.example.com/notes', title: 'Notes' },
+  12: { id: 12, url: 'https://meet.google.com/landing', title: '' },
+  13: { id: 13, url: 'https://app.zoom.us/wc/123456789/join', title: 'Zoom call', audible: true },
 };
 
 function area(store: Record<string, unknown>) {
@@ -96,7 +100,7 @@ const chromeStub = {
       if (!t) throw new Error(`No tab with id: ${id}`);
       return t;
     },
-    query: async () => Object.values(tabs).filter((t) => t.active),
+    query: async (q?: { active?: boolean }) => Object.values(tabs).filter((t) => !q?.active || t.active),
     create: async () => undefined,
   },
 };
@@ -195,6 +199,14 @@ describe('startCaptureWithMode', () => {
     expect(mod.getCaptureState()).toBe('capturing');
   });
 
+  test('refuses a tab that is not a call, before calling the server', async () => {
+    const tab = await mod.resolveCaptureTab(11, undefined);
+    await expect(mod.startCaptureWithMode('audio', tab, false)).rejects.toThrow(NOT_A_MEETING_TAB_MESSAGE);
+    expect(events).not.toContain('fetch:start');
+    expect(events.some((e) => e.startsWith('tabCapture:'))).toBe(false);
+    expect(mod.isCaptureStarting()).toBe(false);
+  });
+
   test('aborts the server recording when the offscreen recorder refuses', async () => {
     offscreenStartResponse = { ok: false, error: 'No audio in the shared source' };
     const tab = await mod.resolveCaptureTab(7, undefined);
@@ -223,6 +235,17 @@ describe('stopCapture', () => {
     await stopping;
     expect(mod.getCaptureState()).toBe('capturing');
     expect(mod.getCapturedSourceTabId()).toBe(9);
+  });
+});
+
+describe('listMeetingTabs', () => {
+  test('lists only meeting tabs, calls first (sounding ones first), without the asking tab', async () => {
+    const list = await mod.listMeetingTabs(9);
+    expect(list.map((t) => t.id)).toEqual([13, 7, 12]);
+    expect(list.map((t) => t.site)).toEqual(['Zoom', 'Google Meet', 'Google Meet']);
+    expect(list.map((t) => t.inCall)).toEqual([true, true, false]);
+    // A tab without a title is named after its site.
+    expect(list[2]!.title).toBe('Google Meet');
   });
 });
 

@@ -11,17 +11,17 @@ import { PAPER_INPAGE_HOST_ID, PAPER_EXT_ROOT_ID } from '../../src/lib/inpage-id
 import { DOCK_RING_PATH, STOP_RING_PATH, doodleSvg } from '../../src/lib/doodles';
 import { DOCK_SIZE_PX, PANEL_WIDTH, setHostStyles } from '../../src/lib/host-style';
 import { singleFlight } from '../../src/lib/single-flight';
+import { isSupportedMeetingUrl } from '../../src/lib/injectable-tab';
 import {
-  fetchExtensionParticipantEmailsEnabled,
-  getApiBaseUrl,
   getExtMicPrimer,
   getIncludeMicrophone,
-  getRecordingMode,
-  getSession,
+  getPanelPrefs,
   PAPER_ASK_TO_RECORD_KEY,
+  refreshParticipantEmailsEnabled,
   setIncludeMicrophone,
   setRecordingMode,
   setWorkspaceId,
+  type PanelPrefs,
 } from '../../src/lib/storage';
 
 const PAPER_MIC_EMBED_H = 'paper-mic-embed-h' as const;
@@ -64,13 +64,27 @@ function el(html: string): HTMLElement {
   return t.content.firstElementChild as HTMLElement;
 }
 
+/** While recording: re-reads the state from the worker (start/stop/pause also arrive as a storage signal). */
 let capturePoll: ReturnType<typeof setInterval> | undefined;
+/** While recording: moves the timer on between state reads, so it counts smoothly. */
+let captureTick: ReturnType<typeof setInterval> | undefined;
+const CAPTURE_POLL_MS = 3_000;
+const TIMER_TICK_MS = 250;
 
 /** Fired after a stop (delayed return to the idle view) or cleared when the view is re-applied. */
 let captureFlowTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** Set by the mounted view: re-sync with the worker when capture starts or stops in any tab. */
 let onCaptureSignal: (() => void) | undefined;
+
+/** Set by the mounted view: the microphone was just allowed (drop the prompt, keep what was typed). */
+let onMicPrimed: (() => void) | undefined;
+
+/** Set by the mounted view: this tab is in front again (open meeting tabs may have changed). */
+let onTabVisible: (() => void) | undefined;
+
+/** Only the latest `render()` may draw: an older one that finished late would show stale data. */
+let renderSeq = 0;
 
 /** Status for the next `renderReady` (survives the re-render a storage change triggers). */
 let pendingStatus: { kind: 'info' | 'error'; message: string } | undefined;
@@ -79,11 +93,14 @@ const MIC_DENIED_MESSAGE =
   'Chrome blocked the microphone for Paper. Use “Enable microphone” below and allow it, or choose “Tab sound only”.';
 
 function clearCapturePoll(): void {
-  if (!capturePoll) {
-    return;
+  if (capturePoll) {
+    clearInterval(capturePoll);
+    capturePoll = undefined;
   }
-  clearInterval(capturePoll);
-  capturePoll = undefined;
+  if (captureTick) {
+    clearInterval(captureTick);
+    captureTick = undefined;
+  }
 }
 
 function clearCaptureFlowTimer(): void {
@@ -373,7 +390,10 @@ function micRadioGroupHtml(micOn: boolean, extMicPrimed: boolean, embedSrc: stri
 
 function renderSignIn(): void {
   clearCapturePoll();
+  clearCaptureFlowTimer();
   onCaptureSignal = undefined;
+  onMicPrimed = undefined;
+  onTabVisible = undefined;
   const wrap = el(`
     <div class="paper-sheet" role="region" aria-label="Paper">
       <header class="paper-head">
@@ -382,7 +402,7 @@ function renderSignIn(): void {
       </header>
       <div class="paper-intro">
         <h1 class="paper-h1">Be in the meeting. Paper takes the notes.</h1>
-        <p class="paper-lead">Sign in once in your browser. Then Paper records your meeting tab and writes the transcript and summary in your workspace.</p>
+        <p class="paper-lead">Sign in once in your browser, from any tab. Then Paper records your Google Meet, Microsoft Teams and Zoom calls and writes the transcript and summary in your workspace.</p>
       </div>
       <button type="button" class="paper-btn paper-btn--strong paper-btn--block paper-btn--tall" id="openLogin">Continue in your browser</button>
     </div>
@@ -405,63 +425,120 @@ function renderSignIn(): void {
   });
 }
 
-function bindModeSwitch(wrap: HTMLElement): void {
-  wrap.querySelectorAll('[data-switch]').forEach((b) => {
-    b.addEventListener('click', async () => {
-      const m = (b as HTMLElement).getAttribute('data-switch');
-      if (!m) return;
-      const mode = recordingModeSchema.parse(m);
-      await setRecordingMode(mode);
-      await render();
-    });
-  });
-}
-
 type StopResponse =
   | { ok: true; finalized?: boolean; pendingParts?: number; discarded?: boolean }
   | { ok: false; error?: string }
   | undefined;
 
+/** What `GET_STATE` answers (see the worker). */
+type PanelState = {
+  ok?: boolean;
+  capturing?: boolean;
+  activeRecording?: { recordingId?: string; startedAt?: number } | null;
+  paused?: boolean;
+  recordedMs?: number | null;
+  moments?: number;
+  shortcuts?: Record<string, string>;
+  capturedHere?: boolean | null;
+};
+
+/** The worker's state; undefined when it fails or (with `timeoutMs`) is slow to answer. */
+async function fetchPanelState(timeoutMs?: number): Promise<PanelState | undefined> {
+  const ask = (async () => {
+    try {
+      const s = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_STATE })) as PanelState | undefined;
+      return s?.ok ? s : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  if (timeoutMs == null) {
+    return ask;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), timeoutMs);
+  });
+  try {
+    return await Promise.race([ask, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The first paint waits at most this long for the worker; the view then syncs on its own. */
+const FIRST_PAINT_STATE_WAIT_MS = 1_500;
+
+type MeetingTab = { id: number; title: string; site: string; inCall: boolean };
+
+const ctaLabelFor = (m: RecordingMode): string => (m === 'video' ? 'Record this tab' : 'Record this tab (audio only)');
+const recorderModeLabelFor = (m: RecordingMode): string => (m === 'video' ? 'Video and audio' : 'Audio only');
+
+/** The page's host name for the "this tab is not a call" text ('' when there is none). */
+function pageHost(): string {
+  try {
+    return location.hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
 /**
+ * Draws the panel with everything already read (`render` reads it in one go), so the first paint
+ * is the right view: no network wait, no idle form flashing before a running recording.
+ *
  * `signedOut`: the session expired while a recording runs. Show the recording view (Stop needs no
  * session) with a sign-in prompt instead of the sign-in screen, which would hide Stop.
  */
-async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }): Promise<void> {
+function renderReady(
+  initialMode: RecordingMode,
+  prefs: PanelPrefs,
+  initialState: PanelState | undefined,
+  opts?: { signedOut?: boolean }
+): void {
   clearCapturePoll();
   /* Avoid a previous mount's setTimeout(leave) mutating a detached view; clear before replaceChildren. */
   clearCaptureFlowTimer();
   const signedOut = opts?.signedOut === true;
   const standalone = isStandaloneWindow();
-  const prefSession = signedOut ? null : await getSession();
-  const participantEmailsSectionEnabled =
-    prefSession?.accessToken != null
-      ? await fetchExtensionParticipantEmailsEnabled(prefSession.accessToken, await getApiBaseUrl())
-      : true;
-  const includeMic = await getIncludeMicrophone();
-  const extMicPrimed = await getExtMicPrimer();
-  const ctaLabel = mode === 'video' ? 'Record this tab' : 'Record this tab (audio only)';
-  const recorderModeLabel = mode === 'video' ? 'Video and audio' : 'Audio only';
+  /** Record is offered only on a call's tab (Google Meet, Teams, Zoom); elsewhere the panel says where it is. */
+  const canRecord = !standalone && isSupportedMeetingUrl(location.href);
+  let mode = initialMode;
+  const prefSession = signedOut ? null : prefs.session;
+  let participantEmailsSectionEnabled = prefs.participantEmailsEnabled;
+  const includeMic = prefs.includeMicrophone;
+  // No microphone prompt (an iframe) where Record is not offered.
+  const showMicPrimer = canRecord && !prefs.extMicPrimed;
+  const host = pageHost();
+  const toggleKey = initialState?.shortcuts?.['toggle-recording'];
+  const idleTitle = canRecord ? 'Record this meeting' : standalone ? 'Paper is not recording' : 'This tab is not a call';
+  const idleLead = canRecord
+    ? 'Paper records this tab. When the call ends you get the recording, a transcript and a summary.'
+    : `Paper records Google Meet, Microsoft Teams and Zoom calls, so Record only shows on a call’s tab${
+        standalone || !host ? '' : `, not on ${host}`
+      }.`;
   const wrap = el(`
     <div class="paper-layout">
       <div class="paper-sheet" role="region" aria-label="Paper">
         <header class="paper-head">
           ${brandHtml}
           <div class="paper-head-actions">
-            ${standalone ? '' : modeSwitchHtml(mode)}
+            ${canRecord ? modeSwitchHtml(mode) : ''}
             <button type="button" class="paper-iconbtn paper-iconbtn--grip" id="recMenu" hidden aria-pressed="false" aria-label="Compact recorder. Drag to move." title="Tap for a compact recorder. Drag to move.">${doodleSvg('grip')}</button>
             <button type="button" class="paper-iconbtn" id="headClose" hidden aria-label="Shrink the recorder to a dot" title="Shrink to a dot">${doodleSvg('minus')}</button>
           </div>
         </header>
         <section class="paper-stack" id="idleView" aria-label="Record">
           <div class="paper-intro">
-            <h1 class="paper-h1" id="idleTitle">${standalone ? 'Paper is not recording' : 'Record this meeting'}</h1>
-            <p class="paper-lead">${
-              standalone
-                ? 'To record a call, open its tab in Google Meet, Microsoft Teams or Zoom, then click the Paper icon in the toolbar.'
-                : 'Paper records this tab. When the call ends you get the recording, a transcript and a summary.'
-            }</p>
+            <h1 class="paper-h1" id="idleTitle"></h1>
+            <p class="paper-lead" id="idleLead"></p>
+            <p class="paper-hint" id="recordHint" ${canRecord ? 'hidden' : ''}></p>
           </div>
-          <div class="paper-stack" id="idleForm" ${standalone ? 'hidden' : ''}>
+          <div class="paper-card" id="meetingTabs" hidden>
+            <p class="paper-kicker" id="meetingTabsLabel">Your open calls</p>
+            <div class="paper-tablist" id="meetingTabList" role="list" aria-labelledby="meetingTabsLabel"></div>
+          </div>
+          <div class="paper-stack" id="idleForm" ${canRecord ? '' : 'hidden'}>
             <div class="paper-card">
               <div class="paper-field">
                 <label class="paper-kicker" for="recordingTitle">Title</label>
@@ -479,15 +556,15 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
                 <div class="paper-chips" id="participantChips" aria-live="polite"></div>
               </div>
             </div>
-            ${micRadioGroupHtml(includeMic, extMicPrimed, micGrantEmbedUrl())}
+            ${micRadioGroupHtml(includeMic, !showMicPrimer, micGrantEmbedUrl())}
           </div>
           <div class="paper-status" id="status" aria-live="polite"></div>
-          <button type="button" class="paper-btn paper-btn--strong paper-btn--block paper-btn--tall" id="go" ${standalone ? 'hidden' : ''}>
-            ${doodleSvg(mode === 'video' ? 'camera' : 'mic')}<span id="goLabel">${ctaLabel}</span>
+          <button type="button" class="paper-btn paper-btn--strong paper-btn--block paper-btn--tall" id="go" ${canRecord ? '' : 'hidden'}>
+            ${doodleSvg(mode === 'video' ? 'camera' : 'mic')}<span id="goLabel">${ctaLabelFor(mode)}</span>
           </button>
-          <button type="button" class="paper-btn ${standalone ? '' : 'paper-btn--quiet '}paper-btn--block" id="capClose" data-paper-close>${standalone ? 'Close window' : 'Close'}</button>
+          <button type="button" class="paper-btn ${canRecord ? 'paper-btn--quiet ' : ''}paper-btn--block" id="capClose" data-paper-close>${standalone ? 'Close window' : 'Close'}</button>
           <label class="paper-check" ${standalone ? 'hidden' : ''}>
-            <input type="checkbox" id="askToRecord" checked />
+            <input type="checkbox" id="askToRecord" ${prefs.askToRecord ? 'checked' : ''} />
             <span>Remind me to record when a call starts (the Paper icon shows REC?)</span>
           </label>
         </section>
@@ -507,7 +584,7 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
                 <rect x="34" y="34" width="28" height="28" rx="6" fill="currentColor" stroke="none"/>
               </svg>
             </button>
-            <p class="paper-rec-mode" id="recModeLabel">${recorderModeLabel} · <span id="recDate"></span></p>
+            <p class="paper-rec-mode" id="recModeLabel"><span id="recModeText">${recorderModeLabelFor(mode)}</span> · <span id="recDate"></span></p>
             <div class="paper-rec-actions">
               <button type="button" class="paper-btn" id="recPause" aria-pressed="false" title="Pause the recording; nothing is recorded until you resume">
                 <span id="recPauseLabel">Pause</span>
@@ -575,6 +652,16 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
   const markBtn = wrap.querySelector('#recMark') as HTMLButtonElement;
   const recKeys = wrap.querySelector('#recKeys') as HTMLElement;
   const askToRecord = wrap.querySelector('#askToRecord') as HTMLInputElement | null;
+  const idleTitleEl = wrap.querySelector('#idleTitle') as HTMLElement;
+  const idleLeadEl = wrap.querySelector('#idleLead') as HTMLElement;
+  const recordHint = wrap.querySelector('#recordHint') as HTMLElement;
+  const meetingTabsCard = wrap.querySelector('#meetingTabs') as HTMLElement;
+  const meetingTabList = wrap.querySelector('#meetingTabList') as HTMLElement;
+  const participantSectionWrap = wrap.querySelector('#participantSectionWrap') as HTMLElement;
+  const recModeText = wrap.querySelector('#recModeText') as HTMLElement;
+  // Page-provided text (the host name) goes in as text, never as HTML.
+  idleTitleEl.textContent = idleTitle;
+  idleLeadEl.textContent = idleLead;
   /** Pause state and moments of the running recording, from the last state sync. */
   const liveState = { paused: false, moments: 0 };
   const dock = wrap.querySelector('#paperDock') as HTMLButtonElement;
@@ -639,7 +726,7 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     });
   };
 
-  const setGoBusy = (busy: boolean, label = ctaLabel) => {
+  const setGoBusy = (busy: boolean, label = ctaLabelFor(mode)) => {
     goBtn.disabled = busy;
     goBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
     goLabel.textContent = label;
@@ -672,7 +759,27 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     }
   };
 
-  bindModeSwitch(wrap);
+  /** Video / audio switch: updates this view in place (no re-render, no network). */
+  const applyMode = (next: RecordingMode) => {
+    mode = next;
+    wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
+      b.setAttribute('aria-pressed', b.getAttribute('data-switch') === next ? 'true' : 'false');
+    });
+    goBtn.querySelector('svg')?.replaceWith(el(doodleSvg(next === 'video' ? 'camera' : 'mic')));
+    if (goBtn.getAttribute('aria-busy') !== 'true') {
+      goLabel.textContent = ctaLabelFor(next);
+    }
+    recModeText.textContent = recorderModeLabelFor(next);
+  };
+  wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const parsed = recordingModeSchema.safeParse(b.getAttribute('data-switch'));
+      if (!parsed.success || b.disabled || parsed.data === mode) return;
+      applyMode(parsed.data);
+      // Remembered for the next panel and for the Alt+Shift+R shortcut.
+      void setRecordingMode(parsed.data).catch(() => undefined);
+    });
+  });
   wrap.querySelectorAll<HTMLInputElement>('input[name="paperMic"]').forEach((rad) => {
     rad.addEventListener('change', async () => {
       const on = (wrap.querySelector('input[name="paperMic"]:checked') as HTMLInputElement | null)?.value === 'on';
@@ -839,11 +946,41 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     }
   });
 
+  /**
+   * The timer: recorded time at the last state read plus the time since, while not paused. Ticks
+   * on its own between reads, so it never stutters on a slow answer from the worker.
+   */
+  const timer = { baseMs: 0, at: 0, running: false };
+  const paintTimer = () => {
+    const ms = timer.baseMs + (timer.running ? performance.now() - timer.at : 0);
+    const text = formatElapsed(0, ms);
+    if (recTimer.textContent !== text) {
+      recTimer.textContent = text;
+    }
+  };
+  const setTimer = (ms: number, running: boolean) => {
+    timer.baseMs = Math.max(0, ms);
+    timer.at = performance.now();
+    timer.running = running;
+    paintTimer();
+  };
+  /** Timer from the recorder's recorded time (pauses excluded), else from the start time. */
+  const syncTimer = (startedAt?: number, recordedMs?: number | null) => {
+    if (typeof recordedMs === 'number') {
+      setTimer(recordedMs, !liveState.paused);
+    } else if (typeof startedAt === 'number') {
+      setTimer(Date.now() - startedAt, !liveState.paused);
+    }
+  };
+
   const ensureCapturePoll = () => {
     if (!capturePoll) {
       capturePoll = setInterval(() => {
         void syncCaptureState();
-      }, 1_000);
+      }, CAPTURE_POLL_MS);
+    }
+    if (!captureTick) {
+      captureTick = setInterval(paintTimer, TIMER_TICK_MS);
     }
   };
 
@@ -891,12 +1028,7 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     ensureCapturePoll();
     const alreadyShowing = !recordingView.hidden && root.classList.contains('paper--recording') && !animate;
     if (alreadyShowing) {
-      // Recorded time (pauses excluded) when the recorder reported it, else time since start.
-      if (typeof opts?.recordedMs === 'number') {
-        recTimer.textContent = formatElapsed(0, opts.recordedMs);
-      } else if (typeof startedAt === 'number') {
-        recTimer.textContent = formatElapsed(startedAt);
-      }
+      syncTimer(startedAt, opts?.recordedMs);
       return;
     }
     clearCaptureFlowTimer();
@@ -914,8 +1046,12 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     root.classList.add('paper--recording');
     setInPageRecordingMode(true);
     stopBtn.disabled = false;
-    recTimer.textContent =
-      typeof opts?.recordedMs === 'number' ? formatElapsed(0, opts.recordedMs) : startedAt ? formatElapsed(startedAt) : '00:00';
+    if (typeof opts?.recordedMs === 'number' || typeof startedAt === 'number') {
+      syncTimer(startedAt, opts?.recordedMs);
+    } else {
+      // Just started here: count from zero until the recorder reports its time.
+      setTimer(0, true);
+    }
     pauseBtn.disabled = false;
     markBtn.disabled = false;
     setRecCards(liveState.paused ? 'Paused' : 'Recording live', 'Saved as you go');
@@ -948,7 +1084,7 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     root.classList.remove('paper--recording');
     setInPageRecordingMode(false);
     stopBtn.disabled = false;
-    recTimer.textContent = '00:00';
+    setTimer(0, false);
     liveState.paused = false;
     liveState.moments = 0;
     applyLiveUi();
@@ -958,14 +1094,14 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     participantEmailsList.length = 0;
     participantDraft.value = '';
     renderParticipantChips();
+    if (!canRecord) {
+      void loadMeetingTabs();
+    }
   };
 
-  const syncCaptureState = async (): Promise<boolean> => {
+  /** Show what the worker reported. True while a recording runs. */
+  const applyState = (s: PanelState): boolean => {
     try {
-      const s = await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_STATE });
-      if (!s?.ok) {
-        return false;
-      }
       if (stopFlow !== 'idle') {
         // Mid-stop or showing the saved result: the stop flow decides what comes next.
         return s.capturing === true;
@@ -987,6 +1123,14 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     } catch {
       return false;
     }
+  };
+
+  const syncCaptureState = async (): Promise<boolean> => {
+    const s = await fetchPanelState();
+    if (!s || !wrap.isConnected) {
+      return false;
+    }
+    return applyState(s);
   };
 
   /** Show how the stop ended inside the recorder, then return to the idle view. */
@@ -1025,7 +1169,7 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
         | undefined;
       if (r?.ok) {
         liveState.paused = r.paused;
-        recTimer.textContent = formatElapsed(0, r.recordedMs);
+        setTimer(r.recordedMs, !r.paused);
         applyLiveUi();
         showRecordingElsewhere(false);
         setRecStatus('info', r.paused ? 'Paused. Nothing is recorded until you resume.' : '');
@@ -1067,12 +1211,6 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
   });
 
   if (askToRecord) {
-    void chrome.storage.local
-      .get(PAPER_ASK_TO_RECORD_KEY)
-      .then((raw) => {
-        askToRecord.checked = raw[PAPER_ASK_TO_RECORD_KEY] !== false;
-      })
-      .catch(() => undefined);
     askToRecord.addEventListener('change', () => {
       void chrome.storage.local.set({ [PAPER_ASK_TO_RECORD_KEY]: askToRecord.checked }).catch(() => undefined);
     });
@@ -1112,7 +1250,7 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
   });
 
   const startFlight = singleFlight(async () => {
-    if (standalone || root.classList.contains('paper--recording')) {
+    if (!canRecord || root.classList.contains('paper--recording')) {
       return;
     }
     // Busy before the first await: a second click while storage is read must not start twice.
@@ -1176,46 +1314,140 @@ async function renderReady(mode: RecordingMode, opts?: { signedOut?: boolean }):
     setStatus(pendingStatus.kind, pendingStatus.message);
     pendingStatus = undefined;
   }
-  // Idle panels do not poll: the worker writes PAPER_CAPTURE_SIGNAL_KEY on every start/stop.
+  // Idle panels do not poll: the worker writes PAPER_CAPTURE_SIGNAL_KEY on every start/stop/pause.
   onCaptureSignal = () => {
     if (!startFlight.busy && stopFlow === 'idle') {
       void syncCaptureState();
     }
   };
-  void syncCaptureState();
-}
+  onMicPrimed = () => {
+    wrap.querySelector('.paper-primer')?.remove();
+  };
+  onTabVisible = () => {
+    if (!canRecord && !idleView.hidden) {
+      void loadMeetingTabs();
+    }
+  };
 
-/** True when the worker reports a recording in progress (any tab). */
-async function isCaptureActive(): Promise<boolean> {
-  try {
-    const s = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.GET_STATE })) as
-      | { ok?: boolean; capturing?: boolean }
-      | undefined;
-    return s?.ok === true && s.capturing === true;
-  } catch {
-    return false;
+  // Where Record is not offered: say where it is, and offer the open calls.
+  const shortcutHint = toggleKey ? `, or press ${toggleKey}` : '';
+  const showMeetingTabs = (tabs: MeetingTab[]) => {
+    meetingTabList.replaceChildren();
+    for (const t of tabs) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'paper-btn paper-btn--block paper-tabbtn';
+      b.setAttribute('role', 'listitem');
+      const site = document.createElement('span');
+      site.className = 'paper-tabbtn-site';
+      site.textContent = t.inCall ? `${t.site} · in a call` : t.site;
+      const title = document.createElement('span');
+      title.className = 'paper-tabbtn-title';
+      title.textContent = t.title;
+      b.append(site, title);
+      b.title = `Switch to ${t.title}`;
+      b.addEventListener('click', () => {
+        void switchToTab(t.id, b);
+      });
+      meetingTabList.append(b);
+    }
+    meetingTabsCard.hidden = tabs.length === 0;
+    recordHint.textContent =
+      tabs.length > 0
+        ? `Switch to your call, then click the Paper icon in the toolbar there${shortcutHint}.`
+        : `Open your call in Google Meet, Microsoft Teams or Zoom in Chrome, then click the Paper icon in the toolbar on that tab${shortcutHint}.`;
+  };
+  const loadMeetingTabs = async () => {
+    try {
+      const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.LIST_MEETING_TABS })) as
+        | { ok?: boolean; tabs?: MeetingTab[] }
+        | undefined;
+      if (!wrap.isConnected) return;
+      showMeetingTabs(r?.ok && Array.isArray(r.tabs) ? r.tabs : []);
+    } catch {
+      if (wrap.isConnected) showMeetingTabs([]);
+    }
+  };
+  const switchToTab = async (tabId: number, button: HTMLButtonElement) => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const r = (await chrome.runtime.sendMessage({ type: PAPER_MESSAGE.FOCUS_TAB, tabId })) as
+        | { ok?: boolean; error?: string }
+        | undefined;
+      if (r?.ok) {
+        // That tab is in front now; this panel has done its job.
+        hidePaperUi();
+        return;
+      }
+      setStatus('info', r?.error ?? 'That meeting tab was closed.');
+    } catch {
+      setStatus('info', 'That meeting tab was closed.');
+    } finally {
+      button.disabled = false;
+    }
+    void loadMeetingTabs();
+  };
+  if (!canRecord) {
+    showMeetingTabs([]);
+    if (!signedOut) {
+      void loadMeetingTabs();
+    }
+  }
+
+  // The first paint already shows a running recording (state read before drawing).
+  if (initialState) {
+    applyState(initialState);
+  } else {
+    void syncCaptureState();
+  }
+
+  // The participants setting: shown from the last known value, refreshed without blocking the panel.
+  if (canRecord && prefSession?.accessToken) {
+    void refreshParticipantEmailsEnabled(prefSession.accessToken).then((enabled) => {
+      if (enabled === null || enabled === participantEmailsSectionEnabled || !wrap.isConnected) {
+        return;
+      }
+      participantEmailsSectionEnabled = enabled;
+      participantSectionWrap.hidden = !enabled;
+      if (!enabled) {
+        participantEmailsList.length = 0;
+        participantDraft.value = '';
+        renderParticipantChips();
+      }
+    });
   }
 }
 
 async function render(): Promise<void> {
-  const session = await getSession();
+  const seq = ++renderSeq;
+  // Storage and the worker's state in parallel: one wait, then a synchronous draw.
+  const [prefs, state] = await Promise.all([getPanelPrefs(), fetchPanelState(FIRST_PAINT_STATE_WAIT_MS)]);
+  if (seq !== renderSeq) {
+    return;
+  }
+  const session = prefs.session;
   if (!session) {
-    if (await isCaptureActive()) {
-      await renderReady((await getRecordingMode()) ?? 'video', { signedOut: true });
+    // Signed out, the panel must still show Stop for a running recording: wait for the answer.
+    const known = state ?? (await fetchPanelState());
+    if (seq !== renderSeq) {
+      return;
+    }
+    if (known?.capturing === true) {
+      renderReady(prefs.recordingMode ?? 'video', prefs, known, { signedOut: true });
       return;
     }
     renderSignIn();
     return;
   }
-  if (session.workspaceId) {
-    await setWorkspaceId(session.workspaceId);
+  if (session.workspaceId && session.workspaceId !== prefs.storedWorkspaceId) {
+    void setWorkspaceId(session.workspaceId).catch(() => undefined);
   }
-  let mode = await getRecordingMode();
-  if (!mode) {
-    await setRecordingMode('video');
-    mode = 'video';
+  const mode = prefs.recordingMode ?? 'video';
+  if (!prefs.recordingMode) {
+    void setRecordingMode(mode).catch(() => undefined);
   }
-  await renderReady(mode);
+  renderReady(mode, prefs, state);
 }
 
 let watching = false;
@@ -1228,8 +1460,17 @@ function watchSessionRerender(): void {
     if (area !== 'local') {
       return;
     }
-    if (changes[PAPER_SESSION_KEY] || changes[PAPER_EXT_MIC_PRIMER_KEY]) {
+    if (changes[PAPER_SESSION_KEY]) {
       void render();
+      return;
+    }
+    if (changes[PAPER_EXT_MIC_PRIMER_KEY]) {
+      // Allowed: drop the prompt in place (keeps a typed title). Revoked: redraw to ask again.
+      if (changes[PAPER_EXT_MIC_PRIMER_KEY].newValue === true && onMicPrimed) {
+        onMicPrimed();
+      } else {
+        void render();
+      }
       return;
     }
     if (changes[PAPER_CAPTURE_SIGNAL_KEY]) {
@@ -1241,5 +1482,20 @@ function watchSessionRerender(): void {
 /** Entry for the stand-alone window and for in-page `inpage.js` (same root id). */
 export async function startPaperUi(): Promise<void> {
   watchSessionRerender();
+  watchTabVisibility();
   await render();
+}
+
+let watchingVisibility = false;
+/** Once per page: tell the mounted view when this tab comes to the front again. */
+function watchTabVisibility(): void {
+  if (watchingVisibility || typeof document === 'undefined') {
+    return;
+  }
+  watchingVisibility = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      onTabVisible?.();
+    }
+  });
 }

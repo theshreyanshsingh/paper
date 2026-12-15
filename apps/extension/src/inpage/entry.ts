@@ -11,12 +11,13 @@
  *   - the font is registered from bundled bytes under a private family name (`paper-font.ts`).
  */
 import styles from '../../app/popup/popup.css?inline';
-import { PAPER_INPAGE_HOST_ID, PAPER_EXT_ROOT_ID, PAPER_INPAGE_HOST_TAG } from '../lib/inpage-ids';
+import { inpageInitMarker, PAPER_INPAGE_HOST_ID, PAPER_EXT_ROOT_ID, PAPER_INPAGE_HOST_TAG } from '../lib/inpage-ids';
 import { applyHostBaseStyle, setHostStyles } from '../lib/host-style';
 import { ensurePaperFont } from '../lib/paper-font';
 import { startPaperUi } from '../../app/popup/main';
 
-const INPAGE_INIT_VERSION = 'shadow-v7';
+/** Must match what the worker checks before toggling an existing panel (see `inpageInitMarker`). */
+const INPAGE_INIT_VERSION = inpageInitMarker(chrome.runtime.getManifest().version);
 type Win = Window & { __paperInpageInit?: string };
 
 function installStyles(shadow: ShadowRoot): void {

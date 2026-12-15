@@ -1,5 +1,5 @@
 import { PAPER_CAPTURE_ERROR, PAPER_CAPTURE_SIGNAL_KEY, PAPER_MESSAGE } from '../lib/messages';
-import { PAPER_INPAGE_HOST_ID } from '../lib/inpage-ids';
+import { inpageInitMarker, PAPER_INPAGE_HOST_ID, PAPER_INPAGE_HOST_TAG } from '../lib/inpage-ids';
 import { isInjectableUrl, isSupportedMeetingUrl, meetingCallKey } from '../lib/injectable-tab';
 import {
   getAppBaseUrl,
@@ -29,6 +29,7 @@ import {
   getLiveRecordingInfo,
   isCaptureStarting,
   listMeetingCandidates,
+  listMeetingTabs,
   markCaptureMoment,
   onOffscreenRecordingEnded,
   refreshBadge,
@@ -40,7 +41,6 @@ import {
   stopCapture,
   syncCaptureStateWithOffscreen,
 } from './capture-state';
-import { paperTabNotice, tabNoticeArgs } from './tab-notice';
 
 // Service worker (re)started: restore capture state and resume any uploads left by a crash.
 void restoreCaptureState();
@@ -60,7 +60,49 @@ async function withServiceWorkerHeartbeat<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-/** Show the in-page panel (a new `inpage.js` build starts hidden; this shows it). */
+/** Id the old "open Paper on a meeting tab" card used (before 1.2.1); removed when the panel opens. */
+const LEGACY_NOTICE_HOST_ID = 'paper-extension-unsupported-host';
+
+/**
+ * Injected with `executeScript({ func })`, so self-contained. Shows or toggles the panel when a
+ * live one from this build is already in the page and returns true; returns false when `inpage.js`
+ * has to be injected first. Saves re-sending the whole panel script on every icon click.
+ */
+function panelVisibility(hostId: string, hostTag: string, marker: string, legacyId: string, mode: 'toggle' | 'show'): boolean {
+  document.getElementById(legacyId)?.remove();
+  const h = document.getElementById(hostId);
+  const ready = (window as unknown as { __paperInpageInit?: string }).__paperInpageInit === marker;
+  if (!h || !ready || h.localName !== hostTag || !h.shadowRoot) {
+    return false;
+  }
+  const show = mode === 'show' || h.style.getPropertyValue('display') === 'none';
+  // Important, like every inline style on the host: page rules cannot hide it.
+  h.style.setProperty('display', show ? 'block' : 'none', 'important');
+  return true;
+}
+
+/**
+ * Show (or toggle) the Paper panel in a tab, on any website. False when the page cannot be
+ * scripted (chrome:// pages, the Web Store, the PDF viewer) or the tab is gone.
+ */
+async function setPanelVisible(tabId: number, mode: 'toggle' | 'show'): Promise<boolean> {
+  const args = [PAPER_INPAGE_HOST_ID, PAPER_INPAGE_HOST_TAG, inpageInitMarker(chrome.runtime.getManifest().version), LEGACY_NOTICE_HOST_ID] as const;
+  try {
+    const [quick] = await chrome.scripting.executeScript({ target: { tabId }, func: panelVisibility, args: [...args, mode] });
+    if (quick?.result === true) {
+      return true;
+    }
+    // A new panel starts hidden; show it once its script ran.
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['inpage.js'] });
+    const [shown] = await chrome.scripting.executeScript({ target: { tabId }, func: panelVisibility, args: [...args, 'show'] });
+    return shown?.result === true;
+  } catch (e) {
+    console.warn('paper bg: could not show the panel in this tab', e instanceof Error ? e.message : String(e));
+    return false;
+  }
+}
+
+/** Show the in-page panel (after a start from a shortcut or from another tab's panel). */
 async function showInPagePanel(tabId: number | undefined): Promise<void> {
   if (typeof tabId !== 'number') {
     return;
@@ -69,55 +111,26 @@ async function showInPagePanel(tabId: number | undefined): Promise<void> {
   if (!tab || !isInjectableUrl(tab.url)) {
     return;
   }
-  try {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['inpage.js'] });
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (hostId: string) => {
-        const h = document.getElementById(hostId);
-        if (h) {
-          // Important, like every inline style on the host: page rules cannot hide it.
-          h.style.setProperty('display', 'block', 'important');
-        }
-      },
-      args: [PAPER_INPAGE_HOST_ID],
-    });
-  } catch {
-    // Ignore restricted or closed tabs.
-  }
+  await setPanelVisible(tabId, 'show');
 }
 
 /**
- * Card for tabs where the full panel is not offered (see `tab-notice.ts`). While a recording runs
- * it is a Stop card.
+ * Paper in its own small window, for pages that cannot hold the panel (chrome:// pages, the Web
+ * Store): it explains where Record is, offers sign-in, and while recording it has Stop. Reuses an
+ * open Paper window instead of stacking a new one on every click.
  */
-async function toggleUnsupportedTabPopup(tabId: number, recording = false): Promise<void> {
-  console.log('paper bg: toggleUnsupportedTabPopup begin', { tabId, recording });
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: paperTabNotice,
-      args: [tabNoticeArgs(recording, PAPER_INPAGE_HOST_ID, PAPER_MESSAGE.STOP_CAPTURE)],
-    });
-    console.log('paper bg: toggleUnsupportedTabPopup injected');
-  } catch (err) {
-    console.warn('paper bg: toggleUnsupportedTabPopup failed', err);
-    if (recording) {
-      // Restricted page (chrome://, Web Store): open the Paper UI in its own window so Stop is
-      // still reachable.
-      await chrome.windows
-        .create({ url: chrome.runtime.getURL('app/popup/index.html'), type: 'popup', width: 400, height: 600 })
-        .catch((e) => console.warn('paper bg: could not open Paper window', e));
-      return;
-    }
-    void chrome.action.setBadgeText({ text: '!' });
-    void chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' });
-    setTimeout(() => {
-      refreshBadge();
-    }, 3000);
+async function openPaperWindow(): Promise<void> {
+  const url = chrome.runtime.getURL('app/popup/index.html');
+  const open = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] }).catch(() => [] as chrome.windows.Window[]);
+  const existing = open.find((w) => w.tabs?.some((t) => t.url?.startsWith(url)));
+  if (existing?.id != null) {
+    await chrome.windows.update(existing.id, { focused: true }).catch(() => undefined);
+    return;
   }
+  await chrome.windows
+    .create({ url, type: 'popup', width: 400, height: 600 })
+    .catch((e) => console.warn('paper bg: could not open the Paper window', e));
 }
-
 
 async function onInstalled(): Promise<void> {
   console.log('paper background: installed');
@@ -284,37 +297,19 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-/** In-page panel (not `action.default_popup` — avoids the Chrome toolbar “square” UI). */
+/**
+ * In-page panel (not `action.default_popup` — avoids the Chrome toolbar “square” UI), on every
+ * website: sign-in works anywhere, and on a tab that is not a call the panel says where Record is.
+ * Pages that cannot hold it get the Paper window.
+ */
 chrome.action.onClicked.addListener((tab) => {
   if (tab.id == null) {
     return;
   }
   const tabId = tab.id;
   void (async () => {
-    const url = tab.url;
-    const injectable = isInjectableUrl(url);
-    const supported = isSupportedMeetingUrl(url);
-    console.log('paper bg: action click', { tabId, url, injectable, supported });
-    if (!injectable || !supported) {
-      await syncCaptureStateWithOffscreen().catch(() => undefined);
-      await toggleUnsupportedTabPopup(tabId, getCaptureState() === 'capturing');
-      return;
-    }
-    try {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['inpage.js'] });
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        func: (hostId: string) => {
-          const h = document.getElementById(hostId);
-          if (h) {
-            const hidden = h.style.getPropertyValue('display') === 'none';
-            h.style.setProperty('display', hidden ? 'block' : 'none', 'important');
-          }
-        },
-        args: [PAPER_INPAGE_HOST_ID],
-      });
-    } catch {
-      // Restricted / chrome:// pages, etc. — `activeTab` only grants for the one click.
+    if (!isInjectableUrl(tab.url) || !(await setPanelVisible(tabId, 'toggle'))) {
+      await openPaperWindow();
     }
   })();
 });
@@ -468,6 +463,37 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return true;
   }
 
+  if (m.type === PAPER_MESSAGE.LIST_MEETING_TABS) {
+    void listMeetingTabs(sender.tab?.id)
+      .then((tabs) => sendResponse({ ok: true, tabs }))
+      .catch(() => sendResponse({ ok: true, tabs: [] }));
+    return true;
+  }
+
+  if (m.type === PAPER_MESSAGE.FOCUS_TAB) {
+    const tabId = (message as { tabId?: unknown }).tabId;
+    if (typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+      sendResponse({ ok: false, error: 'No tab given.' });
+      return false;
+    }
+    void (async () => {
+      const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+      // Only meeting tabs: this is the panel's "switch to your call" button, nothing more.
+      if (!tab || !isSupportedMeetingUrl(tab.url)) {
+        sendResponse({ ok: false, error: 'That meeting tab was closed.' });
+        return;
+      }
+      try {
+        await chrome.tabs.update(tabId, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true });
+        sendResponse({ ok: true });
+      } catch {
+        sendResponse({ ok: false, error: 'That meeting tab was closed.' });
+      }
+    })();
+    return true;
+  }
+
   if (m.type === PAPER_MESSAGE.GET_CAPTURE_SOURCES) {
     void listMeetingCandidates()
       .then((sources) => {
@@ -598,8 +624,11 @@ async function handleCommand(command: string, tab: chrome.tabs.Tab | undefined):
     return;
   }
   const tabId = tab.id;
-  if (!isInjectableUrl(tab.url) || !isSupportedMeetingUrl(tab.url)) {
-    await toggleUnsupportedTabPopup(tabId, false);
+  if (!isSupportedMeetingUrl(tab.url)) {
+    // Not a call: the panel (or the Paper window) says where Record is.
+    if (!isInjectableUrl(tab.url) || !(await setPanelVisible(tabId, 'show'))) {
+      await openPaperWindow();
+    }
     return;
   }
   // The same as Record in the panel, with the choices made there last time.

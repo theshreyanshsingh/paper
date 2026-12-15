@@ -18,11 +18,11 @@ The loadable output is `apps/extension/dist/` (Vite places `app/popup/index.html
 
 ## Look and feel (marketing parity)
 
-The UI (in-page panel, the stand-alone fallback window, the unsupported-tab card and the "Enable microphone" frame) follows the `apps/web` marketing theme: paper background `#fafaf7`, white cards with a 1px `#e5e5e5` border and 16px radius, ink `#171717` with `#525252` / `#737373` for secondary text, no shadows and no accent colors (strong buttons get a 2px ink border), and hand-drawn ink icons ported as static paths from `apps/web/components/marketing/doodles.tsx` (`src/lib/doodles.ts`). Styles: `apps/extension/app/popup/popup.css`.
+The UI (in-page panel, the stand-alone fallback window and the "Enable microphone" frame) follows the `apps/web` marketing theme: paper background `#fafaf7`, white cards with a 1px `#e5e5e5` border and 16px radius, ink `#171717` with `#525252` / `#737373` for secondary text, no shadows and no accent colors (strong buttons get a 2px ink border), and hand-drawn ink icons ported as static paths from `apps/web/components/marketing/doodles.tsx` (`src/lib/doodles.ts`). Styles: `apps/extension/app/popup/popup.css`.
 
 **Font:** Space Grotesk (latin subset, variable weight), bundled in `apps/extension/font/` with its SIL Open Font License (`font/OFL.txt`, also copied into `dist/font/`). The bytes are inlined into the bundles and registered with the FontFace API under a private family name (`src/lib/paper-font.ts`), so nothing is fetched from Google and a page's CSP cannot block it. The manifest CSP for extension pages is `style-src 'self'; font-src 'self'` (no third-party origins).
 
-**Isolation from the host page:** the panel lives in a shadow root on a custom element (`<paper-ext-panel>`); the host's inline style starts with `all: initial !important` and every property it needs is set with `!important`, sizes are in px (never `rem`), and the font family name is private. Page CSS cannot reach the panel and the panel's CSS cannot leak out. The unsupported-tab card (`src/background/tab-notice.ts`) is isolated the same way.
+**Isolation from the host page:** the panel lives in a shadow root on a custom element (`<paper-ext-panel>`); the host's inline style starts with `all: initial !important` and every property it needs is set with `!important`, sizes are in px (never `rem`), and the font family name is private. Page CSS cannot reach the panel and the panel's CSS cannot leak out.
 
 **Recording indicator:** inside the panel the recording dot is ink, like the site's hero drawing. The toolbar `REC` badge stays red: it sits in Chrome's toolbar, outside the panel, and is the one signal visible from every tab that a recording is running.
 
@@ -64,6 +64,36 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
   tab and Paper isn't recording, the Paper icon on that tab shows **REC?**, once per call. Click it,
   or press the shortcut. Chrome lets an extension capture a tab only after the user invokes it, so
   the badge prompts and the click starts. Turn the reminder off under the Record button.
+
+## Where the panel opens (1.2.1)
+
+- **Any website.** Clicking the Paper icon opens the panel on every `http(s)` page, so you can sign
+  in, stop or pause a recording, or change the REC? reminder from any tab.
+- **Record only on a call's tab** (Google Meet, Microsoft Teams, Zoom web client). On any other site
+  the panel says so ("This tab is not a call"), lists your open meeting tabs with a button that
+  switches to each, and says to click the Paper icon there (or press the record shortcut). Chrome
+  only lets an extension capture a tab after the icon or a shortcut is used on that tab, so switching
+  cannot start the recording by itself. The worker also refuses to start a capture on a tab that is
+  not a call.
+- **Chrome's own pages** (new tab, `chrome://`, the Web Store, the PDF viewer) cannot hold the panel:
+  the icon opens a small Paper window instead (reused if one is open), with the same explanation and
+  sign-in, and Stop while recording.
+
+The panel opens without waiting on the network. Settings come from one local read; the
+participant-emails setting is the last known value, refreshed in the background (the Worker enforces
+it either way). A second click on the icon toggles the open panel instead of re-sending the panel
+script. The video/audio switch and the one-time microphone grant update the panel in place, so a
+typed title and participants stay. While recording, the timer counts locally and the panel re-reads
+the state every 3 seconds; start, stop, pause and marked moments also reach every open panel at once
+through a storage signal.
+
+## When the meeting tab closes
+
+Closing the recorded tab (or leaving the meeting site in it) ends the capture. The recorder hands over
+the last part (everything up to the close), queues it with the rest, marks the recording stopped and
+finalizes it as soon as the queued parts are uploaded, so transcription starts right away and covers
+the call up to the moment the tab closed. The recording page opens in a new tab. Parts that cannot
+upload yet (offline) stay on the computer and finish on their own, also after a restart.
 
 ## When the browser quits or crashes
 

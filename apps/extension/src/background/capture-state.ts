@@ -3,6 +3,7 @@ import { MAX_RECORDING_PARTICIPANT_EMAILS } from '@paper/shared';
 import { PAPER_CAPTURE_ERROR, PAPER_CAPTURE_SIGNAL_KEY } from '../lib/messages';
 import { getApiBaseUrl, getAppBaseUrl, getSession, getWorkspaceId } from '../lib/storage';
 import { hasPendingWork } from '../lib/upload-queue';
+import { isSupportedMeetingUrl, meetingCallKey, meetingSiteName, NOT_A_MEETING_TAB_MESSAGE } from '../lib/injectable-tab';
 
 type ActiveRecording = { recordingId: string; recordingPageUrl: string; startedAt: number };
 type OffscreenResponse =
@@ -124,6 +125,14 @@ async function persistState(): Promise<void> {
   } catch (e) {
     console.warn('paper bg: persist capture state failed', e);
   }
+  await signalPanels();
+}
+
+/**
+ * Open panels re-read the state when this key changes (they poll only every few seconds), so a
+ * start, stop, pause or marked moment shows in every tab at once, shortcuts included.
+ */
+async function signalPanels(): Promise<void> {
   try {
     await chrome.storage.local.set({
       [PAPER_CAPTURE_SIGNAL_KEY]: { capturing: state === 'capturing', recordingId: active?.recordingId ?? null, at: Date.now() },
@@ -287,6 +296,25 @@ export async function listMeetingCandidates(): Promise<MeetingCandidate[]> {
     .slice(0, 5);
 }
 
+export type MeetingTabInfo = { id: number; title: string; site: string; inCall: boolean };
+
+/**
+ * Open Google Meet / Teams / Zoom tabs other than `excludeTabId`: tabs in a call first, then tabs
+ * making sound. The panel on another site offers to switch to them.
+ */
+export async function listMeetingTabs(excludeTabId?: number): Promise<MeetingTabInfo[]> {
+  const tabs = await chrome.tabs.query({ windowType: 'normal' });
+  return tabs
+    .filter((t): t is chrome.tabs.Tab & { id: number; url: string } => typeof t.id === 'number' && t.id !== excludeTabId && isSupportedMeetingUrl(t.url))
+    .map((t) => {
+      const site = meetingSiteName(t.url) ?? 'Meeting';
+      return { id: t.id, title: t.title?.trim() || site, site, inCall: meetingCallKey(t.url) != null, audible: t.audible === true };
+    })
+    .sort((a, b) => Number(b.inCall) - Number(a.inCall) || Number(b.audible) - Number(a.audible))
+    .slice(0, 3)
+    .map(({ id, title, site, inCall }) => ({ id, title, site, inCall }));
+}
+
 /**
  * The tab to record: the tab the user picked, else the tab whose panel asked (the one the user is
  * looking at), else the active tab of the focused window.
@@ -378,6 +406,10 @@ async function startCaptureOnce(
   await syncCaptureStateWithOffscreen().catch(() => undefined);
   if (state === 'capturing') {
     throw captureStartError(ALREADY_RECORDING_MESSAGE, PAPER_CAPTURE_ERROR.ALREADY_RECORDING);
+  }
+  // The panel only offers Record on a call's tab; this also holds for any other caller.
+  if (!isSupportedMeetingUrl(tab.url)) {
+    throw captureStartError(NOT_A_MEETING_TAB_MESSAGE);
   }
   const pickedKind = 'tab' as const;
   console.log('paper bg: startCaptureWithMode begin', { mode, tabId: tab.id, targetTitle: tab.title });
@@ -608,6 +640,7 @@ export async function setCapturePaused(
   if (r.ok) {
     live = { ...live, paused: r.paused, recordedMs: r.recordedMs, at: Date.now() };
     refreshBadge();
+    await signalPanels();
   }
   return r;
 }
@@ -625,7 +658,10 @@ export async function markCaptureMoment(): Promise<{ ok: true; offsetMs: number;
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
   if (!r) return { ok: false, error: 'No response from the recorder.' };
-  if (r.ok) live = { ...live, moments: r.count };
+  if (r.ok) {
+    live = { ...live, moments: r.count };
+    await signalPanels();
+  }
   return r;
 }
 

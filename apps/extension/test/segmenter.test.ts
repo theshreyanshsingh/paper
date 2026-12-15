@@ -312,6 +312,77 @@ describe('createSegmenter', () => {
     expect((await partsOf(parts)).flat()).toEqual([1, 2, 3, 4, 5, 6]);
   });
 
+  test('closing the meeting tab: everything recorded up to the close is handed over once, nothing after', async () => {
+    const clock = manualTimers();
+    const recorders: FakeRecorder[] = [];
+    const parts: Blob[] = [];
+    const seg = createSegmenter({
+      partMs: 1_000,
+      timers: clock.timers,
+      createRecorder: () => {
+        const r = new FakeRecorder(recorders.length);
+        recorders.push(r);
+        return r;
+      },
+      onPart: (b) => parts.push(b),
+      onFatal: () => undefined,
+      log: () => undefined,
+    });
+    seg.start();
+    clock.advance(1_500, (t) => {
+      // A part boundary stopped the previous recorder: its encoder hands the part over.
+      recorders.forEach((r) => r.flush());
+      recorders.filter((r) => r.state === 'recording').forEach((r) => r.heard.push(t));
+    });
+    // The tab closes: its tracks end, so Chrome stops the recorder on its own (its last data comes
+    // a moment later), and the track-ended handler stops the segmenter (finishRecording).
+    const live = recorders[recorders.length - 1]!;
+    live.state = 'inactive';
+    live.stopPending = true;
+    const done = seg.stop();
+    live.flush();
+    await done;
+    const heard = (await partsOf(parts)).flat();
+    expect(heard).toEqual(Array.from({ length: 1_500 }, (_, i) => i + 1));
+    // No new part was started on the dead capture.
+    expect(recorders.length).toBe(2);
+  });
+
+  test('closing the meeting tab when the recorder reports its stop first: the last part still arrives', async () => {
+    const clock = manualTimers();
+    const recorders: FakeRecorder[] = [];
+    const parts: Blob[] = [];
+    let captureEnded = false;
+    let finished: Promise<void> | null = null;
+    const seg = createSegmenter({
+      partMs: 1_000,
+      timers: clock.timers,
+      createRecorder: () => {
+        // A recorder on an ended capture cannot start.
+        if (captureEnded) throw new Error('NotSupportedError: the stream is inactive');
+        const r = new FakeRecorder(recorders.length);
+        recorders.push(r);
+        return r;
+      },
+      onPart: (b) => parts.push(b),
+      // Like the recorder: on a fatal error, finish the recording (stop and wait for the parts).
+      onFatal: () => {
+        finished = seg.stop();
+      },
+      log: () => undefined,
+    });
+    seg.start();
+    clock.advance(700, (t) => recorders[0]!.heard.push(t));
+    captureEnded = true;
+    recorders[0]!.crash();
+    expect(finished).not.toBeNull();
+    await finished;
+    expect((await partsOf(parts)).flat()).toEqual(Array.from({ length: 700 }, (_, i) => i + 1));
+    // The track-ended handler's stop afterwards changes nothing.
+    await seg.stop();
+    expect(parts.length).toBe(1);
+  });
+
   test('stop() settles even if a recorder never fires stop, keeping the data it delivered', async () => {
     const clock = manualTimers();
     const parts: Blob[] = [];

@@ -835,6 +835,36 @@
   animation: paper-rise 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* ===== Open calls (panel on a tab that is not a call) ================= */
+
+.paper-tablist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.paper-tabbtn {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  text-align: left;
+}
+
+.paper-tabbtn-site {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--paper-muted);
+}
+
+.paper-tabbtn-title {
+  max-width: 100%;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ===== Dock (collapsed recorder) ======================================= */
 
 .paper-dock {
@@ -923,6 +953,26 @@
   from {
     opacity: 0;
     transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/*
+ * Opening: the in-page panel eases in. The animation replays each time the host goes from
+ * display: none to block (icon click, dock expanded); opacity and transform only, so it stays on
+ * the compositor even on a busy meeting page.
+ */
+.paper--inpage .paper-sheet {
+  animation: paper-open 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes paper-open {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
   }
   to {
     opacity: 1;

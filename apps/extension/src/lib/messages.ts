@@ -17,6 +17,10 @@ export const PAPER_MESSAGE = {
   SET_PAUSED: 'PAPER_SET_PAUSED',
   /** Mark the current moment of the running recording. */
   MARK_MOMENT: 'PAPER_MARK_MOMENT',
+  /** The open Google Meet / Teams / Zoom tabs other than the asking one (panel on another site). */
+  LIST_MEETING_TABS: 'PAPER_LIST_MEETING_TABS',
+  /** `{ tabId }`: bring that meeting tab to the front (only meeting tabs). */
+  FOCUS_TAB: 'PAPER_FOCUS_TAB',
 } as const;
 
 export type PaperMessageType = (typeof PAPER_MESSAGE)[keyof typeof PAPER_MESSAGE];

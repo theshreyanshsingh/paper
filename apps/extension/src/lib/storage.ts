@@ -126,11 +126,14 @@ export async function clearSession(): Promise<void> {
   await chrome.storage.local.remove([PAPER_SESSION_KEY]);
 }
 
-export async function getRecordingMode(): Promise<RecordingMode | undefined> {
-  const raw = await chrome.storage.local.get([PAPER_RECORDING_MODE_KEY]);
-  const v = raw[PAPER_RECORDING_MODE_KEY] as unknown;
+function parseRecordingMode(v: unknown): RecordingMode | undefined {
   const parsed = recordingModeSchema.safeParse(v);
   return parsed.success ? parsed.data : undefined;
+}
+
+export async function getRecordingMode(): Promise<RecordingMode | undefined> {
+  const raw = await chrome.storage.local.get([PAPER_RECORDING_MODE_KEY]);
+  return parseRecordingMode(raw[PAPER_RECORDING_MODE_KEY]);
 }
 
 export async function setRecordingMode(mode: RecordingMode): Promise<void> {
@@ -138,13 +141,14 @@ export async function setRecordingMode(mode: RecordingMode): Promise<void> {
   await chrome.storage.local.set({ [PAPER_RECORDING_MODE_KEY]: mode });
 }
 
+/** Default on: tab sound and the microphone. */
+function parseIncludeMicrophone(v: unknown): boolean {
+  return typeof v === 'boolean' ? v : true;
+}
+
 export async function getIncludeMicrophone(): Promise<boolean> {
   const raw = await chrome.storage.local.get([PAPER_INCLUDE_MIC_KEY]);
-  const v = raw[PAPER_INCLUDE_MIC_KEY] as unknown;
-  if (typeof v === 'boolean') {
-    return v;
-  }
-  return true;
+  return parseIncludeMicrophone(raw[PAPER_INCLUDE_MIC_KEY]);
 }
 
 export async function setIncludeMicrophone(on: boolean): Promise<void> {
@@ -161,14 +165,17 @@ export async function getExtMicPrimer(): Promise<boolean> {
   return raw[PAPER_EXT_MIC_PRIMER_KEY] === true;
 }
 
-/** The panel waits on this before rendering: never let a hanging network leave it blank. */
+/** Gives up on a slow preferences request (the panel never waits on it: see `getPanelPrefs`). */
 const PREFERENCES_TIMEOUT_MS = 3_000;
 
-/** Loads workspace preference from API (defaults to enabled when unreachable or slow). */
+/** `chrome.storage.local`: the workspace's participant-emails setting as last fetched (panel opens with it). */
+const PARTICIPANT_EMAILS_ENABLED_KEY = 'paperParticipantEmailsEnabled';
+
+/** The workspace's participant-emails setting from the API; null when unreachable, slow or refused. */
 export async function fetchExtensionParticipantEmailsEnabled(
   accessToken: string,
   apiBase: string
-): Promise<boolean> {
+): Promise<boolean | null> {
   const base = apiBase.replace(/\/$/, '');
   try {
     const res = await fetch(`${base}/v1/me/extension-preferences`, {
@@ -176,11 +183,61 @@ export async function fetchExtensionParticipantEmailsEnabled(
       signal: AbortSignal.timeout(PREFERENCES_TIMEOUT_MS),
     });
     if (!res.ok) {
-      return true;
+      return null;
     }
     const data = (await res.json()) as { participantEmailsEnabled?: boolean };
     return data.participantEmailsEnabled !== false;
   } catch {
-    return true;
+    return null;
   }
+}
+
+/**
+ * Fetch the participant-emails setting and remember it for the next panel. Null (setting unknown)
+ * leaves the remembered value alone. The Worker enforces the setting either way: it ignores
+ * participants sent while it is off.
+ */
+export async function refreshParticipantEmailsEnabled(accessToken: string): Promise<boolean | null> {
+  const enabled = await fetchExtensionParticipantEmailsEnabled(accessToken, await getApiBaseUrl());
+  if (enabled !== null) {
+    await chrome.storage.local.set({ [PARTICIPANT_EMAILS_ENABLED_KEY]: enabled }).catch(() => undefined);
+  }
+  return enabled;
+}
+
+/** Everything the panel shows, read in one go (one storage round trip, no network). */
+export type PanelPrefs = {
+  session: SessionState | null;
+  recordingMode: RecordingMode | undefined;
+  includeMicrophone: boolean;
+  extMicPrimed: boolean;
+  askToRecord: boolean;
+  /** Last known participant-emails setting (on until the API said otherwise). */
+  participantEmailsEnabled: boolean;
+  /** The stored workspace id, if any (the panel keeps it in step with the session's). */
+  storedWorkspaceId: string | undefined;
+};
+
+export async function getPanelPrefs(): Promise<PanelPrefs> {
+  const [session, raw] = await Promise.all([
+    getSession(),
+    chrome.storage.local.get([
+      PAPER_RECORDING_MODE_KEY,
+      PAPER_INCLUDE_MIC_KEY,
+      PAPER_EXT_MIC_PRIMER_KEY,
+      PAPER_ASK_TO_RECORD_KEY,
+      PARTICIPANT_EMAILS_ENABLED_KEY,
+      PAPER_WORKSPACE_ID_KEY,
+    ]),
+  ]);
+  const ws = raw[PAPER_WORKSPACE_ID_KEY] as unknown;
+  return {
+    session,
+    recordingMode: parseRecordingMode(raw[PAPER_RECORDING_MODE_KEY]),
+    includeMicrophone: parseIncludeMicrophone(raw[PAPER_INCLUDE_MIC_KEY]),
+    extMicPrimed: raw[PAPER_EXT_MIC_PRIMER_KEY] === true,
+    askToRecord: raw[PAPER_ASK_TO_RECORD_KEY] !== false,
+    participantEmailsEnabled: raw[PARTICIPANT_EMAILS_ENABLED_KEY] !== false,
+    storedWorkspaceId: typeof ws === 'string' && ws.length > 0 ? ws : undefined,
+  };
 }

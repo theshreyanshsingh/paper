@@ -27,6 +27,25 @@ export function isSupportedMeetingUrl(url: string | undefined): boolean {
   }
 }
 
+/** The meeting site of a supported URL, as people call it ("Google Meet"); null for other sites. */
+export function meetingSiteName(url: string | undefined): string | null {
+  if (!url || !isSupportedMeetingUrl(url)) {
+    return null;
+  }
+  const host = new URL(url).hostname;
+  if (host === 'meet.google.com') {
+    return 'Google Meet';
+  }
+  if (host === 'zoom.us' || host.endsWith('.zoom.us')) {
+    return 'Zoom';
+  }
+  return 'Microsoft Teams';
+}
+
+/** Why a tab that is not a call cannot be recorded (start refused, shortcut on another site). */
+export const NOT_A_MEETING_TAB_MESSAGE =
+  'Paper records Google Meet, Microsoft Teams and Zoom calls. Open your call’s tab, then click Record there.';
+
 /**
  * A key for the call a tab is in, or null when the URL is not an actual call (a meeting site's
  * home page, the Zoom launcher page). Used to ask once per call whether to record it.
