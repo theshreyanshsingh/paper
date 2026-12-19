@@ -18,7 +18,7 @@ The loadable output is `apps/extension/dist/` (Vite places `app/popup/index.html
 
 ## Look and feel (marketing parity)
 
-The UI (in-page panel, the stand-alone fallback window and the "Enable microphone" frame) follows the `apps/web` marketing theme: paper background `#fafaf7`, white cards with a 1px `#e5e5e5` border and 16px radius, ink `#171717` with `#525252` / `#737373` for secondary text, no shadows and no accent colors (strong buttons get a 2px ink border), and hand-drawn ink icons ported as static paths from `apps/web/components/marketing/doodles.tsx` (`src/lib/doodles.ts`). Styles: `apps/extension/app/popup/popup.css`.
+The UI (in-page panel, the stand-alone fallback window and the "Allow microphone" frame) follows the `apps/web` marketing theme: paper background `#fafaf7`, white cards with a 1px `#e5e5e5` border and 16px radius, ink `#171717` with `#525252` / `#737373` for secondary text, no shadows and no accent colors (strong buttons get a 2px ink border; the one main action, **Start recording**, is filled ink), and hand-drawn ink icons ported as static paths from `apps/web/components/marketing/doodles.tsx` (`src/lib/doodles.ts`). Styles: `apps/extension/app/popup/popup.css`.
 
 **Font:** Space Grotesk (latin subset, variable weight), bundled in `apps/extension/font/` with its SIL Open Font License (`font/OFL.txt`, also copied into `dist/font/`). The bytes are inlined into the bundles and registered with the FontFace API under a private family name (`src/lib/paper-font.ts`), so nothing is fetched from Google and a page's CSP cannot block it. The manifest CSP for extension pages is `style-src 'self'; font-src 'self'` (no third-party origins).
 
@@ -41,7 +41,11 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 
 1. **Origins** — Repo defaults target **local dev**: `http://localhost:3000` (web) and `http://127.0.0.1:8787` (Worker) via `@paper/shared` (`PAPER_DEFAULT_APP_BASE` / `PAPER_DEFAULT_API_BASE`). `manifest.json` `externally_connectable` lists **`http://localhost:3000/*`** and **`http://127.0.0.1:3000/*`**. For production, change those constants + manifest + rebuild (or rely on previously saved extension storage URLs).
 2. **Sign in** — Click **Continue in your browser**. The extension opens the normal web `/login` flow and receives a short-lived extension token through `/extension/connect`.
-3. **Recording mode** — Choose **audio only** or **video + audio**.
+3. **What to record** — Two radio groups in the panel. **What to record**: **Video and audio** or **Audio only**
+   (remembered for the next call and for the record shortcut). **Your voice**: **Include my voice** (adds your
+   microphone) or **Leave my voice out** (only the others in the call are recorded, because the tab does not
+   play your own voice). The first time, **Allow microphone** under it asks Chrome once. Title and **Share the summary with
+   teammates** are optional; an email typed but not yet added is added when you click **Start recording**.
 4. **Start capture** — Pick a detected meeting tab (uses `tabCapture`) or choose another tab/window/screen through Chrome’s native picker (uses `desktopCapture`). Chunks upload directly to the Worker, which stores media in R2 and progress in D1.
 5. **Stop & finish** — The recording page opens immediately while final chunks upload and transcription starts.
 
@@ -82,7 +86,7 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
 The panel opens without waiting on the network. Settings come from one local read; the
 participant-emails setting is the last known value, refreshed in the background (the Worker enforces
 it either way). A second click on the icon toggles the open panel instead of re-sending the panel
-script. The video/audio switch and the one-time microphone grant update the panel in place, so a
+script. The What to record and Your voice choices and the one-time microphone grant update the panel in place, so a
 typed title and participants stay. While recording, the timer counts locally and the panel re-reads
 the state every 3 seconds; start, stop, pause and marked moments also reach every open panel at once
 through a storage signal.

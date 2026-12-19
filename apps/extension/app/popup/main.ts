@@ -90,7 +90,10 @@ let renderSeq = 0;
 let pendingStatus: { kind: 'info' | 'error'; message: string } | undefined;
 
 const MIC_DENIED_MESSAGE =
-  'Chrome blocked the microphone for Paper. Use “Enable microphone” below and allow it, or choose “Tab sound only”.';
+  'Chrome blocked the microphone for Paper. Click “Allow microphone” and choose Allow, or choose “Leave my voice out”.';
+
+/** The one label of the Record button (the choices above it say what it records). */
+const START_LABEL = 'Start recording';
 
 function clearCapturePoll(): void {
   if (capturePoll) {
@@ -356,35 +359,50 @@ function attachHostDragHandle(handle: HTMLElement, opts?: { clickThreshold?: num
 
 const brandHtml = `<div class="paper-brand">${doodleSvg('transcript', { strokeWidth: 2.6 })}<span>Paper</span></div>`;
 
-function modeSwitchHtml(active: RecordingMode): string {
+/** One radio button with its label and a short line under it. */
+function radioHtml(name: string, value: string, checked: boolean, label: string, hint: string): string {
   return `
-    <div class="paper-seg" role="group" aria-label="What to record" id="modeSwitch">
-      <button type="button" class="paper-seg-btn" data-switch="video" aria-pressed="${active === 'video'}" aria-label="Video and audio" title="Video and audio">${doodleSvg('camera')}</button>
-      <button type="button" class="paper-seg-btn" data-switch="audio" aria-pressed="${active === 'audio'}" aria-label="Audio only" title="Audio only">${doodleSvg('mic')}</button>
-    </div>`;
+    <label class="paper-radio">
+      <input type="radio" name="${name}" value="${value}" ${checked ? 'checked' : ''} />
+      <span class="paper-radio-text"><span class="paper-radio-label">${label}</span><span class="paper-radio-hint">${hint}</span></span>
+    </label>`;
 }
 
-function micRadioGroupHtml(micOn: boolean, extMicPrimed: boolean, embedSrc: string): string {
-  const primer =
-    micOn && !extMicPrimed
-      ? `<div class="paper-primer">
-  <p class="paper-hint">One time only: let Chrome use your microphone for Paper. Chrome asks right here, no new tab.</p>
-  <iframe class="paper-primer-frame" id="paperMicPrimerFrame" title="Enable the microphone for Paper" allow="microphone" src="${embedSrc}"></iframe>
-</div>`
-      : '';
-  return `<div class="paper-card" id="micCard">
-  <p class="paper-kicker" id="micLabel">Microphone</p>
-  <div class="paper-radios" id="micRadios" role="radiogroup" aria-labelledby="micLabel">
-    <label class="paper-radio">
-      <input type="radio" name="paperMic" value="off" ${micOn ? '' : 'checked'} />
-      <span>Tab sound only</span>
-    </label>
-    <label class="paper-radio">
-      <input type="radio" name="paperMic" value="on" ${micOn ? 'checked' : ''} />
-      <span>Tab sound and my microphone</span>
-    </label>
+/** What to record, and whether your own voice is in it: two plain radio groups, all in words. */
+function recordSettingsHtml(mode: RecordingMode, micOn: boolean): string {
+  return `<div class="paper-card" id="recordSettings">
+  <div class="paper-field">
+    <p class="paper-label" id="modeLabel">What to record</p>
+    <div class="paper-radios" role="radiogroup" aria-labelledby="modeLabel">${radioHtml(
+      'paperMode',
+      'video',
+      mode === 'video',
+      'Video and audio',
+      'A video of this tab, with its sound.'
+    )}${radioHtml('paperMode', 'audio', mode === 'audio', 'Audio only', 'Just the sound. Same transcript and summary.')}
+    </div>
   </div>
-  ${primer}
+  <div class="paper-divider" role="presentation"></div>
+  <div class="paper-field">
+    <p class="paper-label" id="micLabel">Your voice</p>
+    <div class="paper-radios" role="radiogroup" aria-labelledby="micLabel">${radioHtml(
+      'paperMic',
+      'on',
+      micOn,
+      'Include my voice',
+      'Records your microphone too.'
+    )}${radioHtml('paperMic', 'off', !micOn, 'Leave my voice out', 'Only the others in the call are recorded.')}
+    </div>
+    <div id="micPrimerSlot"></div>
+  </div>
+</div>`;
+}
+
+/** Chrome's one-time microphone prompt for Paper (an extension frame: the page cannot grant it). */
+function micPrimerHtml(embedSrc: string): string {
+  return `<div class="paper-primer">
+  <p class="paper-hint">Chrome asks once before Paper can use your microphone.</p>
+  <iframe class="paper-primer-frame" id="paperMicPrimerFrame" title="Allow the microphone for Paper" allow="microphone" src="${embedSrc}"></iframe>
 </div>`;
 }
 
@@ -471,7 +489,6 @@ const FIRST_PAINT_STATE_WAIT_MS = 1_500;
 
 type MeetingTab = { id: number; title: string; site: string; inCall: boolean };
 
-const ctaLabelFor = (m: RecordingMode): string => (m === 'video' ? 'Record this tab' : 'Record this tab (audio only)');
 const recorderModeLabelFor = (m: RecordingMode): string => (m === 'video' ? 'Video and audio' : 'Audio only');
 
 /** The page's host name for the "this tab is not a call" text ('' when there is none). */
@@ -507,8 +524,8 @@ function renderReady(
   const prefSession = signedOut ? null : prefs.session;
   let participantEmailsSectionEnabled = prefs.participantEmailsEnabled;
   const includeMic = prefs.includeMicrophone;
-  // No microphone prompt (an iframe) where Record is not offered.
-  const showMicPrimer = canRecord && !prefs.extMicPrimed;
+  /** The one-time microphone grant for Paper (also updated by `onMicPrimed`). */
+  let micPrimed = prefs.extMicPrimed;
   const host = pageHost();
   const toggleKey = initialState?.shortcuts?.['toggle-recording'];
   const idleTitle = canRecord ? 'Record this meeting' : standalone ? 'Paper is not recording' : 'This tab is not a call';
@@ -523,7 +540,7 @@ function renderReady(
         <header class="paper-head">
           ${brandHtml}
           <div class="paper-head-actions">
-            ${canRecord ? modeSwitchHtml(mode) : ''}
+            <button type="button" class="paper-iconbtn paper-iconbtn--plain" id="idleClose" data-paper-close aria-label="${standalone ? 'Close window' : 'Close Paper'}" title="Close">${doodleSvg('x')}</button>
             <button type="button" class="paper-iconbtn paper-iconbtn--grip" id="recMenu" hidden aria-pressed="false" aria-label="Compact recorder. Drag to move." title="Tap for a compact recorder. Drag to move.">${doodleSvg('grip')}</button>
             <button type="button" class="paper-iconbtn" id="headClose" hidden aria-label="Shrink the recorder to a dot" title="Shrink to a dot">${doodleSvg('minus')}</button>
           </div>
@@ -539,30 +556,32 @@ function renderReady(
             <div class="paper-tablist" id="meetingTabList" role="list" aria-labelledby="meetingTabsLabel"></div>
           </div>
           <div class="paper-stack" id="idleForm" ${canRecord ? '' : 'hidden'}>
+            ${recordSettingsHtml(mode, includeMic)}
             <div class="paper-card">
               <div class="paper-field">
-                <label class="paper-kicker" for="recordingTitle">Title</label>
+                <label class="paper-label" for="recordingTitle">Title <span class="paper-optional">optional</span></label>
                 <input class="paper-input" type="text" id="recordingTitle" name="recordingTitle" maxlength="512"
-                  placeholder="Leave empty to name it automatically" spellcheck="true" autocomplete="off" />
+                  placeholder="Named automatically if left empty" spellcheck="true" autocomplete="off" />
               </div>
               <div class="paper-field" id="participantSectionWrap" ${participantEmailsSectionEnabled ? '' : 'hidden'}>
-                <label class="paper-kicker" for="participantEmailDraft">Participants</label>
-                <p class="paper-hint" id="participantHint">Optional. Up to ${MAX_RECORDING_PARTICIPANT_EMAILS} teammates from this workspace. They get one email when the summary is ready, and the meeting shows up under Shared with me.</p>
-                <div class="paper-addrow">
-                  <input type="email" class="paper-input" id="participantEmailDraft" placeholder="colleague@company.com"
-                    spellcheck="false" autocomplete="off" aria-describedby="participantHint" />
-                  <button type="button" class="paper-btn" id="participantAddBtn">Add</button>
+                <button type="button" class="paper-linkbtn" id="shareOpen" aria-expanded="false" aria-controls="shareBody">+ Share the summary with teammates</button>
+                <div class="paper-field" id="shareBody" hidden>
+                  <label class="paper-label" for="participantEmailDraft">Share the summary with <span class="paper-optional">optional</span></label>
+                  <div class="paper-addrow">
+                    <input type="email" class="paper-input" id="participantEmailDraft" placeholder="colleague@company.com"
+                      spellcheck="false" autocomplete="off" aria-describedby="participantHint" />
+                    <button type="button" class="paper-btn" id="participantAddBtn">Add</button>
+                  </div>
+                  <div class="paper-chips" id="participantChips" aria-live="polite"></div>
+                  <p class="paper-hint" id="participantHint">Up to ${MAX_RECORDING_PARTICIPANT_EMAILS} teammates from this workspace. Each gets one email when the summary is ready, and the meeting shows under Shared with me.</p>
                 </div>
-                <div class="paper-chips" id="participantChips" aria-live="polite"></div>
               </div>
             </div>
-            ${micRadioGroupHtml(includeMic, !showMicPrimer, micGrantEmbedUrl())}
           </div>
           <div class="paper-status" id="status" aria-live="polite"></div>
-          <button type="button" class="paper-btn paper-btn--strong paper-btn--block paper-btn--tall" id="go" ${canRecord ? '' : 'hidden'}>
-            ${doodleSvg(mode === 'video' ? 'camera' : 'mic')}<span id="goLabel">${ctaLabelFor(mode)}</span>
+          <button type="button" class="paper-btn paper-btn--primary paper-btn--block paper-btn--tall" id="go" ${canRecord ? '' : 'hidden'}>
+            <span class="paper-recdot" aria-hidden="true"></span><span id="goLabel">${START_LABEL}</span>
           </button>
-          <button type="button" class="paper-btn ${canRecord ? 'paper-btn--quiet ' : ''}paper-btn--block" id="capClose" data-paper-close>${standalone ? 'Close window' : 'Close'}</button>
           <label class="paper-check" ${standalone ? 'hidden' : ''}>
             <input type="checkbox" id="askToRecord" ${prefs.askToRecord ? 'checked' : ''} />
             <span>Remind me to record when a call starts (the Paper icon shows REC?)</span>
@@ -646,7 +665,14 @@ function renderReady(
   const recProgress = wrap.querySelector('#recProgress') as HTMLElement;
   const recMenuBtn = wrap.querySelector('#recMenu') as HTMLButtonElement;
   const headCloseBtn = wrap.querySelector('#headClose') as HTMLButtonElement;
-  const modeSwitch = wrap.querySelector('#modeSwitch') as HTMLElement | null;
+  const idleClose = wrap.querySelector('#idleClose') as HTMLButtonElement;
+  const micRadios = [...wrap.querySelectorAll<HTMLInputElement>('input[name="paperMic"]')];
+  /** The voice choice as shown (undefined where the form is not offered). */
+  const micChosen = (): boolean | undefined =>
+    micRadios.length > 0 ? micRadios.some((r) => r.checked && r.value === 'on') : undefined;
+  const micPrimerSlot = wrap.querySelector('#micPrimerSlot') as HTMLElement | null;
+  const shareOpen = wrap.querySelector('#shareOpen') as HTMLButtonElement;
+  const shareBody = wrap.querySelector('#shareBody') as HTMLElement;
   const pauseBtn = wrap.querySelector('#recPause') as HTMLButtonElement;
   const pauseLabel = wrap.querySelector('#recPauseLabel') as HTMLElement;
   const markBtn = wrap.querySelector('#recMark') as HTMLButtonElement;
@@ -718,15 +744,16 @@ function renderReady(
     participantChips.querySelectorAll('button').forEach((b) => {
       (b as HTMLButtonElement).disabled = locked;
     });
-    wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
+    wrap.querySelectorAll<HTMLInputElement>('input[name="paperMode"]').forEach((b) => {
       b.disabled = locked;
     });
-    wrap.querySelectorAll<HTMLInputElement>('input[name="paperMic"]').forEach((b) => {
-      b.disabled = locked;
+    micRadios.forEach((r) => {
+      r.disabled = locked;
     });
+    shareOpen.disabled = locked;
   };
 
-  const setGoBusy = (busy: boolean, label = ctaLabelFor(mode)) => {
+  const setGoBusy = (busy: boolean, label = START_LABEL) => {
     goBtn.disabled = busy;
     goBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
     goLabel.textContent = label;
@@ -759,32 +786,57 @@ function renderReady(
     }
   };
 
-  /** Video / audio switch: updates this view in place (no re-render, no network). */
+  /** What to record: the browser checks the radio; only the recorder's label follows. */
   const applyMode = (next: RecordingMode) => {
     mode = next;
-    wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
-      b.setAttribute('aria-pressed', b.getAttribute('data-switch') === next ? 'true' : 'false');
-    });
-    goBtn.querySelector('svg')?.replaceWith(el(doodleSvg(next === 'video' ? 'camera' : 'mic')));
-    if (goBtn.getAttribute('aria-busy') !== 'true') {
-      goLabel.textContent = ctaLabelFor(next);
-    }
     recModeText.textContent = recorderModeLabelFor(next);
   };
-  wrap.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const parsed = recordingModeSchema.safeParse(b.getAttribute('data-switch'));
-      if (!parsed.success || b.disabled || parsed.data === mode) return;
+  wrap.querySelectorAll<HTMLInputElement>('input[name="paperMode"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+      const parsed = recordingModeSchema.safeParse(radio.value);
+      if (!radio.checked || !parsed.success || parsed.data === mode) return;
       applyMode(parsed.data);
-      // Remembered for the next panel and for the Alt+Shift+R shortcut.
+      // Remembered for the next panel and for the record shortcut.
       void setRecordingMode(parsed.data).catch(() => undefined);
     });
   });
-  wrap.querySelectorAll<HTMLInputElement>('input[name="paperMic"]').forEach((rad) => {
-    rad.addEventListener('change', async () => {
-      const on = (wrap.querySelector('input[name="paperMic"]:checked') as HTMLInputElement | null)?.value === 'on';
-      await setIncludeMicrophone(on);
+
+  /**
+   * Chrome's one-time microphone prompt: shown under the voice choice while "Include my voice" is on and Paper
+   * may not use the microphone yet. The frame is made the first time it is needed, then kept.
+   */
+  const syncMicPrimer = () => {
+    if (!micPrimerSlot) return;
+    const want = canRecord && micChosen() === true && !micPrimed;
+    let primer = micPrimerSlot.firstElementChild as HTMLElement | null;
+    if (micPrimed) {
+      micPrimerSlot.replaceChildren();
+      return;
+    }
+    if (want && !primer) {
+      primer = el(micPrimerHtml(micGrantEmbedUrl()));
+      micPrimerSlot.append(primer);
+    }
+    if (primer) primer.hidden = !want;
+  };
+  micRadios.forEach((radio) => {
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      syncMicPrimer();
+      void setIncludeMicrophone(radio.value === 'on').catch(() => undefined);
     });
+  });
+  syncMicPrimer();
+
+  /** Sharing is optional: one link opens it, so the form stays short. */
+  const setShareOpen = (open: boolean) => {
+    shareBody.hidden = !open;
+    shareOpen.hidden = open;
+    shareOpen.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  shareOpen.addEventListener('click', () => {
+    setShareOpen(true);
+    participantDraft.focus({ preventScroll: true });
   });
 
   /**
@@ -892,7 +944,7 @@ function renderReady(
       return {
         kind: 'error',
         message:
-          'The microphone was blocked or is unavailable. Use “Enable microphone” in the Microphone section, allow it, then click Record again.',
+          'Your microphone is blocked or used by another app. Allow it for Paper, or choose “Leave my voice out”, then start again.',
       };
     }
     if (raw === 'Capture start was interrupted.') {
@@ -1038,7 +1090,7 @@ function renderReady(
     syncRecMenuPressed();
     setIdleLocked(true);
     idleView.hidden = true;
-    if (modeSwitch) modeSwitch.hidden = true;
+    idleClose.hidden = true;
     recMenuBtn.hidden = standalone;
     headCloseBtn.hidden = standalone;
     recordingView.hidden = false;
@@ -1076,7 +1128,7 @@ function renderReady(
     syncRecMenuPressed();
     setIdleLocked(false);
     idleView.hidden = false;
-    if (modeSwitch) modeSwitch.hidden = false;
+    idleClose.hidden = false;
     recMenuBtn.hidden = true;
     headCloseBtn.hidden = true;
     recordingView.hidden = true;
@@ -1094,6 +1146,7 @@ function renderReady(
     participantEmailsList.length = 0;
     participantDraft.value = '';
     renderParticipantChips();
+    setShareOpen(false);
     if (!canRecord) {
       void loadMeetingTabs();
     }
@@ -1257,13 +1310,32 @@ function renderReady(
     setGoBusy(true, 'Starting…');
     setStatus('info', '');
     try {
-      const wantMic = await getIncludeMicrophone();
+      // What the switch shows is what gets recorded.
+      const wantMic = micChosen() ?? (await getIncludeMicrophone());
       if (wantMic && !(await getExtMicPrimer())) {
-        setStatus(
-          'error',
-          'Use “Enable microphone” in the Microphone section above, allow it, then click Record again.'
-        );
+        syncMicPrimer();
+        micPrimerSlot?.scrollIntoView({ block: 'nearest' });
+        setStatus('error', 'Click “Allow microphone” and choose Allow, then start again. Or choose “Leave my voice out”.');
         return;
+      }
+      // An email typed but not added yet: add it rather than drop it silently.
+      const draft = participantEmailsSectionEnabled ? participantDraft.value.trim() : '';
+      if (draft) {
+        const parsed = normalizeParticipantEmail(draft);
+        if (!parsed) {
+          setStatus('error', 'Check the teammate’s email address, or clear it.');
+          participantDraft.focus({ preventScroll: true });
+          return;
+        }
+        if (!participantEmailsList.includes(parsed)) {
+          if (participantEmailsList.length >= MAX_RECORDING_PARTICIPANT_EMAILS) {
+            setStatus('error', `You can add up to ${MAX_RECORDING_PARTICIPANT_EMAILS} participants.`);
+            return;
+          }
+          participantEmailsList.push(parsed);
+        }
+        participantDraft.value = '';
+        renderParticipantChips();
       }
       setIdleLocked(true);
       clearCapturePoll();
@@ -1321,7 +1393,8 @@ function renderReady(
     }
   };
   onMicPrimed = () => {
-    wrap.querySelector('.paper-primer')?.remove();
+    micPrimed = true;
+    syncMicPrimer();
   };
   onTabVisible = () => {
     if (!canRecord && !idleView.hidden) {
