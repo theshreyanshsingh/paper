@@ -540,7 +540,7 @@ function renderReady(
         <header class="paper-head">
           ${brandHtml}
           <div class="paper-head-actions">
-            <button type="button" class="paper-iconbtn paper-iconbtn--plain" id="idleClose" data-paper-close aria-label="${standalone ? 'Close window' : 'Close Paper'}" title="Close">${doodleSvg('x')}</button>
+            <button type="button" class="paper-iconbtn paper-iconbtn--plain" id="idleClose" data-paper-close aria-label="Close Paper" title="Close">${doodleSvg('x')}</button>
             <button type="button" class="paper-iconbtn paper-iconbtn--grip" id="recMenu" hidden aria-pressed="false" aria-label="Compact recorder. Drag to move." title="Tap for a compact recorder. Drag to move.">${doodleSvg('grip')}</button>
             <button type="button" class="paper-iconbtn" id="headClose" hidden aria-label="Shrink the recorder to a dot" title="Shrink to a dot">${doodleSvg('minus')}</button>
           </div>
@@ -1414,6 +1414,8 @@ function renderReady(
       const site = document.createElement('span');
       site.className = 'paper-tabbtn-site';
       site.textContent = t.inCall ? `${t.site} · in a call` : t.site;
+      // Meet's start page is titled "Google Meet": do not say it twice.
+      site.hidden = !t.inCall && t.title.trim() === t.site;
       const title = document.createElement('span');
       title.className = 'paper-tabbtn-title';
       title.textContent = t.title;

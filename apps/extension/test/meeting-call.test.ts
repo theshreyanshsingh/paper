@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { meetingCallKey, meetingSiteName } from '../src/lib/injectable-tab';
+import { isInjectableUrl, meetingCallKey, meetingSiteName } from '../src/lib/injectable-tab';
 
 describe('meetingCallKey', () => {
   test('Google Meet: a call, not the home page', () => {
@@ -41,5 +41,22 @@ describe('meetingSiteName', () => {
     expect(meetingSiteName('https://www.youtube.com/watch?v=x')).toBeNull();
     expect(meetingSiteName('chrome://newtab/')).toBeNull();
     expect(meetingSiteName(undefined)).toBeNull();
+  });
+});
+
+describe('isInjectableUrl', () => {
+  test('websites hold the panel; Chrome pages and the Web Store do not', () => {
+    expect(isInjectableUrl('https://example.com/a')).toBe(true);
+    expect(isInjectableUrl('http://localhost:3000/')).toBe(true);
+    expect(isInjectableUrl('https://meet.google.com/abc-defg-hij')).toBe(true);
+    expect(isInjectableUrl('chrome://newtab/')).toBe(false);
+    expect(isInjectableUrl('chrome://extensions/')).toBe(false);
+    expect(isInjectableUrl('chrome-extension://abc/page.html')).toBe(false);
+    expect(isInjectableUrl('file:///Users/me/a.pdf')).toBe(false);
+    expect(isInjectableUrl('about:blank')).toBe(false);
+    expect(isInjectableUrl('https://chromewebstore.google.com/detail/x')).toBe(false);
+    expect(isInjectableUrl('https://chrome.google.com/webstore/detail/x')).toBe(false);
+    expect(isInjectableUrl('https://chrome.google.com/other')).toBe(true);
+    expect(isInjectableUrl(undefined)).toBe(false);
   });
 });

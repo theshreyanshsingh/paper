@@ -1,4 +1,4 @@
-/* Paper in its own window (fallback opened by the worker on pages it cannot inject into). */
+/* Paper outside a web page: Chrome's toolbar popup (pages the panel cannot be drawn on), or its own window. */
 html,
 body {
   margin: 0;
@@ -6,4 +6,16 @@ body {
   min-height: 100%;
   background: #fafaf7;
   color: #171717;
+}
+
+/* Toolbar popup: Chrome sizes it to the page (at most 800 x 600), so the width is fixed here. */
+html.paper-popup,
+html.paper-popup body {
+  width: 380px;
+  min-height: 0;
+}
+
+html.paper-popup .paper--window .paper-sheet {
+  min-height: 0;
+  padding: 16px;
 }

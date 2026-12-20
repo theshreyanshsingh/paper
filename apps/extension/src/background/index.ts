@@ -114,10 +114,57 @@ async function showInPagePanel(tabId: number | undefined): Promise<void> {
   await setPanelVisible(tabId, 'show');
 }
 
+/** Paper as Chrome's toolbar popup (under the icon), for pages that cannot hold the in-page panel. */
+const TOOLBAR_POPUP_PATH = 'app/popup/index.html?ui=popup';
+
 /**
- * Paper in its own small window, for pages that cannot hold the panel (chrome:// pages, the Web
- * Store): it explains where Record is, offers sign-in, and while recording it has Stop. Reuses an
- * open Paper window instead of stacking a new one on every click.
+ * Per tab: the icon opens the toolbar popup on pages that cannot hold the panel (new tab, chrome://,
+ * the Web Store), and fires `action.onClicked` (the in-page panel) everywhere else.
+ */
+async function setToolbarPopup(tabId: number, on: boolean): Promise<void> {
+  await chrome.action.setPopup({ tabId, popup: on ? TOOLBAR_POPUP_PATH : '' }).catch(() => undefined);
+}
+
+/**
+ * Open Paper right under the toolbar icon, on this tab: it explains where Record is, offers sign-in,
+ * and while recording it has Stop. Only if Chrome cannot open it (Chrome before 127) the Paper window.
+ */
+async function openToolbarPopup(tab: chrome.tabs.Tab): Promise<void> {
+  if (tab.id == null) {
+    await openPaperWindow();
+    return;
+  }
+  await setToolbarPopup(tab.id, true);
+  try {
+    await chrome.action.openPopup({ windowId: tab.windowId });
+  } catch (e) {
+    console.warn('paper bg: could not open the toolbar popup', e instanceof Error ? e.message : String(e));
+    await openPaperWindow();
+  }
+}
+
+// The popup follows each tab's page: set when it goes to a page without the panel, cleared on a website.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) {
+    void setToolbarPopup(tabId, !isInjectableUrl(changeInfo.url));
+  }
+});
+chrome.tabs.onCreated.addListener((tab) => {
+  const url = tab.pendingUrl ?? tab.url;
+  if (tab.id != null && url) {
+    void setToolbarPopup(tab.id, !isInjectableUrl(url));
+  }
+});
+
+/** Tabs open when Paper is installed or updated: same rule as above. */
+async function syncToolbarPopups(): Promise<void> {
+  const tabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
+  await Promise.all(tabs.map((t) => (t.id != null && t.url ? setToolbarPopup(t.id, !isInjectableUrl(t.url)) : undefined)));
+}
+
+/**
+ * Paper in its own small window: the last resort when Chrome cannot open the toolbar popup. Reuses
+ * an open Paper window instead of stacking a new one on every click.
  */
 async function openPaperWindow(): Promise<void> {
   const url = chrome.runtime.getURL('app/popup/index.html');
@@ -138,6 +185,7 @@ async function onInstalled(): Promise<void> {
 
 chrome.runtime.onInstalled.addListener(() => {
   void onInstalled();
+  void syncToolbarPopups();
 });
 
 /**
@@ -300,7 +348,8 @@ chrome.runtime.onConnect.addListener((port) => {
 /**
  * In-page panel (not `action.default_popup` — avoids the Chrome toolbar “square” UI), on every
  * website: sign-in works anywhere, and on a tab that is not a call the panel says where Record is.
- * Pages that cannot hold it get the Paper window.
+ * Pages that cannot hold it (also a PDF, found only by trying) get the toolbar popup, on the spot;
+ * from then on the icon opens the popup there directly.
  */
 chrome.action.onClicked.addListener((tab) => {
   if (tab.id == null) {
@@ -309,7 +358,7 @@ chrome.action.onClicked.addListener((tab) => {
   const tabId = tab.id;
   void (async () => {
     if (!isInjectableUrl(tab.url) || !(await setPanelVisible(tabId, 'toggle'))) {
-      await openPaperWindow();
+      await openToolbarPopup(tab);
     }
   })();
 });
@@ -625,9 +674,9 @@ async function handleCommand(command: string, tab: chrome.tabs.Tab | undefined):
   }
   const tabId = tab.id;
   if (!isSupportedMeetingUrl(tab.url)) {
-    // Not a call: the panel (or the Paper window) says where Record is.
+    // Not a call: the panel (or the toolbar popup) says where Record is.
     if (!isInjectableUrl(tab.url) || !(await setPanelVisible(tabId, 'show'))) {
-      await openPaperWindow();
+      await openToolbarPopup(tab);
     }
     return;
   }

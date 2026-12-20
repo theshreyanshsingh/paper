@@ -1,7 +1,7 @@
 {
   "name": "@paper/extension",
   "license": "AGPL-3.0-only",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "private": true,
   "type": "module",
   "scripts": {

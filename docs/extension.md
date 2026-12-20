@@ -80,8 +80,11 @@ After code changes, run `bun run build --filter=@paper/extension` again, then on
   cannot start the recording by itself. The worker also refuses to start a capture on a tab that is
   not a call.
 - **Chrome's own pages** (new tab, `chrome://`, the Web Store, the PDF viewer) cannot hold the panel:
-  the icon opens a small Paper window instead (reused if one is open), with the same explanation and
-  sign-in, and Stop while recording.
+  there the icon opens Paper as Chrome's toolbar popup, under the icon on the same tab (1.2.3), with
+  the same explanation and sign-in, and Stop while recording. The worker sets the popup per tab when
+  a tab goes to such a page and clears it when it goes back to a website (`action.setPopup`); a page
+  found only by trying (a PDF) gets it on the first click (`action.openPopup`). Only where Chrome
+  cannot open the popup (before Chrome 127) does a small Paper window open instead.
 
 The panel opens without waiting on the network. Settings come from one local read; the
 participant-emails setting is the last known value, refreshed in the background (the Worker enforces

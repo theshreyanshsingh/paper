@@ -1,8 +1,24 @@
+/**
+ * Pages the in-page panel can be drawn on: http(s), except the Chrome Web Store, where Chrome
+ * refuses extension scripts. Everything else (new tab, chrome://, the PDF viewer…) gets the toolbar
+ * popup instead.
+ */
 export function isInjectableUrl(url: string | undefined): boolean {
-  if (!url) {
+  if (!url || !(url.startsWith('http://') || url.startsWith('https://'))) {
     return false;
   }
-  return url.startsWith('http://') || url.startsWith('https://');
+  try {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === 'chromewebstore.google.com') {
+      return false;
+    }
+    if (hostname === 'chrome.google.com' && (pathname === '/webstore' || pathname.startsWith('/webstore/'))) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 export function isSupportedMeetingUrl(url: string | undefined): boolean {
